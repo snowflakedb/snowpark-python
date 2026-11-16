@@ -1477,6 +1477,19 @@ class SnowflakePlanBuilder:
                     iceberg_config=iceberg_config,
                     use_scoped_temp_objects=use_scoped_temp_objects,
                     is_generated=is_generated,
+                    # Large query breakdown splits a plan into partitions: mark the
+                    # child, so that a SQL error in a partition maps to its operations.
+                    # The child plan is a copy, so it is marked with the uuid of the
+                    # node the line intervals are looked up in.
+                    child_uuid=(
+                        source_plan.children[0].uuid
+                        if creation_source == TableCreationSource.LARGE_QUERY_BREAKDOWN
+                        and source_plan is not None
+                        and debug_config.enabled(
+                            self.session, "trace_sql_errors_to_dataframe"
+                        )
+                        else None
+                    ),
                 ),
                 child,
                 source_plan,
@@ -2604,7 +2617,8 @@ class Query:
         self.is_ddl_on_temp_object = is_ddl_on_temp_object
         self.params = params or []
         self.query_line_intervals = query_line_intervals or []
-        # Set when tracing sql errors is enabled and CTE optimization added a WITH clause.
+        # Set when tracing sql errors is enabled and CTE optimization added a WITH clause,
+        # or large query breakdown split the plan into several queries.
         self.cte_segments = cte_segments
 
     def __repr__(self) -> str:
