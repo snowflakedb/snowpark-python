@@ -15,6 +15,7 @@ from snowflake.snowpark._internal.data_source import DataSourcePartitioner
 from snowflake.snowpark._internal.data_source.drivers import BaseDriver
 from snowflake.snowpark._internal.utils import (
     generate_random_alphanumeric,
+    get_temp_type_for_object,
     random_name_for_temp_object,
     TempObjectType,
 )
@@ -449,6 +450,10 @@ class JDBC:
             else "PACKAGES=('com.snowflake:snowpark:latest')"
         )
         self.secret_sql = f"SECRETS = ('cred' = {self.secret})"
+        self._temp_function_type = get_temp_type_for_object(
+            self.session._use_scoped_temp_objects, True
+        )
+        self._read_udtf_name = None
         self._infer_schema_successful = True
         self.secret_detector()
 
@@ -456,7 +461,7 @@ class JDBC:
     def schema(self) -> StructType:
         infer_schema_udtf_name = random_name_for_temp_object(TempObjectType.FUNCTION)
         infer_schema_udtf_registration = f"""
-            CREATE OR REPLACE TEMPORARY FUNCTION {infer_schema_udtf_name}(query VARCHAR)
+            CREATE OR REPLACE {self._temp_function_type} FUNCTION {infer_schema_udtf_name}(query VARCHAR)
             RETURNS TABLE (field_name VARCHAR, jdbc_type VARCHAR, java_type VARCHAR, precision INTEGER, scale INTEGER, nullable BOOLEAN)
             LANGUAGE JAVA
             RUNTIME_VERSION = '{self.java_version}'
@@ -560,12 +565,24 @@ class JDBC:
         self.session.sql(
             infer_schema_udtf_registration, _emit_ast=self._emit_ast
         ).collect()
-        # The inference query is passed as a SQL string literal, so it must be escaped:
-        # otherwise quotes, backslashes or newlines in a user `query` break or alter it.
-        self.raw_schema = self.session.sql(
-            f"SELECT * FROM TABLE({infer_schema_udtf_name}({str_to_sql(self.infer_schema_sql())}))",
-            _emit_ast=self._emit_ast,
-        ).collect()
+        try:
+            # The inference query is passed as a SQL string literal, so it must be
+            # escaped: otherwise quotes, backslashes or newlines in a user `query`
+            # break or alter it.
+            self.raw_schema = self.session.sql(
+                f"SELECT * FROM TABLE({infer_schema_udtf_name}({str_to_sql(self.infer_schema_sql())}))",
+                _emit_ast=self._emit_ast,
+            ).collect()
+        finally:
+            # Only the read UDTF is referenced by the returned DataFrame, so drop the
+            # inference UDTF instead of keeping it until the session ends.
+            try:
+                self.session.sql(
+                    f"DROP FUNCTION IF EXISTS {infer_schema_udtf_name}(VARCHAR)",
+                    _emit_ast=False,
+                ).collect()
+            except Exception as e:
+                logger.debug(f"Failed to drop {infer_schema_udtf_name}: {e}")
 
         auto_infer_schema = self.to_snow_type()
 
@@ -618,7 +635,7 @@ class JDBC:
         )
 
         jdbc_udtf_registration = f"""
-            CREATE OR REPLACE TEMPORARY FUNCTION {jdbc_ingestion_name}(query VARCHAR)
+            CREATE OR REPLACE {self._temp_function_type} FUNCTION {jdbc_ingestion_name}(query VARCHAR)
             RETURNS TABLE ({udtf_table_return_type})
             LANGUAGE JAVA
             RUNTIME_VERSION = '{self.java_version}'
@@ -758,12 +775,33 @@ class JDBC:
             select result.* from {partition_table}, table({jdbc_ingestion_name}({PARTITION_TABLE_COLUMN_NAME}::VARCHAR)) AS result
             """
 
-        self.session.sql(jdbc_udtf_registration, _emit_ast=self._emit_ast).collect()
-        return BaseDriver.to_result_snowpark_df_udtf(
-            self.session.sql(jdbc_udtf, _emit_ast=self._emit_ast),
-            self.schema,
-            _emit_ast=self._emit_ast,
-        )
+        try:
+            self.session.sql(jdbc_udtf_registration, _emit_ast=self._emit_ast).collect()
+            self._read_udtf_name = jdbc_ingestion_name
+            return BaseDriver.to_result_snowpark_df_udtf(
+                self.session.sql(jdbc_udtf, _emit_ast=self._emit_ast),
+                self.schema,
+                _emit_ast=self._emit_ast,
+            )
+        except Exception:
+            self.cleanup_read_udtf()
+            raise
+
+    def cleanup_read_udtf(self) -> None:
+        """Best-effort drop of the read UDTF when the read could not be set up.
+
+        Not called once a lazy DataFrame that references the UDTF is in use.
+        """
+        if self._read_udtf_name is not None:
+            try:
+                self.session.sql(
+                    f"DROP FUNCTION IF EXISTS {self._read_udtf_name}(VARCHAR)",
+                    _emit_ast=False,
+                ).collect()
+            except Exception:
+                logger.debug("Failed to drop JDBC read function", exc_info=True)
+            finally:
+                self._read_udtf_name = None
 
     def generate_create_connection(self):
         user_properties_overwrite = ""
