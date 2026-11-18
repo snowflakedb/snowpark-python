@@ -38,6 +38,10 @@
 - Fixed a bug in `DataFrameReader.jdbc` where a read with many partitions failed with `This connection has been closed`.
 - Fixed a bug in `DataFrameReader.jdbc` where JDBC connections were not closed when ingestion failed or a stream was closed before exhaustion.
 - Updated `DataFrameReader.jdbc` to remove recognized credential options from URL/properties before registration and reject unsupported or ambiguous connection syntax. Supported forms include simple PostgreSQL/MySQL network URLs, SQL Server braced properties, and unquoted Oracle thin URLs and credential-free descriptors. Credentials must come from the Snowflake secret; arbitrary query and session-initialization SQL is not sanitized. Generated Java literals now preserve special characters, and JDBC failures report static stage messages without driver messages or exception causes.
+- Changed the type mapping of `DataFrameReader.jdbc` (Private Preview):
+  - Postgres `boolean` and SQL Server `bit` columns are read as `BooleanType` instead of strings. Postgres `bit(n)` and MySQL `BIT`, `BOOLEAN` and `TINYINT(1)` columns are still read as strings, because MySQL reports `TINYINT(1)` like `BIT(1)` although it can hold any small integer.
+  - Oracle `TIMESTAMP WITH TIME ZONE`, SQL Server `datetimeoffset` and Postgres `timestamptz` are read as `TimestampType(TimestampTimeZone.TZ)`, and Oracle `TIMESTAMP WITH LOCAL TIME ZONE` as `TimestampType(TimestampTimeZone.LTZ)`. Previously the Oracle and SQL Server types were read as `VariantType` strings, and Postgres `timestamptz` lost its time zone and was shifted to the time zone of the UDTF.
+  - Types without a mapping (e.g. Oracle `INTERVAL`, Postgres `xml`, `timetz`) are read as `StringType` instead of `VariantType`, as in `DataFrameReader.dbapi`.
 
 ## 1.58.0 (2026-11-19)
 
