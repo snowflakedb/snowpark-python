@@ -7,6 +7,10 @@ import re
 import shutil
 import subprocess
 from pathlib import Path
+
+
+import inspect
+import textwrap
 from unittest.mock import Mock, patch
 from snowflake.snowpark._internal.data_source.drivers.base_driver import BaseDriver
 from snowflake.snowpark._internal.data_source.datasource_reader import DataSourceReader
@@ -20,7 +24,7 @@ from snowflake.snowpark.context import (
     _PYPI_SHARED_REPOSITORY,
 )
 from snowflake.snowpark.exceptions import SnowparkClientException
-from snowflake.snowpark.types import StructType, StructField, StringType
+from snowflake.snowpark.types import DecimalType, StructType, StructField, StringType
 
 
 @pytest.mark.parametrize(
@@ -1222,3 +1226,51 @@ def test_local_ingestion_raises_when_upload_fails_while_fetch_threads_wait():
 
     assert not hung, "local_ingestion did not return after the upload failed"
     assert len(errors) == 1 and "upload failed" in str(errors[0])
+
+
+def test_jdbc_documentation_python_examples_compile():
+    """Keep external-resource examples syntactically runnable without connecting."""
+    from snowflake.snowpark.dataframe_reader import DataFrameReader
+
+    lines = inspect.getdoc(DataFrameReader.jdbc).splitlines()
+    examples = []
+    for index, line in enumerate(lines):
+        if line.strip() != ".. code-block:: python":
+            continue
+        directive_indent = len(line) - len(line.lstrip())
+        block = []
+        for candidate in lines[index + 1 :]:
+            if candidate.strip() and (
+                len(candidate) - len(candidate.lstrip()) <= directive_indent
+            ):
+                break
+            block.append(candidate)
+        source = textwrap.dedent("\n".join(block)).strip()
+        assert source
+        compile(source, f"jdbc docstring example {len(examples) + 1}", "exec")
+        examples.append(source)
+    # One example per setup step and database; update if examples are added.
+    assert len(examples) >= 6
+
+
+def test_jdbc_custom_schema_overrides_keep_inference_and_source_order():
+    """The documented partial override is not a schema-inference bypass."""
+    session = Mock()
+    session.sql.return_value.collect.return_value = [
+        ("ID", "NUMERIC", "java.math.BigDecimal", 0, -127, True),
+        ("NAME", "VARCHAR", "java.lang.String", 10, 0, True),
+    ]
+    client = JDBC(
+        session=session,
+        url="jdbc:oracle:thin:@//oracle.example.com:1521/FREEPDB1",
+        table_or_query="DUAL",
+        external_access_integration="EAI",
+        imports=[],
+        is_query=False,
+        secret="cred",
+        custom_schema="id NUMBER(10, 0)",
+    )
+    assert client.schema == StructType(
+        [StructField("ID", DecimalType(10, 0)), StructField("NAME", StringType())]
+    )
+    assert any("WHERE 1 = 0" in call.args[0] for call in session.sql.call_args_list)
