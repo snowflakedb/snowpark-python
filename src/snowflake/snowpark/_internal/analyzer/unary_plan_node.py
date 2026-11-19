@@ -2,7 +2,7 @@
 # Copyright (c) 2012-2025 Snowflake Computing Inc. All rights reserved.
 #
 
-from typing import Any, Dict, Iterable, List, Optional, Union
+from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
 from snowflake.snowpark._internal.analyzer.expression import (
     Expression,
@@ -229,6 +229,53 @@ class Unpivot(UnaryNode):
         return sum_node_complexities(
             {PlanNodeCategory.UNPIVOT: 1, PlanNodeCategory.COLUMN: 3},
             *(expr.cumulative_node_complexity for expr in self.column_list),
+        )
+
+
+class MatchRecognize(UnaryNode):
+    def __init__(
+        self,
+        partition_by: List[Expression],
+        order_by: List[SortOrder],
+        measures: List[Tuple[str, Expression]],
+        rows_per_match: str,
+        after_match_skip: str,
+        pattern: str,
+        define: List[Tuple[str, Expression]],
+        child: LogicalPlan,
+    ) -> None:
+        super().__init__(child)
+        self.partition_by = partition_by
+        self.order_by = order_by
+        # (quoted alias, expression)
+        self.measures = measures
+        # SQL text of the ROWS PER MATCH and AFTER MATCH SKIP clauses
+        self.rows_per_match = rows_per_match
+        self.after_match_skip = after_match_skip
+        # validated pattern text
+        self.pattern = pattern
+        # (upper-cased symbol, condition)
+        self.define = define
+
+    @property
+    def individual_node_complexity(self) -> Dict[PlanNodeCategory, int]:
+        # SELECT * FROM (child) MATCH_RECOGNIZE (PARTITION BY .. ORDER BY .. MEASURES .. ROWS PER MATCH
+        # AFTER MATCH SKIP .. PATTERN (..) DEFINE ..)
+        complexity = {PlanNodeCategory.OTHERS: 1}
+        if self.partition_by:
+            complexity = sum_node_complexities(
+                complexity, {PlanNodeCategory.PARTITION_BY: 1}
+            )
+        if self.order_by:
+            complexity = sum_node_complexities(
+                complexity, {PlanNodeCategory.ORDER_BY: 1}
+            )
+        return sum_node_complexities(
+            complexity,
+            *(e.cumulative_node_complexity for e in self.partition_by),
+            *(e.cumulative_node_complexity for e in self.order_by),
+            *(e.cumulative_node_complexity for _, e in self.measures),
+            *(e.cumulative_node_complexity for _, e in self.define),
         )
 
 

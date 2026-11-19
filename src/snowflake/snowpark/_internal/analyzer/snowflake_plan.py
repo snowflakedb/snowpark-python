@@ -77,6 +77,7 @@ from snowflake.snowpark._internal.analyzer.analyzer_utils import (
     lateral_statement,
     limit_statement,
     merge_statement,
+    match_recognize_statement,
     pivot_statement,
     project_statement,
     rename_statement,
@@ -1673,6 +1674,38 @@ class SnowflakePlanBuilder:
                 default_on_null,
                 x,
                 should_alias_column_with_agg,
+                child_uuid=(
+                    child.uuid
+                    if context._enable_trace_sql_errors_to_dataframe
+                    else None
+                ),
+            ),
+            child,
+            source_plan,
+        )
+
+    def match_recognize(
+        self,
+        partition_by: List[str],
+        order_by: List[str],
+        measures: List[str],
+        rows_per_match: str,
+        after_match_skip: str,
+        pattern: str,
+        define: List[str],
+        child: SnowflakePlan,
+        source_plan: Optional[LogicalPlan],
+    ) -> SnowflakePlan:
+        return self.build(
+            lambda x: match_recognize_statement(
+                partition_by,
+                order_by,
+                measures,
+                rows_per_match,
+                after_match_skip,
+                pattern,
+                define,
+                x,
                 child_uuid=(
                     child.uuid
                     if context._enable_trace_sql_errors_to_dataframe

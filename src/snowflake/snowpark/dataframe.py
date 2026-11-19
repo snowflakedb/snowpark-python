@@ -105,6 +105,7 @@ from snowflake.snowpark._internal.analyzer.unary_plan_node import (
     LocalTempView,
     PersistedView,
     Project,
+    MatchRecognize,
     Rename,
     Sample,
     Sort,
@@ -112,6 +113,12 @@ from snowflake.snowpark._internal.analyzer.unary_plan_node import (
     ViewType,
 )
 from snowflake.snowpark._internal import df_trace
+from snowflake.snowpark._internal.match_recognize_utils import (
+    normalize_after_match_skip,
+    normalize_rows_per_match,
+    parse_pattern,
+    validate_define_symbol,
+)
 from snowflake.snowpark._internal.df_trace import (
     TraceNode,
     traces_inputs,
@@ -3283,6 +3290,198 @@ class DataFrame:
         if _emit_ast:
             df._ast_id = stmt.uid
         return df
+
+    @df_api_usage
+    @publicapi
+    def match_recognize(
+        self,
+        *,
+        pattern: str,
+        define: Dict[str, Column],
+        partition_by: Optional[Union[ColumnOrName, Iterable[ColumnOrName]]] = None,
+        order_by: Optional[Union[ColumnOrName, Iterable[ColumnOrName]]] = None,
+        measures: Optional[Dict[str, Column]] = None,
+        rows_per_match: str = "one",
+        after_match_skip: Union[str, Tuple[str, str]] = "past_last_row",
+    ) -> "DataFrame":
+        """Finds the sequences of rows that match a pattern, using the ``MATCH_RECOGNIZE`` clause.
+        The rows are optionally partitioned and ordered, then each row is classified into the
+        pattern variables (symbols) by the conditions in ``define``, and the sequences of rows
+        that follow ``pattern`` are the matches.
+
+        The output columns are the ``partition_by`` columns followed by the ``measures`` when
+        ``rows_per_match`` is ``"one"``, and all the columns of this DataFrame followed by the
+        ``measures`` otherwise.
+
+        Args:
+            pattern: The row pattern, in the syntax of the ``PATTERN`` clause without the outer
+                parentheses, e.g. ``"A B+ C+"``. It is made of symbols, ``^``, ``$``, grouping
+                with ``( )``, alternation ``|``, ``PERMUTE(...)``, exclusions ``{- -}`` and the
+                quantifiers ``+ * ? {n} {n,} {,m} {n,m}``, each optionally followed by ``?``
+                (reluctant). Anything else raises ``ValueError``.
+            define: The condition of each symbol of the pattern, as ``{symbol: condition}``.
+                Use :func:`~snowflake.snowpark.functions.lag` and
+                :func:`~snowflake.snowpark.functions.lead` to compare with other rows.
+            partition_by: The column(s) to partition the rows by.
+            order_by: The column(s) to order the rows of each partition by. The ordering of
+                :meth:`Column.asc`, :meth:`Column.desc` and their nulls variants is honored.
+            measures: The expressions to compute for each match, as ``{alias: expression}``. The
+                aliases are quoted like other column names. Use :func:`~snowflake.snowpark.functions.symbol`,
+                :func:`~snowflake.snowpark.functions.first`, :func:`~snowflake.snowpark.functions.last`,
+                :func:`~snowflake.snowpark.functions.prev`, :func:`~snowflake.snowpark.functions.next`,
+                :func:`~snowflake.snowpark.functions.match_number`,
+                :func:`~snowflake.snowpark.functions.match_sequence_number`,
+                :func:`~snowflake.snowpark.functions.classifier`, :meth:`Column.running` and
+                :meth:`Column.final` to build them.
+            rows_per_match: How many rows to output for each match: ``"one"`` (``ONE ROW PER
+                MATCH``, the default; requires ``partition_by`` or ``measures``), ``"all"``
+                (``ALL ROWS PER MATCH``), ``"all_omit_empty"`` (``ALL ROWS PER MATCH OMIT EMPTY
+                MATCHES``) or ``"all_with_unmatched"`` (``ALL ROWS PER MATCH WITH UNMATCHED
+                ROWS``, which cannot be combined with ``{- -}`` exclusions in ``pattern``).
+            after_match_skip: Where to resume after a match: ``"past_last_row"`` (the default),
+                ``"to_next_row"``, ``("to_first", symbol)`` or ``("to_last", symbol)``.
+
+        Note:
+            Symbol names must not be Snowflake reserved keywords (e.g. ``START``). Snowflake
+            supports the navigation functions only in limited ways: ``PREV`` and ``NEXT`` do not
+            exist in ``define`` (use :func:`~snowflake.snowpark.functions.lag` and
+            :func:`~snowflake.snowpark.functions.lead`), ``FIRST`` with a symbol-qualified column
+            is rejected in ``define``, and ``RUNNING`` is rejected with ``rows_per_match="one"``.
+            This method is not supported in local testing, nor when ``session.ast_enabled`` is set.
+
+        Example::
+
+            >>> from snowflake.snowpark.functions import col, first, last, lag, match_number, symbol
+            >>> df = session.create_dataframe(
+            ...     [
+            ...         ("ACME", 1, 100), ("ACME", 2, 90), ("ACME", 3, 80), ("ACME", 4, 95), ("ACME", 5, 110),
+            ...         ("ZETA", 1, 50), ("ZETA", 2, 40), ("ZETA", 3, 45),
+            ...     ],
+            ...     schema=["ticker", "day", "price"],
+            ... )
+            >>> # V shapes: a peak, a falling run, then a rising run.
+            >>> df.match_recognize(
+            ...     pattern="PEAK DOWN+ UP+",
+            ...     define={
+            ...         "DOWN": col("price") < lag("price"),
+            ...         "UP": col("price") > lag("price"),
+            ...     },
+            ...     partition_by="ticker",
+            ...     order_by="day",
+            ...     measures={
+            ...         "match": match_number(),
+            ...         "start_price": first(symbol("PEAK")["price"]),
+            ...         "bottom_price": last(symbol("DOWN")["price"]),
+            ...         "end_price": last(symbol("UP")["price"]),
+            ...     },
+            ... ).sort("ticker").show()
+            ---------------------------------------------------------------------
+            |"TICKER"  |"MATCH"  |"START_PRICE"  |"BOTTOM_PRICE"  |"END_PRICE"  |
+            ---------------------------------------------------------------------
+            |ACME      |1        |100            |80              |110          |
+            |ZETA      |1        |50             |40              |45           |
+            ---------------------------------------------------------------------
+            <BLANKLINE>
+        """
+        if self._session.ast_enabled:
+            raise NotImplementedError(
+                "DataFrame.match_recognize is not supported yet when AST collection is "
+                "enabled (session.ast_enabled)."
+            )
+        if not isinstance(pattern, str):
+            raise TypeError(
+                f"match_recognize() pattern must be a str, got: {type(pattern)}"
+            )
+        pattern_sql, pattern_symbols, has_exclusion = parse_pattern(pattern)
+
+        if not isinstance(define, dict) or not define:
+            raise ValueError(
+                "match_recognize() define must be a non-empty dict of {symbol: Column}."
+            )
+        define_list = []
+        for symbol_name, condition in define.items():
+            symbol_sql = validate_define_symbol(symbol_name, pattern_symbols)
+            if not isinstance(condition, Column):
+                raise ValueError(
+                    f"match_recognize() define condition of symbol {symbol_name!r} must be a Column, "
+                    f"got: {type(condition)}"
+                )
+            define_list.append((symbol_sql, condition._expression))
+        if len({symbol_sql for symbol_sql, _ in define_list}) != len(define_list):
+            raise ValueError(
+                "match_recognize() define has symbols that differ only by case."
+            )
+
+        measure_list = []
+        if measures is not None:
+            if not isinstance(measures, dict):
+                raise ValueError(
+                    "match_recognize() measures must be a dict of {alias: Column}."
+                )
+            for alias, expr in measures.items():
+                if not isinstance(alias, str) or not alias:
+                    raise ValueError(
+                        f"match_recognize() measures alias must be a non-empty str, got: {alias!r}"
+                    )
+                if not isinstance(expr, Column):
+                    raise ValueError(
+                        f"match_recognize() measure {alias!r} must be a Column, got: {type(expr)}"
+                    )
+                measure_list.append((quote_name(alias), expr._expression))
+
+        partition_exprs = (
+            self._convert_cols_to_exprs("match_recognize()", partition_by)
+            if partition_by is not None
+            else []
+        )
+        order_exprs = [
+            e if isinstance(e, SortOrder) else SortOrder(e, Ascending())
+            for e in (
+                self._convert_cols_to_exprs("match_recognize()", order_by)
+                if order_by is not None
+                else []
+            )
+        ]
+
+        rows_per_match_sql = normalize_rows_per_match(
+            rows_per_match,
+            bool(partition_exprs or measure_list),
+            has_exclusion,
+        )
+        after_match_skip_sql = normalize_after_match_skip(
+            after_match_skip, pattern_symbols
+        )
+
+        from snowflake.snowpark.mock._connection import MockServerConnection
+
+        if isinstance(self._session._conn, MockServerConnection):
+            self._session._conn.log_not_supported_error(
+                external_feature_name="DataFrame.match_recognize",
+                raise_error=NotImplementedError,
+            )
+
+        # TODO: AST support. match_recognize does not emit an AST statement, so the returned
+        # DataFrame has no AST id.
+        match_recognize_plan = MatchRecognize(
+            partition_exprs,
+            order_exprs,
+            measure_list,
+            rows_per_match_sql,
+            after_match_skip_sql,
+            pattern_sql,
+            define_list,
+            self._plan,
+        )
+        if self._select_statement:
+            return self._with_plan(
+                SelectStatement(
+                    from_=SelectSnowflakePlan(
+                        match_recognize_plan, analyzer=self._session._analyzer
+                    ),
+                    analyzer=self._session._analyzer,
+                )
+            )
+        return self._with_plan(match_recognize_plan)
 
     @df_api_usage
     @publicapi

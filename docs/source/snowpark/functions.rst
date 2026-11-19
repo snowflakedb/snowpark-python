@@ -134,6 +134,7 @@ Functions
     ceil
     char
     charindex
+    classifier
     check_json
     check_xml
     chr
@@ -218,6 +219,7 @@ Functions
     explode_outer
     expr
     factorial
+    first
     first_value
     flatten
     floor
@@ -324,6 +326,7 @@ Functions
     kurtosis
     lag
     last_day
+    last
     last_query_id
     last_transaction
     last_value
@@ -346,6 +349,8 @@ Functions
     lpad
     ltrim
     make_interval
+    match_number
+    match_sequence_number
     map_cat
     map_concat
     map_contains_key
@@ -373,6 +378,7 @@ Functions
     monthname
     months_between
     negate
+    next
     next_day
     normal
     not_
@@ -401,6 +407,7 @@ Functions
     position
     pow
     pi
+    prev
     previous_day
     prompt
     quarter
@@ -538,6 +545,7 @@ Functions
     substring
     sum
     sum_distinct
+    symbol
     sysdate
     systimestamp
     system_reference

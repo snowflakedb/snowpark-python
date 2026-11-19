@@ -125,6 +125,7 @@ from snowflake.snowpark._internal.analyzer.unary_plan_node import (
     Sample,
     SampleBy,
     Sort,
+    MatchRecognize,
     Unpivot,
 )
 from snowflake.snowpark._internal.analyzer.window_expression import (
@@ -958,6 +959,12 @@ class MockAnalyzer:
         if isinstance(logical_plan, Unpivot):
             self._conn.log_not_supported_error(
                 external_feature_name="RelationalGroupedDataFrame.Unpivot",
+                raise_error=NotImplementedError,
+            )
+
+        if isinstance(logical_plan, MatchRecognize):
+            self._conn.log_not_supported_error(
+                external_feature_name="DataFrame.match_recognize",
                 raise_error=NotImplementedError,
             )
 

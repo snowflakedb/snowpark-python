@@ -11,6 +11,7 @@ from snowflake.connector import IntegrityError
 
 import snowflake.snowpark
 from snowflake.snowpark._internal.analyzer.analyzer_utils import (
+    AS,
     alias_expression,
     binary_arithmetic_expression,
     block_expression,
@@ -61,6 +62,14 @@ from snowflake.snowpark._internal.analyzer.datatype_mapper import (
     numeric_to_sql_without_cast,
     str_to_sql,
     to_sql,
+)
+from snowflake.snowpark._internal.match_recognize_utils import (
+    MATCH_RECOGNIZE_OUTSIDE_ERROR,
+)
+from snowflake.snowpark._internal.analyzer.match_recognize_expression import (
+    MatchRecognizeFunction,
+    MatchRecognizeSemantics,
+    MatchRecognizeSymbolColumn,
 )
 from snowflake.snowpark._internal.analyzer.expression import (
     Attribute,
@@ -153,6 +162,7 @@ from snowflake.snowpark._internal.analyzer.unary_plan_node import (
     Filter,
     LocalTempView,
     PersistedView,
+    MatchRecognize,
     Pivot,
     Project,
     Rename,
@@ -193,6 +203,7 @@ class Analyzer:
         self.session = session
         self.plan_builder = SnowflakePlanBuilder(self.session)
         self.subquery_plans = []
+        self._match_recognize_depth = 0
         if session._join_alias_fix:
             self.generated_alias_maps = ExprAliasUpdateDict()
             self.alias_maps_to_use = ExprAliasUpdateDict()
@@ -663,6 +674,34 @@ class Analyzer:
                 else None,
                 expr.ignore_nulls,
             )
+
+        if isinstance(
+            expr,
+            (
+                MatchRecognizeSymbolColumn,
+                MatchRecognizeFunction,
+                MatchRecognizeSemantics,
+            ),
+        ):
+            if self._match_recognize_depth == 0:
+                raise ValueError(
+                    MATCH_RECOGNIZE_OUTSIDE_ERROR.format(
+                        getattr(expr, "name", None) or expr.__class__.__name__
+                    )
+                )
+            if isinstance(expr, MatchRecognizeSemantics):
+                return f"{expr.semantics} {self.analyze(expr.child, df_aliased_col_name_to_real_col_name, parse_local_name)}"
+            if isinstance(expr, MatchRecognizeFunction):
+                args = [
+                    self.analyze(
+                        c, df_aliased_col_name_to_real_col_name, parse_local_name
+                    )
+                    for c in expr.children
+                ]
+                if expr.offset is not None:
+                    args.append(str(expr.offset))
+                return f"{expr.name}({', '.join(args)})"
+            return expr.sql
 
         raise SnowparkClientExceptionMessages.PLAN_INVALID_TYPE(
             str(expr)
@@ -1398,6 +1437,31 @@ class Analyzer:
 
             assert plan is not None
             return plan
+
+        if isinstance(logical_plan, MatchRecognize):
+            alias_map = df_aliased_col_name_to_real_col_name
+            # The match_recognize-only expressions are valid only while resolving this node.
+            self._match_recognize_depth += 1
+            try:
+                return self.plan_builder.match_recognize(
+                    [self.analyze(e, alias_map) for e in logical_plan.partition_by],
+                    [self.analyze(e, alias_map) for e in logical_plan.order_by],
+                    [
+                        f"{self.analyze(e, alias_map)}{AS}{alias}"
+                        for alias, e in logical_plan.measures
+                    ],
+                    logical_plan.rows_per_match,
+                    logical_plan.after_match_skip,
+                    logical_plan.pattern,
+                    [
+                        f"{symbol}{AS}{self.analyze(e, alias_map)}"
+                        for symbol, e in logical_plan.define
+                    ],
+                    resolved_children[logical_plan.child],
+                    logical_plan,
+                )
+            finally:
+                self._match_recognize_depth -= 1
 
         if isinstance(logical_plan, Unpivot):
             return self.plan_builder.unpivot(
