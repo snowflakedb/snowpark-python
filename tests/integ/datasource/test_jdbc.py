@@ -727,7 +727,14 @@ def test_postgres_wide_result(session, postgres_udtf_configs, column_count):
 
 @pytest.mark.parametrize(
     "query",
-    ["select 1 as s;", "select 1 as s -- trailing comment", "select 1 as s; \n"],
+    [
+        "select 1 as s;",
+        "select 1 as s -- trailing comment",
+        "select 1 as s; \n",
+        "select 1 as s; -- trailing comment",
+        "select 1 as s; /* trailing comment */",
+        "select 1 as s; /* outer /* nested */ comment */ -- end",
+    ],
 )
 def test_postgres_query_trailing_semicolon_and_comment(
     session, postgres_udtf_configs, query
