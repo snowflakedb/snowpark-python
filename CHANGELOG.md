@@ -72,6 +72,7 @@
 #### New Features
 
 - `DataFrameReader.documents()` (Private Preview) reads with a `schema` or a `prompt` now return the `AI_COMPLETE` token usage of each document in `INPUT_TOKENS` and `OUTPUT_TOKENS` columns. A schema field can no longer be named like one of these columns.
+- Added Python custom data sources (private preview), following PySpark's Python Data Source API. Implement `snowflake.snowpark.datasource.DataSource` and `DataSourceReader`, register the data source with `Session.data_source.register()`, and read it with `session.read.format(...).load()`. `read()` runs on the client, and the data is loaded into a temporary table. Reads inside Snowflake are not supported yet.
 
 #### Improvements
 
