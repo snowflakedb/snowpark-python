@@ -286,7 +286,7 @@ def _resolve_error_line(
     sql_line_number: int,
     position: int,
     executed_sql: Optional[str],
-) -> Optional[Tuple["SnowflakePlan", Optional[int], bool, Optional[List[TraceNode]]]]:
+) -> Optional[Tuple["SnowflakePlan", Optional[int], bool, Optional[List[TraceNode]], bool]]:
     """Returns the plan whose line intervals describe the line of the executed sql that has the
     error, the line number relative to its sql, whether it was resolved against schema SQL,
     and its effective trace nodes, or None if the line cannot be mapped reliably. The line
@@ -300,11 +300,11 @@ def _resolve_error_line(
     line intervals, and an error of a query whose parts are unknown is not mapped.
     """
     if executed_sql is None:
-        return top_plan, sql_line_number, False, top_plan.df_trace_nodes
+        return top_plan, sql_line_number, False, top_plan.df_trace_nodes, False
     # The sql is stripped before it is sent.
     executed = executed_sql.strip()
     if _same_query(executed, top_plan.queries[-1].sql):
-        return top_plan, sql_line_number, False, top_plan.df_trace_nodes
+        return top_plan, sql_line_number, False, top_plan.df_trace_nodes, False
     if top_plan.schema_query is not None and _same_query(
         executed, top_plan.schema_query
     ):
@@ -328,7 +328,7 @@ def _resolve_error_line(
             if interval is None:
                 return None
             if interval.uuid == plan.uuid:
-                return plan, None, True, plan.df_trace_nodes
+                return plan, None, True, plan.df_trace_nodes, False
             child = next(
                 (
                     child
@@ -374,7 +374,7 @@ def _resolve_error_line(
         owner = get_plan_from_pre_query_line_number(
             top_plan, compiled_query, sql_line_number
         )
-        return None if owner is None else (owner[0], None, False, owner[1])
+        return None if owner is None else (owner[0], None, False, owner[1], False)
 
     # The lines of the compiled sql: filling in query ids does not change the line breaks.
     lines = compiled_sql.strip().split("\n")
@@ -385,7 +385,7 @@ def _resolve_error_line(
     for segment in segments:
         if segment.start <= offset < segment.end:
             local_line = compiled_sql.count("\n", segment.start, offset)
-            return segment.plan, local_line, False, segment.plan.df_trace_nodes
+            return segment.plan, local_line, False, segment.plan.df_trace_nodes, segment.cached_only
     return None
 
 
@@ -705,7 +705,9 @@ def _get_cached_plan_from_line_number(
 
     while True:
         if isinstance(plan, Selectable):
-            cached = plan._snowflake_plan or getattr(plan, "_sql_error_plan", None)
+            cached: Optional["SnowflakePlan"] = plan._snowflake_plan or getattr(
+                plan, "_sql_error_plan", None
+            )
             if cached is not None:
                 plan = cached
             elif isinstance(plan, SetStatement):
@@ -813,7 +815,7 @@ def get_python_source_from_sql_error(
         return ""
     # Keep the routing decision with the resolved owner: another thread can
     # replace the schema cache before this diagnostic is formatted.
-    plan_root, line_number, schema_error, trace_nodes = resolved
+    plan_root, line_number, schema_error, trace_nodes, cached_only = resolved
     own_only = executed_sql is not None and (
         schema_error
         or plan_root is not top_plan
@@ -824,12 +826,6 @@ def get_python_source_from_sql_error(
         get_plan_from_line_numbers,
     )
 
-    cached_only = any(
-        segment.cached_only and segment.plan is plan_root
-        for queries in (top_plan._last_execution_queries or {}).values()
-        for query in queries
-        for segment in (query.cte_segments or [])
-    )
     if line_number is None:
         plan = plan_root
     elif cached_only:
