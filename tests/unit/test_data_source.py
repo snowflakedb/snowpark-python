@@ -1277,7 +1277,7 @@ def test_java_literals_roundtrip(tmp_path):
     java_file = tmp_path / "LiteralRoundtrip.java"
     java_file.write_text(source, encoding="utf-8")
     compiled = subprocess.run(
-        ["javac", "--release", "11", str(java_file)],
+        ["javac", "--release", "11", "-encoding", "UTF-8", str(java_file)],
         capture_output=True,
         text=True,
         timeout=30,
