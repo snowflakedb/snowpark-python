@@ -8786,7 +8786,7 @@ def test_table_changes_end_timestamp_and_stream(session):
         insert_qid = run(f"insert into {table_name} values (1, 'a'), (2, 'b')")
         # the stream offset is right after the insert
         run(f"create stream {stream_name} on table {table_name}")
-        run(f"update {table_name} set v = 'a2' where id = 1")
+        update_qid = run(f"update {table_name} set v = 'a2' where id = 1")
         # leave a gap on both sides of the timestamp so it falls strictly
         # between the update and the delete
         time.sleep(1)
@@ -8805,39 +8805,47 @@ def test_table_changes_end_timestamp_and_stream(session):
         ]
         expected_all = expected_update + [Row(2, "b", "DELETE", False)]
 
-        # END(TIMESTAMP) with a tz-aware datetime stops before the delete
-        assert ts_after_update.tzinfo is not None
-        Utils.check_answer(
-            read(
-                time_travel_mode="at",
-                statement=insert_qid,
-                end_timestamp=ts_after_update,
-            ),
-            expected_update,
-        )
-        # the same point as a string with an offset and an explicit end_timestamp_type
-        Utils.check_answer(
-            read(
-                time_travel_mode="at",
-                statement=insert_qid,
-                end_timestamp=ts_after_update.strftime("%Y-%m-%d %H:%M:%S.%f %z"),
-                end_timestamp_type="TZ",
-            ),
-            expected_update,
-        )
-
         # AT(STREAM) starts at the stream offset
         Utils.check_answer(
             read(time_travel_mode="at", stream=stream_name), expected_all
         )
         Utils.check_answer(
-            read(
-                time_travel_mode="at",
-                stream=stream_name,
-                end_timestamp=ts_after_update,
-            ),
+            read(time_travel_mode="at", stream=stream_name, end_statement=update_qid),
             expected_update,
         )
+
+        # In stored procedures run by the test harness, CURRENT_TIMESTAMP() returns a fixed
+        # time (1967-06-23) from before the table was created, so an END at that time fails
+        # with 000707 there (see SNOW-2312892).
+        if not IS_IN_STORED_PROC:
+            # END(TIMESTAMP) with a tz-aware datetime stops before the delete
+            assert ts_after_update.tzinfo is not None
+            Utils.check_answer(
+                read(
+                    time_travel_mode="at",
+                    statement=insert_qid,
+                    end_timestamp=ts_after_update,
+                ),
+                expected_update,
+            )
+            # the same point as a string with an offset and an explicit end_timestamp_type
+            Utils.check_answer(
+                read(
+                    time_travel_mode="at",
+                    statement=insert_qid,
+                    end_timestamp=ts_after_update.strftime("%Y-%m-%d %H:%M:%S.%f %z"),
+                    end_timestamp_type="TZ",
+                ),
+                expected_update,
+            )
+            Utils.check_answer(
+                read(
+                    time_travel_mode="at",
+                    stream=stream_name,
+                    end_timestamp=ts_after_update,
+                ),
+                expected_update,
+            )
     finally:
         session.sql(f"drop stream if exists {stream_name}").collect()
         Utils.drop_table(session, table_name)
