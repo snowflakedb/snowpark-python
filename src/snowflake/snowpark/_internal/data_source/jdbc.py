@@ -13,6 +13,10 @@ from urllib.parse import unquote_plus
 from snowflake.snowpark._internal.analyzer.datatype_mapper import str_to_sql
 from snowflake.snowpark._internal.data_source import DataSourcePartitioner
 from snowflake.snowpark._internal.data_source.drivers import BaseDriver
+from snowflake.snowpark._internal.data_source.utils import (
+    DATA_SOURCE_JDBC_SQL_COMMENT,
+    get_jdbc_dbms,
+)
 from snowflake.snowpark._internal.utils import (
     generate_random_alphanumeric,
     random_name_for_temp_object,
@@ -403,7 +407,7 @@ class JDBC:
         upper_bound: Optional[Union[str, int]] = None,
         num_partitions: Optional[int] = None,
         query_timeout: Optional[int] = 0,
-        fetch_size: Optional[int] = 0,
+        fetch_size: int = 10000,
         custom_schema: Optional[Union[str, StructType]] = None,
         predicates: Optional[List[str]] = None,
         session_init_statement: Optional[List[str]] = None,
@@ -426,6 +430,12 @@ class JDBC:
         self.upper_bound = upper_bound
         self.num_partitions = num_partitions
         self.query_timeout = query_timeout
+        if (
+            isinstance(fetch_size, bool)
+            or not isinstance(fetch_size, int)
+            or fetch_size < 0
+        ):
+            raise ValueError("fetch_size must be a non-negative integer")
         self.fetch_size = fetch_size
         self.custom_schema = custom_schema
         self.predicates = predicates
@@ -451,12 +461,15 @@ class JDBC:
         self.secret_sql = f"SECRETS = ('cred' = {self.secret})"
         self._infer_schema_successful = True
         self.secret_detector()
+        # After secret_detector(), which rejects a URL that is not a string.
+        self._dbms = get_jdbc_dbms(self.url)
 
     @cached_property
     def schema(self) -> StructType:
         infer_schema_udtf_name = random_name_for_temp_object(TempObjectType.FUNCTION)
         infer_schema_udtf_registration = f"""
             CREATE OR REPLACE TEMPORARY FUNCTION {infer_schema_udtf_name}(query VARCHAR)
+            {DATA_SOURCE_JDBC_SQL_COMMENT}
             RETURNS TABLE (field_name VARCHAR, jdbc_type VARCHAR, java_type VARCHAR, precision INTEGER, scale INTEGER, nullable BOOLEAN)
             LANGUAGE JAVA
             RUNTIME_VERSION = '{self.java_version}'
@@ -617,8 +630,10 @@ class JDBC:
             [f"{field.name} VARCHAR" for field in self.schema.fields]
         )
 
+        streaming = self._dbms == "postgresql" and self.fetch_size > 0
         jdbc_udtf_registration = f"""
             CREATE OR REPLACE TEMPORARY FUNCTION {jdbc_ingestion_name}(query VARCHAR)
+            {DATA_SOURCE_JDBC_SQL_COMMENT}
             RETURNS TABLE ({udtf_table_return_type})
             LANGUAGE JAVA
             RUNTIME_VERSION = '{self.java_version}'
@@ -652,6 +667,8 @@ class JDBC:
             // opened on first use. Each call owns its Statement and ResultSet. A failed
             // or explicitly closed stream releases the connection only when no other
             // stream is using it; endPartition() also cleans up abandoned streams.
+            // PostgreSQL cursor reads instead own a connection per stream: completing
+            // one transaction must not invalidate another process() call's cursor.
             private Connection conn;
             private final List<AutoCloseable> openResources = new ArrayList<>();
 
@@ -682,9 +699,38 @@ class JDBC:
                 }}
             }}
 
-            private void closeStream(Statement stmt, ResultSet rs) {{
-                closeQuietly(rs);
-                closeQuietly(stmt);
+            private class ReadResources implements AutoCloseable {{
+                private Connection connection;
+                private Statement statement;
+                private ResultSet resultSet;
+                private boolean transactionStarted;
+                private boolean closed;
+
+                public void close() {{
+                    if (closed) {{
+                        return;
+                    }}
+                    closed = true;
+                    closeQuietly(resultSet);
+                    closeQuietly(statement);
+                    if ({str(streaming).lower()}) {{
+                        if (transactionStarted) {{
+                            try {{
+                                // End the cursor transaction without committing source writes.
+                                connection.rollback();
+                            }} catch (SQLException ignored) {{
+                            }}
+                        }}
+                        closeQuietly(connection);
+                    }}
+                    // No-op when endPartition() closed this via closeQuietly(), which
+                    // already removed it; needed when the stream is exhausted or closed.
+                    openResources.remove(this);
+                }}
+            }}
+
+            private void closeStream(ReadResources resources) {{
+                resources.close();
                 // Do not invalidate another process() stream on this handler.
                 if (openResources.isEmpty()) {{
                     closeQuietly(this.conn);
@@ -704,39 +750,42 @@ class JDBC:
                 // JAVA_UDF_HANDLER_TIMEOUT_SECONDS (600s by default) only bounds the time
                 // until process() returns, so calling executeQuery() here would charge the
                 // source's entire query time against it. Row fetching stays lazy.
-                final Statement[] stmtRef = new Statement[1];
-                final ResultSet[] rsRef = new ResultSet[1];
+                final ReadResources resources = new ReadResources();
+                openResources.add(resources);
                 return Stream.generate(() -> {{
                     try {{
-                        if (rsRef[0] == null) {{
-                            Statement stmt = getConnection().createStatement();
-                            openResources.add(stmt);
-                            stmtRef[0] = stmt;
+                        if (resources.closed) {{
+                            return null;
+                        }}
+                        if (resources.resultSet == null) {{
+                            resources.connection = {"createConnection()" if streaming else "getConnection()"};
+                            Statement stmt = resources.connection.createStatement();
+                            resources.statement = stmt;
                             stmt.setQueryTimeout({str(self.query_timeout)});
                             stmt.setFetchSize({str(self.fetch_size)});
+                            // Preserve initialization's original autocommit semantics.
                             {self.generate_session_init_statement()}
-                            rsRef[0] = stmt.executeQuery(query);
-                            openResources.add(rsRef[0]);
+                            {"resources.connection.setAutoCommit(false); resources.transactionStarted = true;" if streaming else ""}
+                            resources.resultSet = stmt.executeQuery(query);
                         }}
-                        ResultSet rs = rsRef[0];
+                        ResultSet rs = resources.resultSet;
                         if (rs.next()) {{
                             OutputRow row = new OutputRow();
                             {self.create_output_row_java_code()}
                             return row;
                         }} else {{
-                            closeQuietly(rs);
-                            closeQuietly(stmtRef[0]);
+                            resources.close();
                             return null;
                         }}
                     }} catch (Exception e) {{
-                        closeStream(stmtRef[0], rsRef[0]);
+                        closeStream(resources);
                         // Exception rather than SQLException: this block now also covers
                         // connection and statement setup, whose failures are not always
                         // SQLException.
                         throw new RuntimeException("Ingestion error: JDBC read failed");
                     }}
                 }}).takeWhile(Objects::nonNull)
-                  .onClose(() -> closeStream(stmtRef[0], rsRef[0]));
+                  .onClose(() -> closeStream(resources));
             }}
 
             public Stream<OutputRow> endPartition() {{
@@ -756,6 +805,7 @@ class JDBC:
         # which would otherwise fail to match the UDTF signature.
         jdbc_udtf = f"""
             select result.* from {partition_table}, table({jdbc_ingestion_name}({PARTITION_TABLE_COLUMN_NAME}::VARCHAR)) AS result
+            {DATA_SOURCE_JDBC_SQL_COMMENT}
             """
 
         self.session.sql(jdbc_udtf_registration, _emit_ast=self._emit_ast).collect()
