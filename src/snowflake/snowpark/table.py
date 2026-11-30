@@ -481,7 +481,8 @@ class Table(DataFrame):
         Sampling with a seed is not supported on views or subqueries. This method works on tables so it supports ``seed``.
         This is the main difference between :meth:`DataFrame.sample` and this method.
         However, this method raises ``ValueError`` for change-tracking reads (``changes=``), because Snowflake
-        does not support sampling change-tracking data; sample ``table.cache_result()`` instead. For Iceberg
+        does not support sampling change-tracking data; materialize it with ``cached = table.cache_result()``
+        and sample ``cached`` instead. For Iceberg
         incremental reads, ``seed`` and the SYSTEM | BLOCK sampling method are ignored with a warning.
 
         Args:

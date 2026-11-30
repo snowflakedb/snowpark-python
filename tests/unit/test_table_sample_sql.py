@@ -191,7 +191,7 @@ def offline_session(sql_simplifier_enabled):
 
 def test_sample_on_changes_suggests_cache_result():
     table = make_table(**CHANGES_READ)
-    with pytest.raises(ValueError, match=r"df\.cache_result\(\)\.sample"):
+    with pytest.raises(ValueError, match=r"cached = df\.cache_result\(\)"):
         table.sample(frac=0.5, _emit_ast=False)
 
 

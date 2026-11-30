@@ -6334,7 +6334,7 @@ class DataFrame:
         seed parameter. For seeded sampling of a table, see :meth:`Table.sample`.
         It raises ``ValueError`` on a DataFrame built on a change-tracking read
         (``changes=``), because Snowflake does not support sampling change-tracking
-        data; sample ``df.cache_result()`` instead.
+        data; materialize it with ``cached = df.cache_result()`` and sample ``cached`` instead.
 
         See `SAMPLE <https://docs.snowflake.com/en/sql-reference/constructs/sample>`_
         for SQL sampling semantics.
