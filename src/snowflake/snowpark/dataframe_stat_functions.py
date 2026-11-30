@@ -26,6 +26,7 @@ from snowflake.snowpark._internal.type_utils import ColumnOrName, LiteralType
 from snowflake.snowpark._internal.utils import (
     column_to_bool,
     publicapi,
+    sample_on_change_tracking_read_error,
     validate_sample_seed,
     warning,
 )
@@ -452,7 +453,16 @@ class DataFrameStatFunctions:
             seed: Specifies a seed value to make the sampling deterministic. Can be any integer between 0 and 2147483647 inclusive.
                 Default value is ``None``. This parameter is only supported for :class:`Table`, and it will be ignored
                 if it is specified for :class`DataFrame`.
+
+        Raises ``ValueError`` on a DataFrame built on a change-tracking read (``changes=``), because Snowflake
+        does not support sampling change-tracking data; materialize it with ``cached = df.cache_result()``
+        and sample ``cached`` instead.
         """
+        changes = self._dataframe._change_tracking_read()
+        if changes is not None:
+            raise sample_on_change_tracking_read_error(
+                "DataFrame.stat.sample_by", changes
+            )
 
         stmt = None
         if _emit_ast:
@@ -481,14 +491,10 @@ class DataFrameStatFunctions:
 
         col = _to_col_if_str(col, "sample_by")
         is_table = isinstance(self._dataframe, snowflake.snowpark.Table)
-        # Snowflake rejects seeded sampling on change-tracking and Iceberg incremental reads, and
-        # these are not plain table references, so they can't use the flat SQL below.
-        unseedable_table = is_table and (
-            (
-                self._dataframe._time_travel_config is not None
-                and self._dataframe._time_travel_config.changes is not None
-            )
-            or self._dataframe._iceberg_changes_config is not None
+        # Snowflake rejects seeded sampling on Iceberg incremental reads, and they are not plain
+        # table references, so they can't use the flat SQL below.
+        unseedable_table = (
+            is_table and self._dataframe._iceberg_changes_config is not None
         )
         if seed is not None and is_table and not unseedable_table:
             seed = validate_sample_seed(seed)
@@ -514,8 +520,8 @@ class DataFrameStatFunctions:
             if seed is not None and unseedable_table:
                 warning(
                     "stat.sample_by.unseedable_table",
-                    "`seed` argument is ignored for change-tracking reads and Iceberg incremental reads, "
-                    "which do not support seeded sampling.",
+                    "`seed` argument is ignored for Iceberg incremental reads, which do not support "
+                    "seeded sampling.",
                 )
             elif seed is not None:
                 warning(

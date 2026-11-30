@@ -8786,7 +8786,7 @@ def test_table_changes_end_timestamp_and_stream(session):
         insert_qid = run(f"insert into {table_name} values (1, 'a'), (2, 'b')")
         # the stream offset is right after the insert
         run(f"create stream {stream_name} on table {table_name}")
-        run(f"update {table_name} set v = 'a2' where id = 1")
+        update_qid = run(f"update {table_name} set v = 'a2' where id = 1")
         # leave a gap on both sides of the timestamp so it falls strictly
         # between the update and the delete
         time.sleep(1)
@@ -8805,39 +8805,47 @@ def test_table_changes_end_timestamp_and_stream(session):
         ]
         expected_all = expected_update + [Row(2, "b", "DELETE", False)]
 
-        # END(TIMESTAMP) with a tz-aware datetime stops before the delete
-        assert ts_after_update.tzinfo is not None
-        Utils.check_answer(
-            read(
-                time_travel_mode="at",
-                statement=insert_qid,
-                end_timestamp=ts_after_update,
-            ),
-            expected_update,
-        )
-        # the same point as a string with an offset and an explicit end_timestamp_type
-        Utils.check_answer(
-            read(
-                time_travel_mode="at",
-                statement=insert_qid,
-                end_timestamp=ts_after_update.strftime("%Y-%m-%d %H:%M:%S.%f %z"),
-                end_timestamp_type="TZ",
-            ),
-            expected_update,
-        )
-
         # AT(STREAM) starts at the stream offset
         Utils.check_answer(
             read(time_travel_mode="at", stream=stream_name), expected_all
         )
         Utils.check_answer(
-            read(
-                time_travel_mode="at",
-                stream=stream_name,
-                end_timestamp=ts_after_update,
-            ),
+            read(time_travel_mode="at", stream=stream_name, end_statement=update_qid),
             expected_update,
         )
+
+        # In stored procedures run by the test harness, CURRENT_TIMESTAMP() returns a fixed
+        # time (1967-06-23) from before the table was created, so an END at that time fails
+        # with 000707 there (see SNOW-2312892).
+        if not IS_IN_STORED_PROC:
+            # END(TIMESTAMP) with a tz-aware datetime stops before the delete
+            assert ts_after_update.tzinfo is not None
+            Utils.check_answer(
+                read(
+                    time_travel_mode="at",
+                    statement=insert_qid,
+                    end_timestamp=ts_after_update,
+                ),
+                expected_update,
+            )
+            # the same point as a string with an offset and an explicit end_timestamp_type
+            Utils.check_answer(
+                read(
+                    time_travel_mode="at",
+                    statement=insert_qid,
+                    end_timestamp=ts_after_update.strftime("%Y-%m-%d %H:%M:%S.%f %z"),
+                    end_timestamp_type="TZ",
+                ),
+                expected_update,
+            )
+            Utils.check_answer(
+                read(
+                    time_travel_mode="at",
+                    stream=stream_name,
+                    end_timestamp=ts_after_update,
+                ),
+                expected_update,
+            )
     finally:
         session.sql(f"drop stream if exists {stream_name}").collect()
         Utils.drop_table(session, table_name)
@@ -8912,9 +8920,12 @@ def test_table_changes_sample_not_supported(session):
 )
 @pytest.mark.parametrize("simplifier_enabled", [True, False])
 @pytest.mark.parametrize("reduce_describe", [False, True])
-def test_table_changes_sample_subquery_workaround(
+def test_table_changes_dataframe_sample_not_supported(
     session, changes_table, simplifier_enabled, reduce_describe
 ):
+    # Snowflake does not support sampling change-tracking data, and a SAMPLE clause on a subquery
+    # over a CHANGES read fails with an internal error once the change query is rewritten
+    # (SNOW-4114778), so every way of sampling such a read is rejected before any query runs.
     original = (
         session.sql_simplifier_enabled,
         session.reduce_describe_query_enabled,
@@ -8926,16 +8937,29 @@ def test_table_changes_sample_subquery_workaround(
         changes = session.table(
             table_name, changes="default", time_travel_mode="at", statement=insert_qid
         )
-        sampled = changes.select("*").sample(frac=1.0)
-        # SAMPLE must follow the closing parenthesis of the subquery holding the CHANGES clause
-        sql = " ".join(sampled.queries["queries"][-1].upper().split())
-        assert "CHANGES (INFORMATION => DEFAULT)" in sql
-        assert sql.index("CHANGES") < sql.rindex(") SAMPLE (100.0)")
-        assert sql.count("SAMPLE") == 1
+        for derived in (
+            changes.select("*"),
+            changes.filter(col("id") > 0),
+            changes.select("id", "v", METADATA_ACTION),
+            changes.union_all(changes),
+        ):
+            with pytest.raises(
+                ValueError, match="not supported for change-tracking reads"
+            ):
+                derived.sample(frac=1.0)
+            with pytest.raises(
+                ValueError, match="not supported for change-tracking reads"
+            ):
+                derived.sample(n=1)
+            with pytest.raises(
+                ValueError, match="not supported for change-tracking reads"
+            ):
+                derived.stat.sample_by("id", {1: 1.0, 2: 1.0})
 
-        meta_cols = ["METADATA$ACTION", "METADATA$ISUPDATE", "METADATA$ROW_ID"]
-        assert all(c in sampled.columns for c in meta_cols)
-        assert all(c in [f.name for f in sampled.schema.fields] for c in meta_cols)
+        # the suggested alternative: materialize the changes, then sample them. Keep a reference
+        # to the cached table, or it can be cleaned up before the sample runs.
+        cached = changes.cache_result()
+        sampled = cached.sample(frac=1.0)
         Utils.check_answer(
             sampled.select("id", "v", METADATA_ACTION, METADATA_ISUPDATE),
             [
@@ -8955,7 +8979,7 @@ def test_table_changes_sample_subquery_workaround(
     "config.getoption('local_testing_mode', default=False)",
     reason="Change tracking is not supported in Local Testing",
 )
-def test_sample_by_seed_keeps_time_travel_and_changes(session, changes_table, caplog):
+def test_sample_by_seed_keeps_time_travel_and_rejects_changes(session, changes_table):
     table_name, insert_qid, _, _ = changes_table
     fractions = {1: 1.0, 2: 1.0}
 
@@ -8966,21 +8990,13 @@ def test_sample_by_seed_keeps_time_travel_and_changes(session, changes_table, ca
         [Row(1, "a"), Row(2, "b")],
     )
 
-    # seed is ignored (with a warning) for change-tracking reads, which keep their CHANGES clause
+    # change-tracking reads can't be sampled, with or without a seed
     changes = session.table(
         table_name, changes="default", time_travel_mode="at", statement=insert_qid
     )
-    with caplog.at_level(logging.WARNING):
-        sampled = changes.stat.sample_by("id", fractions, seed=1)
-    assert "change-tracking reads" in caplog.text
-    Utils.check_answer(
-        sampled.select("id", "v", METADATA_ACTION, METADATA_ISUPDATE),
-        [
-            Row(1, "a", "DELETE", True),
-            Row(1, "a2", "INSERT", True),
-            Row(2, "b", "DELETE", False),
-        ],
-    )
+    for seed in (1, None):
+        with pytest.raises(ValueError, match="not supported for change-tracking reads"):
+            changes.stat.sample_by("id", fractions, seed=seed)
 
 
 @pytest.mark.skipif(
