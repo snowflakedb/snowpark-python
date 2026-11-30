@@ -980,8 +980,9 @@ def test_jdbc_security_both_registration_sinks(url):
     session.sql.return_value.__getitem__ = Mock()
     client.read("PARTITIONS")
     calls = session.sql.call_args_list
-    assert len(calls) == 4
-    for index in (0, 2):
+    # Inference register/select/drop, then read register/select.
+    assert len(calls) == 5
+    for index in (0, 3):
         ddl = calls[index].args[0]
         assert "INPUT_" not in ddl
         assert ddl.count("$$") == 2
@@ -1008,8 +1009,9 @@ def _assert_jdbc_correction_registration(
     # read() ends by projecting the UDTF result; only the registered DDL matters.
     session.sql.return_value.__getitem__ = Mock()
     client.read("PARTITIONS")
-    assert session.sql.call_count == 4
-    for index in (0, 2):
+    # Inference register/select/drop, then read register/select.
+    assert session.sql.call_count == 5
+    for index in (0, 3):
         ddl = session.sql.call_args_list[index].args[0]
         assert "CORRECTION_SECRET" not in ddl
         assert ddl.count("$$") == 2
