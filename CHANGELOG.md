@@ -39,6 +39,12 @@
 - Fixed a bug in `DataFrameReader.jdbc` where JDBC connections were not closed when ingestion failed or a stream was closed before exhaustion.
 - Updated `DataFrameReader.jdbc` to remove recognized credential options from URL/properties before registration and reject unsupported or ambiguous connection syntax. Supported forms include simple PostgreSQL/MySQL network URLs, SQL Server braced properties, and unquoted Oracle thin URLs and credential-free descriptors. Credentials must come from the Snowflake secret; arbitrary query and session-initialization SQL is not sanitized. Generated Java literals now preserve special characters, and JDBC failures report static stage messages without driver messages or exception causes.
 
+### Snowpark Local Testing Updates
+
+#### Bug Fixes
+
+- Fixed a bug where expressions on `ShortType` columns raised `OverflowError` for values outside the 8-bit integer range, and arithmetic on `ShortType` and `ByteType` columns could wrap because operands were narrowed to 8-bit integers.
+
 ## 1.58.0 (2026-11-19)
 
 ### Snowpark Python API Updates
