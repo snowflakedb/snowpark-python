@@ -2,6 +2,7 @@
 # Copyright (c) 2012-2025 Snowflake Computing Inc. All rights reserved.
 #
 
+import json
 from unittest import mock
 
 import pytest
@@ -18,6 +19,7 @@ from snowflake.snowpark._internal.document_reader import (
     cast_extracted_field,
     details_answer,
     extract_with_split_procedure,
+    listed_prefix_length,
     merge_extract_error,
     output_columns,
     prompt_model,
@@ -560,6 +562,43 @@ class TestAccessUsageComment:
         # The path appears exactly once, inside the LIST clause -- not duplicated
         # into the trailing comment.
         assert query.count("secret_docs") == 1
+
+
+class TestListedPrefixLength:
+    """LIST names a file of an external stage by its full URL, so the reader cuts the
+    stage's URL off the listed name instead of the stage's own name."""
+
+    @staticmethod
+    def _session(url):
+        session = mock.MagicMock()
+        value = json.dumps([url]) if url is not None else ""
+        session.sql.return_value.collect.return_value = [
+            {
+                "parent_property": "STAGE_LOCATION",
+                "property": "URL",
+                "property_value": value,
+            }
+        ]
+        return session
+
+    def test_external_stage_uses_the_url_length(self):
+        session = self._session("s3://bucket/pre/")
+        assert listed_prefix_length(session, "@DB.SCH.EXT/sub/") == (
+            "@DB.SCH.EXT",
+            len("s3://bucket/pre/"),
+        )
+        session.sql.assert_called_once_with("DESC STAGE DB.SCH.EXT")
+
+    def test_internal_stage_keeps_the_stage_name_length(self):
+        assert listed_prefix_length(self._session(None), "@mystage/a.pdf") == (
+            "@mystage",
+            len("mystage/"),
+        )
+
+    def test_user_stage_is_not_described(self):
+        session = self._session("s3://bucket/pre/")
+        assert listed_prefix_length(session, "@~/docs/") == ("@~", 0)
+        session.sql.assert_not_called()
 
 
 # ---------------------------------------------------------------------------

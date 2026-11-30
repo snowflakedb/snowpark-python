@@ -4,6 +4,7 @@
 
 import json
 import os
+import re
 import weakref
 from typing import Any, Dict, List, Optional, Tuple, TYPE_CHECKING
 
@@ -243,14 +244,51 @@ def split_stage(path: str) -> Tuple[str, int]:
     return stage, len(name) + 1
 
 
+_IDENTIFIER_PART = r'(?:[A-Za-z_][A-Za-z0-9_$]*|"(?:[^"]|"")+")'
+_STAGE_NAME_PATTERN = re.compile(rf"{_IDENTIFIER_PART}(?:\.{_IDENTIFIER_PART}){{0,2}}")
+
+
+def external_stage_url(session: "Session", stage: str) -> Optional[str]:
+    """The URL of the named ``stage`` ('s3://bucket/prefix/') when it is an external
+    stage, and None for an internal one. LIST names a file of an external stage by its
+    full URL instead of '<stage name>/<relative path>' (see ``split_stage``). None as
+    well when the stage cannot be described, which keeps the internal-stage naming. A
+    copy of ``external_stage_url`` in ``document_extract_proc.py``, which is uploaded
+    standalone."""
+    # The name goes into the statement as an identifier, so anything that is not a
+    # plain (optionally qualified, optionally quoted) stage name is not described.
+    if not _STAGE_NAME_PATTERN.fullmatch(stage[1:]):
+        return None
+    try:
+        for row in session.sql(f"DESC STAGE {stage[1:]}").collect():
+            if row["parent_property"] == "STAGE_LOCATION" and row["property"] == "URL":
+                urls = json.loads(row["property_value"] or "[]")
+                if urls:
+                    return urls[0] if urls[0].endswith("/") else urls[0] + "/"
+    except Exception:
+        return None
+    return None
+
+
+def listed_prefix_length(session: "Session", path: str) -> Tuple[str, int]:
+    """``split_stage(path)``, with the length of the stage's URL instead of its name
+    when ``path`` is on an external stage, whose files LIST names by their URL."""
+    stage, listed_prefix = split_stage(path)
+    if listed_prefix:
+        url = external_stage_url(session, stage)
+        if url is not None:
+            listed_prefix = len(url)
+    return stage, listed_prefix
+
+
 def access(
     session: "Session", path: str, options: DocumentReaderOptions
 ) -> "DataFrame":
     # The plain string path is kept as its own column because the PDF UDTF takes a
     # path string, not a FILE value. Each file is referenced through the stage as the
     # user wrote it (see split_stage), so it resolves for user and table stages, quoted
-    # names and stages outside the current schema.
-    stage, listed_prefix = split_stage(path)
+    # names, stages outside the current schema and external stages.
+    stage, listed_prefix = listed_prefix_length(session, path)
     stage_path = concat(lit(f"{stage}/"), substring(col('"name"'), listed_prefix + 1))
     files_df = session.sql(
         f"LIST {quote_stage_path(path)} {usage_comment(options)}"

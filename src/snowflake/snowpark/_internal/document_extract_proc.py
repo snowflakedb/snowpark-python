@@ -968,10 +968,42 @@ def split_stage(path: str) -> Tuple[str, int]:
     return stage, len(name) + 1
 
 
-def qualify_listed_name(path: str, listed_name: str) -> str:
+_IDENTIFIER_PART = r'(?:[A-Za-z_][A-Za-z0-9_$]*|"(?:[^"]|"")+")'
+_STAGE_NAME_PATTERN = re.compile(rf"{_IDENTIFIER_PART}(?:\.{_IDENTIFIER_PART}){{0,2}}")
+
+
+def external_stage_url(session: Session, stage: str) -> Optional[str]:
+    """The URL of the named ``stage`` ('s3://bucket/prefix/') when it is an external
+    stage, and None for an internal one. LIST names a file of an external stage by its
+    full URL instead of '<stage name>/<relative path>' (see ``split_stage``). None as
+    well when the stage cannot be described, which keeps the internal-stage naming. A
+    copy of ``external_stage_url`` in ``document_reader.py``, which cannot import this
+    file."""
+    # The name goes into the statement as an identifier, so anything that is not a
+    # plain (optionally qualified, optionally quoted) stage name is not described.
+    if not _STAGE_NAME_PATTERN.fullmatch(stage[1:]):
+        return None
+    try:
+        for row in session.sql(f"DESC STAGE {stage[1:]}").collect():
+            if row["parent_property"] == "STAGE_LOCATION" and row["property"] == "URL":
+                urls = json.loads(row["property_value"] or "[]")
+                if urls:
+                    return urls[0] if urls[0].endswith("/") else urls[0] + "/"
+    except Exception:
+        return None
+    return None
+
+
+def qualify_listed_name(
+    path: str, listed_name: str, stage_url: Optional[str] = None
+) -> str:
     """A reference to a file LIST returned for ``path`` (see ``split_stage``) that
-    resolves regardless of the session's current database and schema."""
+    resolves regardless of the session's current database and schema. ``stage_url`` is
+    the URL of an external stage (see ``external_stage_url``), whose files LIST names
+    by their URL."""
     stage, listed_prefix = split_stage(path)
+    if stage_url is not None and listed_name.startswith(stage_url):
+        return f"{stage}/{listed_name[len(stage_url):]}"
     return f"{stage}/{listed_name[listed_prefix:]}"
 
 
@@ -1491,8 +1523,10 @@ class DocumentExtraction:
     def list_files(self, path: str) -> List[Tuple[str, Optional[int]]]:
         """Every file under ``path`` as ``(stage reference, listed size)``. Listing the
         path itself failing stops the read: there is nothing to report per file."""
+        stage, listed_prefix = split_stage(path)
+        stage_url = external_stage_url(self.session, stage) if listed_prefix else None
         return [
-            (qualify_listed_name(path, row["name"]), listed_size(row))
+            (qualify_listed_name(path, row["name"], stage_url), listed_size(row))
             for row in self.session.sql(f"LIST {quote_stage_path(path)}").collect()
         ]
 
