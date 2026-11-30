@@ -9620,6 +9620,31 @@ def test_zz_diag_changes_end_timestamp_sp(session):
         run_variants("stream", *setup(with_stream=True, gap=1))
         run_variants("nostream", *setup(with_stream=False, gap=1))
         run_variants("nostream_gap5", *setup(with_stream=False, gap=5))
+
+        # are the failing conditions present in this environment?
+        name, insert_qid, _ = setup(with_stream=False, gap=0)
+        try:
+            session.sql(
+                f"select * from (select * from {name} changes (information => default) "
+                f"at (statement => '{insert_qid}')) sample (100)"
+            ).collect()
+            results["probe.raw_sample_over_changes"] = "ok"
+        except Exception as e:  # noqa: BLE001
+            results["probe.raw_sample_over_changes"] = "err " + str(e)[:140]
+        changes = session.table(
+            name, changes="default", time_travel_mode="at", statement=insert_qid
+        )
+        try:
+            changes.select("*").sample(frac=1.0)
+            results["probe.client_guard"] = "no error"
+        except ValueError:
+            results["probe.client_guard"] = "ValueError"
+        try:
+            results["probe.cache_result_sample_rows"] = len(
+                changes.cache_result().sample(frac=1.0).collect()
+            )
+        except Exception as e:  # noqa: BLE001
+            results["probe.cache_result_sample_rows"] = "err " + str(e)[:140]
     finally:
         for kind, name in reversed(created):
             session.sql(f"drop {kind} if exists {name}").collect()
