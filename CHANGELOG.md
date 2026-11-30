@@ -16,6 +16,7 @@
 - Hardened credential handling in `DataFrameReader.jdbc`: credentials come from Snowflake secrets, unsupported connection syntax is rejected, and driver error details are suppressed. Fixed special-character escaping in generated Java.
 - Fixed a bug in `DataFrameReader.jdbc` where `session_init_statement` and `query_timeout` were not applied during schema inference.
 - Fixed `DataFrameReader.jdbc` compilation errors for special-character, keyword and case-distinct column names, and function-signature length errors for wide tables.
+- Fixed a bug that `DataFrame.to_pandas()` and other schema-dependent operations failed on `session.sql(...)` for statements that cannot be described, such as `BEGIN`, `COMMIT` and `ROLLBACK`. With `snowflake-connector-python` 5.x the failure was a `TypeError`.
 
 ## 1.59.0 (2026-11-30)
 

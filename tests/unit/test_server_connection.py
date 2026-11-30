@@ -10,7 +10,9 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from snowflake.connector.errors import ProgrammingError
 from snowflake.snowpark import Session
+from snowflake.snowpark._internal.analyzer.schema_utils import analyze_attributes
 from snowflake.snowpark._internal.analyzer.snowflake_plan import Query, SnowflakePlan
 from snowflake.snowpark._internal.utils import IS_V5_DRIVER
 
@@ -18,6 +20,7 @@ if IS_V5_DRIVER:
     from snowflake.connector.errors import ReauthenticationRequest
 else:
     from snowflake.connector.network import ReauthenticationRequest
+from snowflake.snowpark.types import StringType
 from snowflake.snowpark.exceptions import (
     SnowparkFetchDataException,
     SnowparkQueryCancelledException,
@@ -273,3 +276,62 @@ def test_to_data_or_iter_exempts_query_id_results_from_json_fallback(
     assert cursor.fetchall.called is not expected_pandas_fetch
     if expected_pandas_fetch:
         assert result is not cursor.fetchall.return_value
+
+
+@pytest.mark.parametrize(
+    "describe_kwargs",
+    [
+        {"return_value": None},
+        {"side_effect": ProgrammingError("can not be prepared", errno=7)},
+    ],
+)
+def test_get_result_attributes_for_statement_that_cannot_be_prepared(
+    mock_server_connection, describe_kwargs
+):
+    with mock.patch(
+        "snowflake.snowpark._internal.server_connection.run_new_describe",
+        **describe_kwargs,
+    ):
+        attributes = mock_server_connection.get_result_attributes("begin")
+
+    assert [(a.name, a.datatype) for a in attributes] == [('"status"', StringType())]
+
+
+def test_get_result_attributes_raises_other_describe_errors(mock_server_connection):
+    with mock.patch(
+        "snowflake.snowpark._internal.server_connection.run_new_describe",
+        side_effect=ProgrammingError("SQL compilation error", errno=904),
+    ):
+        with pytest.raises(ProgrammingError, match="SQL compilation error"):
+            mock_server_connection.get_result_attributes("select bad_column")
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "begin",
+        "BEGIN;",
+        "begin transaction",
+        "begin work",
+        "begin name my_txn",
+        "start transaction",
+        "commit",
+        "commit work",
+        "rollback",
+    ],
+)
+def test_analyze_attributes_skips_describe_for_transaction_control(sql):
+    session = MagicMock()
+
+    attributes = analyze_attributes(sql, session)
+
+    session._get_result_attributes.assert_not_called()
+    assert [(a.name, a.datatype) for a in attributes] == [('"status"', StringType())]
+
+
+def test_analyze_attributes_describes_scripting_block():
+    session = MagicMock()
+
+    analyze_attributes("begin return 1; end;", session)
+
+    session._get_result_attributes.assert_called_once()

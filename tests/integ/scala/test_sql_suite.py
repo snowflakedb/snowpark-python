@@ -236,3 +236,20 @@ def test_sql_set_variable_to_pandas(session):
     result = uncollected.to_pandas()
     assert result['"status"'][0] == "Statement executed successfully."
     assert session.sql("select $temp_snowpark_test_variable").collect() == [Row(100)]
+
+
+@pytest.mark.skipif(
+    IS_IN_STORED_PROC, reason="transactions are not supported in stored proc"
+)
+def test_sql_transaction_control_to_pandas(session):
+    try:
+        import pandas  # noqa: F401
+    except ImportError:
+        pytest.skip("test requires pandas")
+
+    try:
+        result = session.sql("begin").to_pandas()
+        assert list(result.columns) == ['"status"']
+    finally:
+        result = session.sql("commit").to_pandas()
+        assert list(result.columns) == ['"status"']
