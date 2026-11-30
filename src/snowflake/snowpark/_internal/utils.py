@@ -2968,3 +2968,17 @@ def validate_sample_seed(seed: Optional[Any]) -> Optional[int]:
             f"'seed' must be an integer between 0 and 2147483647, got {seed!r}."
         )
     return value
+
+
+def sample_on_change_tracking_read_error(api_name: str, changes: str) -> ValueError:
+    """Returns the error raised when ``api_name`` samples a change-tracking read (``changes=``).
+
+    Snowflake does not support sampling change-tracking data: a SAMPLE clause on the CHANGES
+    reference is rejected, and one on a subquery over it fails with an internal error once
+    Snowflake rewrites the change query.
+    """
+    return ValueError(
+        f"{api_name} is not supported for change-tracking reads (changes={changes.lower()!r}) "
+        "because Snowflake does not support sampling change-tracking data. Materialize the "
+        "changes first and sample the result, e.g. df.cache_result().sample(...)."
+    )

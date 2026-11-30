@@ -70,11 +70,16 @@ from snowflake.snowpark._internal.analyzer.select_statement import (
     SET_INTERSECT,
     SET_UNION,
     SET_UNION_ALL,
+    Selectable,
+    SelectableEntity,
     SelectSnowflakePlan,
     SelectStatement,
     SelectTableFunction,
 )
-from snowflake.snowpark._internal.analyzer.snowflake_plan import PlanQueryType
+from snowflake.snowpark._internal.analyzer.snowflake_plan import (
+    PlanQueryType,
+    SnowflakePlan,
+)
 from snowflake.snowpark._internal.analyzer.snowflake_plan_node import (
     CopyIntoTableNode,
     DynamicTableCreateMode,
@@ -82,6 +87,7 @@ from snowflake.snowpark._internal.analyzer.snowflake_plan_node import (
     LogicalPlan,
     SaveMode,
     SnowflakeCreateTable,
+    SnowflakeTable,
     TableCreationSource,
     ReadFileNode,
 )
@@ -182,6 +188,7 @@ from snowflake.snowpark._internal.utils import (
     publicapi,
     quote_name,
     random_name_for_temp_object,
+    sample_on_change_tracking_read_error,
     str_to_enum,
     validate_object_name,
     global_counter,
@@ -6325,6 +6332,9 @@ class DataFrame:
         if the input contains fewer rows. Neither form guarantees row order.
         Repeated executions can return different samples; this method has no
         seed parameter. For seeded sampling of a table, see :meth:`Table.sample`.
+        It raises ``ValueError`` on a DataFrame built on a change-tracking read
+        (``changes=``), because Snowflake does not support sampling change-tracking
+        data; sample ``df.cache_result()`` instead.
 
         See `SAMPLE <https://docs.snowflake.com/en/sql-reference/constructs/sample>`_
         for SQL sampling semantics.
@@ -6346,6 +6356,9 @@ class DataFrame:
             >>> assert fixed_sample.count() == 5
         """
         DataFrame._validate_sample_input(frac, n)
+        changes = self._change_tracking_read()
+        if changes is not None:
+            raise sample_on_change_tracking_read_error("DataFrame.sample", changes)
 
         stmt = None
         if _emit_ast:
@@ -6385,6 +6398,36 @@ class DataFrame:
             )
         if n is not None and n < 0:
             raise ValueError(f"'n' value {n} must be greater than 0")
+
+    def _change_tracking_read(self) -> Optional[str]:
+        """Returns the ``changes`` value of a change-tracking read (CHANGES clause) this DataFrame
+        is built on, or ``None`` if it reads none."""
+        nodes = [
+            self._select_statement if self._select_statement is not None else self._plan
+        ]
+        seen = set()
+        while nodes:
+            node = nodes.pop()
+            if node is None or id(node) in seen:
+                continue
+            seen.add(id(node))
+            table = node.entity if isinstance(node, SelectableEntity) else node
+            if (
+                isinstance(table, SnowflakeTable)
+                and table.time_travel_config is not None
+                and table.time_travel_config.changes is not None
+            ):
+                return table.time_travel_config.changes
+            if isinstance(node, SnowflakePlan):
+                nodes.append(node.source_plan)
+            elif isinstance(node, Selectable):
+                # SelectSnowflakePlan and SelectTableFunction report the children of the plan
+                # they wrap, so visit the wrapped plan itself to reach its source plan.
+                nodes.append(getattr(node, "_snowflake_plan", None))
+                nodes.extend(node.children_plan_nodes)
+            elif isinstance(node, LogicalPlan):
+                nodes.extend(getattr(node, "children", None) or ())
+        return None
 
     @property
     def na(self) -> DataFrameNaFunctions:

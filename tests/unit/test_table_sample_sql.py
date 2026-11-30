@@ -7,10 +7,15 @@ from unittest import mock
 import numpy as np
 import pytest
 
+from snowflake.snowpark._internal.analyzer.expression import Attribute
+from snowflake.snowpark._internal.server_connection import ServerConnection
 from snowflake.snowpark._internal.utils import TimeTravelConfig
 from snowflake.snowpark.dataframe import DataFrame
 from snowflake.snowpark.dataframe_stat_functions import DataFrameStatFunctions
+from snowflake.snowpark.functions import col
+from snowflake.snowpark.session import Session
 from snowflake.snowpark.table import Table
+from snowflake.snowpark.types import IntegerType
 
 
 def make_table(**time_travel_kwargs):
@@ -25,6 +30,7 @@ def make_table(**time_travel_kwargs):
     table._session._conn = mock.MagicMock()
     table._session.reduce_describe_query_enabled = False
     table._plan = mock.MagicMock()
+    table._select_statement = None
     return table
 
 
@@ -157,6 +163,7 @@ def test_sample_by_accepts_string_seed():
 @pytest.mark.parametrize("seed", ["abc", 1.5, -1, True])
 def test_sample_by_ignored_seed_only_warns(seed):
     df = mock.MagicMock(spec=DataFrame)
+    df._change_tracking_read.return_value = None
     df._session = mock.MagicMock()
     df._session.conf.get.return_value = False
     stat = DataFrameStatFunctions(df)
@@ -165,3 +172,102 @@ def test_sample_by_ignored_seed_only_warns(seed):
     ), mock.patch("snowflake.snowpark.dataframe_stat_functions.warning") as warn:
         stat.sample_by("c", {1: 0.5}, seed=seed, _emit_ast=False)
     warn.assert_called_once()
+
+
+CHANGES_READ = {"changes": "default", "time_travel_mode": "at", "statement": "q1"}
+
+
+def offline_session(sql_simplifier_enabled):
+    """A Session that builds plans without a connection; every describe returns column A."""
+    conn = mock.create_autospec(ServerConnection)
+    conn._conn = mock.MagicMock()
+    conn._thread_safe_session_enabled = True
+    conn._telemetry_client = mock.MagicMock()
+    conn.get_result_attributes.return_value = [Attribute('"A"', IntegerType())]
+    session = Session(conn)
+    session._sql_simplifier_enabled = sql_simplifier_enabled
+    return session
+
+
+def test_sample_on_changes_suggests_cache_result():
+    table = make_table(**CHANGES_READ)
+    with pytest.raises(ValueError, match=r"df\.cache_result\(\)\.sample"):
+        table.sample(frac=0.5, _emit_ast=False)
+
+
+@pytest.mark.parametrize("sql_simplifier_enabled", [True, False])
+@pytest.mark.parametrize(
+    "derive",
+    [
+        lambda session, df: df,
+        lambda session, df: df.select("*"),
+        lambda session, df: df.filter(col("A") > 1),
+        lambda session, df: df.select("*").select("*"),
+        lambda session, df: df.limit(5),
+        lambda session, df: df.sort(col("A")),
+        lambda session, df: session.table("U").union_all(df),
+        lambda session, df: session.table("U").join(df),
+    ],
+    ids=[
+        "table",
+        "select",
+        "filter",
+        "nested_select",
+        "limit",
+        "sort",
+        "union_all",
+        "join",
+    ],
+)
+def test_sampling_rejected_on_dataframes_built_on_changes(
+    sql_simplifier_enabled, derive
+):
+    session = offline_session(sql_simplifier_enabled)
+    df = derive(session, session.table("T", **CHANGES_READ))
+    assert df._change_tracking_read() == "DEFAULT"
+    with pytest.raises(
+        ValueError,
+        match=r"DataFrame\.sample is not supported for change-tracking reads \(changes='default'\)",
+    ):
+        DataFrame.sample(df, frac=0.5, _emit_ast=False)
+    with pytest.raises(
+        ValueError,
+        match=r"DataFrame\.stat\.sample_by is not supported for change-tracking reads",
+    ):
+        df.stat.sample_by("A", {1: 0.5}, _emit_ast=False)
+    with pytest.raises(ValueError, match="not supported for change-tracking reads"):
+        df.stat.sample_by("A", {1: 0.5}, seed=1, _emit_ast=False)
+
+
+@pytest.mark.parametrize("sql_simplifier_enabled", [True, False])
+def test_sampling_rejected_on_changes_read_through_reader_options(
+    sql_simplifier_enabled,
+):
+    session = offline_session(sql_simplifier_enabled)
+    df = (
+        session.read.option("changes", "append_only")
+        .option("time_travel_mode", "at")
+        .option("statement", "q1")
+        .table("T")
+    )
+    assert df._change_tracking_read() == "APPEND_ONLY"
+    with pytest.raises(ValueError, match=r"\(changes='append_only'\)"):
+        DataFrame.sample(df.select("*"), n=3, _emit_ast=False)
+
+
+@pytest.mark.parametrize("sql_simplifier_enabled", [True, False])
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda session: session.table("U"),
+        lambda session: session.table("U", time_travel_mode="at", statement="q1"),
+        lambda session: session.table("U").filter(col("A") > 1),
+        lambda session: session.table("U").union_all(session.table("V")),
+    ],
+    ids=["table", "time_travel", "filter", "union_all"],
+)
+def test_sampling_allowed_without_changes_read(sql_simplifier_enabled, make):
+    session = offline_session(sql_simplifier_enabled)
+    df = make(session)
+    assert df._change_tracking_read() is None
+    DataFrame.sample(df, frac=0.5, _emit_ast=False)
