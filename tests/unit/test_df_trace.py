@@ -28,6 +28,16 @@ from snowflake.snowpark._internal.df_trace import (
 SRC_DIR = Path(snowflake.snowpark.__file__).parent
 
 
+@pytest.fixture(autouse=True)
+def reset_features(monkeypatch):
+    for flag in (
+        "_debug_eager_schema_validation",
+        "_enable_dataframe_trace_on_error",
+        "_enable_trace_sql_errors_to_dataframe",
+    ):
+        monkeypatch.setattr(context, flag, False)
+
+
 # ------------------------------------------------------------------ capture
 def _capture_both():
     lite = capture_user_src_position(2)
@@ -517,6 +527,28 @@ def test_tracing_flags_on_follows_the_tracing_flags():
         assert tracing_flags_on() is False
     finally:
         context.configure_development_features()
+
+
+@pytest.mark.parametrize(
+    "feature",
+    ["enable_dataframe_trace_on_error", "enable_trace_sql_errors_to_dataframe"],
+)
+def test_tracing_configuration_applies_to_existing_and_later_sessions(feature):
+    from unittest import mock
+
+    from snowflake.snowpark._internal.df_trace import is_tracing_enabled
+
+    first = mock.Mock(_conn=mock.Mock())
+    second = mock.Mock(_conn=mock.Mock())
+    assert not is_tracing_enabled(first)
+    assert not is_tracing_enabled(second)
+    context.configure_development_features(**{feature: True})
+    later = mock.Mock(_conn=mock.Mock())
+    for session in (first, second, later):
+        assert is_tracing_enabled(session)
+    context.configure_development_features(**{feature: False})
+    for session in (first, second, later):
+        assert not is_tracing_enabled(session)
 
 
 def test_local_testing_sessions_are_not_tracing():

@@ -57,11 +57,11 @@ def ast_state():
 
 
 @pytest.fixture(autouse=True)
-def reset_features(sessions, ast_state):
-    context.configure_development_features()
+def reset_features(sessions, ast_state, monkeypatch):
+    for attr in FLAGS.values():
+        monkeypatch.setattr(context, attr, False)
     ast_state["calls"].clear()
     yield
-    context.configure_development_features()
 
 
 def current_flags():

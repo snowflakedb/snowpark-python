@@ -330,11 +330,17 @@ def test_jdbc_connection_error(session, udtf_configs, jar_path):
         "imports": [jar_path],
     }
 
-    # Invalid URL
-    with pytest.raises(SnowparkSQLException, match="Failed to create JDBC connection"):
-        session.read.jdbc(
-            url="jdbc:invalid:url", udtf_configs=udtf_configs, query=SELECT_QUERY
-        ).collect()
+    # Unsupported URLs must be rejected before submitting any SQL.
+    with session.query_history(include_error=True, include_describe=True) as history:
+        with pytest.raises(
+            ValueError,
+            match="^Unsupported or malformed JDBC URL; use a supported connection URL "
+            "and the secret for credentials$",
+        ):
+            session.read.jdbc(
+                url="jdbc:invalid:url", udtf_configs=udtf_configs, query=SELECT_QUERY
+            ).collect()
+    assert history.queries == []
 
     # secret not in EAI
     with pytest.raises(
@@ -372,9 +378,9 @@ def test_empty_query(session, udtf_configs):
 def test_postgres_multiple_partitions_execute(session, postgres_udtf_configs):
     """Actually execute a partitioned read, not just check the generated SQL.
 
-    Each partition is a separate ``process()`` invocation on its own handler
-    instance, so this covers the repeated-invocation path that only renders as
-    SQL strings in ``test_partitions``.
+    Each partition is a separate ``process()`` invocation, so this covers the
+    repeated-invocation path that only renders as SQL strings in
+    ``test_partitions``.
     """
     row_count = 100
     df = session.read.jdbc(
@@ -391,6 +397,24 @@ def test_postgres_multiple_partitions_execute(session, postgres_udtf_configs):
     assert ids == list(range(1, row_count + 1))
 
 
+def test_postgres_many_partitions_share_handler(session, postgres_udtf_configs):
+    """SNOW-4537762: with many partitions Snowflake routes several partition rows
+    to one handler instance, so ``process()`` runs more than once per handler and
+    must not reuse a connection closed by the previous call."""
+    row_count = 2000
+    df = session.read.jdbc(
+        url=POSTGRES_URL,
+        udtf_configs=postgres_udtf_configs,
+        query=f"select i as id from generate_series(1,{row_count}) i",
+        column="ID",
+        lower_bound=1,
+        upper_bound=row_count,
+        num_partitions=200,
+    )
+    ids = sorted(int(row["ID"]) for row in df.collect())
+    assert ids == list(range(1, row_count + 1))
+
+
 def test_postgres_invalid_query_reports_ingestion_error(session, postgres_udtf_configs):
     """A source-side query failure must keep the ``Ingestion error: `` prefix.
 
@@ -398,12 +422,15 @@ def test_postgres_invalid_query_reports_ingestion_error(session, postgres_udtf_c
     guards the in-lambda handler catching ``Exception`` rather than only
     ``SQLException``.
     """
+    # A predicate is used only during ingestion, so inference must succeed first.
+    df = session.read.jdbc(
+        url=POSTGRES_URL,
+        udtf_configs=postgres_udtf_configs,
+        query="SELECT 1 AS id",
+        predicates=["missing_ingestion_column = 1"],
+    )
     with pytest.raises(SnowparkSQLException, match="Ingestion error: "):
-        session.read.jdbc(
-            url=POSTGRES_URL,
-            udtf_configs=postgres_udtf_configs,
-            query="select no_such_column from no_such_table",
-        ).collect()
+        df.collect()
 
 
 def test_connect_postgres(session, postgres_udtf_configs):
@@ -423,8 +450,8 @@ def test_postgres_session_init_statement(
 ):
     with pytest.raises(
         SnowparkSQLException,
-        match="canceling statement due to user request",
-    ):
+        match="Ingestion error: JDBC read failed",
+    ) as exc_info:
         session.read.jdbc(
             url=POSTGRES_URL,
             udtf_configs=postgres_udtf_configs,
@@ -432,6 +459,19 @@ def test_postgres_session_init_statement(
             query_timeout=1,
             session_init_statement=session_init_statement,
         ).collect()
+    error_message = str(exc_info.value)
+    assert "canceling statement due to user request" not in error_message
+    assert "org.postgresql.util.PSQLException" not in error_message
+
+    # The same initialization and query must succeed when the timeout permits it.
+    df = session.read.jdbc(
+        url=POSTGRES_URL,
+        udtf_configs=postgres_udtf_configs,
+        query=POSTGRES_SELECT_QUERY,
+        query_timeout=30,
+        session_init_statement=session_init_statement,
+    ).order_by("BIGSERIAL_COL")
+    assert df.collect() == postgres_expected_data
 
 
 def test_telemetry(session, udtf_configs):
