@@ -459,11 +459,12 @@ class JDBC:
             else "PACKAGES=('com.snowflake:snowpark:latest')"
         )
         self.secret_sql = f"SECRETS = ('cred' = {self.secret})"
-        self._dbms = get_jdbc_dbms(url)
         # Per-column JDBC getter, set by to_snow_type(); empty means getString().
         self._column_readers = []
         self._infer_schema_successful = True
         self.secret_detector()
+        # After secret_detector(), which rejects a URL that is not a string.
+        self._dbms = get_jdbc_dbms(self.url)
 
     @cached_property
     def schema(self) -> StructType:
