@@ -455,7 +455,8 @@ class DataFrameStatFunctions:
                 if it is specified for :class`DataFrame`.
 
         Raises ``ValueError`` on a DataFrame built on a change-tracking read (``changes=``), because Snowflake
-        does not support sampling change-tracking data; sample ``df.cache_result()`` instead.
+        does not support sampling change-tracking data; materialize it with ``cached = df.cache_result()``
+        and sample ``cached`` instead.
         """
         changes = self._dataframe._change_tracking_read()
         if changes is not None:

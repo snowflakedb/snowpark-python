@@ -2980,5 +2980,6 @@ def sample_on_change_tracking_read_error(api_name: str, changes: str) -> ValueEr
     return ValueError(
         f"{api_name} is not supported for change-tracking reads (changes={changes.lower()!r}) "
         "because Snowflake does not support sampling change-tracking data. Materialize the "
-        "changes first and sample the result, e.g. df.cache_result().sample(...)."
+        "changes first and sample the materialized table, e.g. cached = df.cache_result() "
+        "and then cached.sample(...)."
     )

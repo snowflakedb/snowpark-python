@@ -8956,8 +8956,10 @@ def test_table_changes_dataframe_sample_not_supported(
             ):
                 derived.stat.sample_by("id", {1: 1.0, 2: 1.0})
 
-        # the suggested alternative: materialize the changes, then sample them
-        sampled = changes.cache_result().sample(frac=1.0)
+        # the suggested alternative: materialize the changes, then sample them. Keep a reference
+        # to the cached table, or it can be cleaned up before the sample runs.
+        cached = changes.cache_result()
+        sampled = cached.sample(frac=1.0)
         Utils.check_answer(
             sampled.select("id", "v", METADATA_ACTION, METADATA_ISUPDATE),
             [
