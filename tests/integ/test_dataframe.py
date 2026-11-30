@@ -9516,3 +9516,97 @@ def test_iceberg_branch_time_travel_dataframe_reader_option(session):
         session.read.option("version_ref", branch_name).table(table_fqn).collect()
     )
     assert via_branch == via_version_ref
+
+
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="Change tracking is not supported in Local Testing",
+)
+def test_zz_diag_changes_end_timestamp_sp(session):
+    """TEMPORARY DIAGNOSTIC, DO NOT MERGE: which END (TIMESTAMP => ...) forms work here.
+
+    Always fails with a one-line summary so the results show up in the Buildkite report.
+    A correct END stops after the update and before the delete: 2 rows.
+    """
+    results = {}
+
+    def scalar(sql):
+        try:
+            return str(session.sql(sql).collect()[0][0])
+        except Exception as e:  # noqa: BLE001
+            return "ERR " + str(e)[:120]
+
+    results["version"] = scalar("select current_version()")
+    for param in (
+        "ENABLE_STREAM_ON_TABLE_CQRV2",
+        "STREAM_REWRITE_IN_PLANNER_BY_KIND",
+        "TIMEZONE",
+        "TIMESTAMP_TYPE_MAPPING",
+    ):
+        try:
+            rows = session.sql(f"show parameters like '{param}' in session").collect()
+            results[param] = rows[0]["value"] if rows else None
+        except Exception as e:  # noqa: BLE001
+            results[param] = "ERR " + str(e)[:80]
+
+    created = []
+
+    def setup(with_stream, gap):
+        name = Utils.random_name_for_temp_object(TempObjectType.TABLE)
+        session.sql(
+            f"create temp table {name} (id int, v string) change_tracking = true"
+        ).collect()
+        created.append(("table", name))
+        job = session.sql(f"insert into {name} values (1, 'a'), (2, 'b')").collect_nowait()
+        job.result()
+        if with_stream:
+            stream = Utils.random_name_for_temp_object(TempObjectType.TABLE)
+            session.sql(f"create stream {stream} on table {name}").collect()
+            created.append(("stream", stream))
+        session.sql(f"update {name} set v = 'a2' where id = 1").collect()
+        time.sleep(gap)
+        ts = session.sql("select current_timestamp()").collect()[0][0]
+        time.sleep(1)
+        session.sql(f"delete from {name} where id = 2").collect()
+        return name, job.query_id, ts
+
+    def run_variants(prefix, name, insert_qid, ts):
+        utc = ts.astimezone(datetime.timezone.utc)
+        base = (
+            f"select * from {name} changes (information => default) "
+            f"at (statement => '{insert_qid}')"
+        )
+        forms = {
+            "tz_local": f"to_timestamp_tz('{ts}')",
+            "tz_utc": f"to_timestamp_tz('{utc}')",
+            "ltz_local": f"to_timestamp_ltz('{ts}')",
+            "ntz_utc_wallclock": f"'{utc.replace(tzinfo=None)}'::timestamp_ntz",
+            "ntz_local_wallclock": f"'{ts.replace(tzinfo=None)}'::timestamp_ntz",
+        }
+        try:
+            df = session.table(
+                name,
+                changes="default",
+                time_travel_mode="at",
+                statement=insert_qid,
+                end_timestamp=ts,
+            )
+            results[f"{prefix}.api"] = {"rows": len(df.collect())}
+        except Exception as e:  # noqa: BLE001
+            results[f"{prefix}.api"] = {"err": str(e)[:150]}
+        for key, expr in forms.items():
+            try:
+                rows = session.sql(f"{base} end (timestamp => {expr})").collect()
+                results[f"{prefix}.{key}"] = {"rows": len(rows)}
+            except Exception as e:  # noqa: BLE001
+                results[f"{prefix}.{key}"] = {"err": str(e)[:150]}
+        results[f"{prefix}.ts"] = str(ts)
+
+    try:
+        run_variants("stream", *setup(with_stream=True, gap=1))
+        run_variants("nostream", *setup(with_stream=False, gap=1))
+        run_variants("nostream_gap5", *setup(with_stream=False, gap=5))
+    finally:
+        for kind, name in reversed(created):
+            session.sql(f"drop {kind} if exists {name}").collect()
+    pytest.fail("DIAG " + json.dumps(results, sort_keys=True))
