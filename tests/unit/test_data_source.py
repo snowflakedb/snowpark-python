@@ -964,8 +964,9 @@ def test_jdbc_security_both_registration_sinks(url):
     with patch.object(BaseDriver, "to_result_snowpark_df_udtf", return_value=None):
         client.read("PARTITIONS")
     calls = session.sql.call_args_list
-    assert len(calls) == 4
-    for index in (0, 2):
+    # Inference register/select/drop, then read register/select.
+    assert len(calls) == 5
+    for index in (0, 3):
         ddl = calls[index].args[0]
         assert "INPUT_" not in ddl
         assert ddl.count("$$") == 2
@@ -991,8 +992,9 @@ def _assert_jdbc_correction_registration(
     client.schema
     with patch.object(BaseDriver, "to_result_snowpark_df_udtf", return_value=None):
         client.read("PARTITIONS")
-    assert session.sql.call_count == 4
-    for index in (0, 2):
+    # Inference register/select/drop, then read register/select.
+    assert session.sql.call_count == 5
+    for index in (0, 3):
         ddl = session.sql.call_args_list[index].args[0]
         assert "CORRECTION_SECRET" not in ddl
         assert ddl.count("$$") == 2
@@ -1222,3 +1224,140 @@ def test_local_ingestion_raises_when_upload_fails_while_fetch_threads_wait():
 
     assert not hung, "local_ingestion did not return after the upload failed"
     assert len(errors) == 1 and "upload failed" in str(errors[0])
+
+
+def _jdbc_reader():
+    from snowflake.snowpark.dataframe_reader import DataFrameReader
+
+    reader = DataFrameReader.__new__(DataFrameReader)
+    reader._session = Mock()
+    return reader
+
+
+@pytest.mark.parametrize("failure", ["save", "read", "projection", "telemetry", None])
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+@pytest.mark.parametrize("use_scoped", [False, True])
+def test_jdbc_reader_cleans_up_failed_setup(failure, cleanup_fails, use_scoped):
+    reader = _jdbc_reader()
+    reader._session._use_scoped_temp_objects = use_scoped
+    client = Mock()
+    client.partitions = ["SELECT 1"]
+    operations = {
+        "save": reader._session.create_dataframe.return_value.write.save_as_table,
+        "read": client.read,
+        "projection": client.to_result_snowpark_df,
+        "telemetry": reader._session._conn._telemetry_client.send_data_source_perf_telemetry,
+    }
+    if failure:
+        operations[failure].side_effect = RuntimeError("original failure")
+    if cleanup_fails:
+
+        def sql(text, **kwargs):
+            if text.startswith("DROP"):
+                raise RuntimeError("cleanup failure")
+            return Mock()
+
+        reader._session.sql.side_effect = sql
+    with patch("snowflake.snowpark.dataframe_reader.JDBC", return_value=client):
+        if failure:
+            with pytest.raises(RuntimeError, match="original failure"):
+                reader.jdbc(
+                    url="jdbc:postgresql://h/d",
+                    query="SELECT 1",
+                    udtf_configs={
+                        "external_access_integration": "E",
+                        "secret": "S",
+                        "imports": [],
+                    },
+                )
+            client.cleanup_read_udtf.assert_called_once()
+            assert reader._session.sql.call_args.args[0].startswith(
+                "DROP TABLE IF EXISTS "
+            )
+        else:
+            reader.jdbc(
+                url="jdbc:postgresql://h/d",
+                query="SELECT 1",
+                udtf_configs={
+                    "external_access_integration": "E",
+                    "secret": "S",
+                    "imports": [],
+                },
+            )
+            client.cleanup_read_udtf.assert_not_called()
+            reader._session.sql.assert_called_once()
+        temp_type = "SCOPED TEMPORARY" if use_scoped else "TEMPORARY"
+        assert (
+            reader._session.sql.call_args_list[0]
+            .args[0]
+            .startswith(f"CREATE {temp_type} TABLE ")
+        )
+
+
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+def test_jdbc_read_projection_failure_drops_function(cleanup_fails):
+    session = Mock()
+    executed = []
+
+    def sql(text, **kwargs):
+        executed.append(text)
+        if text.startswith("DROP") and cleanup_fails:
+            raise RuntimeError("cleanup failure")
+        return Mock()
+
+    session.sql.side_effect = sql
+    client = JDBC(
+        session=session,
+        url="jdbc:postgresql://h/d",
+        table_or_query="T",
+        external_access_integration="E",
+        imports=[],
+        is_query=False,
+        secret="S",
+    )
+    client.__dict__["schema"] = StructType([StructField("A", StringType())])
+    with pytest.raises(TypeError):
+        client.read("P")
+    assert executed[-1].startswith("DROP FUNCTION IF EXISTS ")
+
+
+@pytest.mark.parametrize("inference_fails", [False, True])
+@pytest.mark.parametrize(
+    "use_scoped, temp_type", [(True, "SCOPED TEMPORARY"), (False, "TEMPORARY")]
+)
+def test_jdbc_infer_schema_udtf_is_dropped(inference_fails, use_scoped, temp_type):
+    """SNOW-4537773: the inference UDTF used to live until the session ended."""
+    session = Mock()
+    session._use_scoped_temp_objects = use_scoped
+    executed = []
+
+    def sql(text, **kwargs):
+        executed.append(text)
+        result = Mock()
+        if text.startswith("SELECT * FROM TABLE(") and inference_fails:
+            result.collect.side_effect = RuntimeError("source down")
+        else:
+            result.collect.return_value = [
+                ("ID", "INTEGER", "java.lang.Integer", 10, 0, True)
+            ]
+        return result
+
+    session.sql.side_effect = sql
+    client = JDBC(
+        session=session,
+        url="jdbc:postgresql://host/db",
+        table_or_query="T",
+        external_access_integration="EAI",
+        imports=[],
+        is_query=False,
+        secret="cred",
+    )
+    if inference_fails:
+        with pytest.raises(RuntimeError, match="source down"):
+            client.schema
+    else:
+        client.schema
+    create, _, drop = executed
+    name = re.search(rf"CREATE OR REPLACE {temp_type} FUNCTION (\w+)\(", create)
+    assert name, create
+    assert drop == f"DROP FUNCTION IF EXISTS {name.group(1)}(VARCHAR)"
