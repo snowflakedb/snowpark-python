@@ -1518,6 +1518,18 @@ class DataFrameReader:
         or, with a ``schema`` or a ``prompt``, structured values or an answer are
         extracted from it.
 
+        One call turns a folder of documents into a DataFrame, with one row per
+        document. The reader takes care of the pipeline steps:
+
+            - With a ``schema``, it splits long PDFs into page ranges that fit the
+              model's limits and puts the results back together.
+            - It processes the files in parallel.
+            - It records a failed document in its own row instead of failing the whole
+              read.
+
+        The result is a Snowpark DataFrame, so you can join it with other tables or save
+        it with :meth:`DataFrameWriter.save_as_table`.
+
         Options set with :meth:`option` or :meth:`options` (names are case-insensitive,
         any other option is ignored):
 
@@ -1579,6 +1591,13 @@ class DataFrameReader:
             an error in its ``_document_error``. A read with neither also parses
             ``.jpg``, ``.jpeg``, ``.png`` and ``.tiff`` images.
 
+        Note:
+            The documents must be on a stage. Files from other systems, such as
+            SharePoint, have to be copied to a stage first. A stage path ending in
+            ``/`` reads every file under that path. Without a trailing ``/``, the path
+            is matched as a prefix, so ``@mystage/doc`` also reads ``doc2.pdf`` and the
+            files under ``docs/``.
+
         Args:
             path: The stage location of a document, or a stage location that has documents.
 
@@ -1588,16 +1607,38 @@ class DataFrameReader:
             >>> df = session.read.documents("@mystage/docs/")  # doctest: +SKIP
             >>> df.select("SOURCE_FILE", "TOTAL_PAGES", "CONTENT").show()  # doctest: +SKIP
 
-            >>> # Extract fields from every document in a stage.
+            >>> # Extract the same fields from every call transcript and save them to a
+            >>> # table. Each field's description is its question to the model. The
+            >>> # prompt gives context that applies to every field.
             >>> schema = {  # doctest: +SKIP
             ...     "type": "object",
             ...     "properties": {
-            ...         "invoice_number": {"type": "string"},
-            ...         "total": {"type": "number"},
+            ...         "call_type": {
+            ...             "type": "string",
+            ...             "enum": ["billing", "service", "outage", "other"],
+            ...             "description": "Why the customer called.",
+            ...         },
+            ...         "sentiment": {
+            ...             "type": "string",
+            ...             "enum": ["positive", "neutral", "negative"],
+            ...             "description": "The customer's sentiment at the end of the call.",
+            ...         },
+            ...         "resolved": {
+            ...             "type": "boolean",
+            ...             "description": "Whether the customer's issue was resolved during the call.",
+            ...         },
             ...     },
             ... }
-            >>> df = session.read.option("schema", schema).documents("@mystage/invoices/")  # doctest: +SKIP
-            >>> df.select("SOURCE_FILE", "INVOICE_NUMBER", "TOTAL", '"_document_error"').show()  # doctest: +SKIP
+            >>> df = (  # doctest: +SKIP
+            ...     session.read.option("schema", schema)
+            ...     .option("prompt", "Each file is a transcript of a call between a representative and a customer.")
+            ...     .documents("@mystage/transcripts/")
+            ... )
+            >>> df.write.save_as_table("calls_extracted", mode="overwrite")  # doctest: +SKIP
+            >>> session.table("calls_extracted").select(  # doctest: +SKIP
+            ...     "SOURCE_FILE", "CALL_TYPE", "SENTIMENT", "RESOLVED",
+            ...     "INPUT_TOKENS", "OUTPUT_TOKENS", '"_document_error"',
+            ... ).show()
         """
         if isinstance(self._session._conn, MockServerConnection):
             self._session._conn.log_not_supported_error(
