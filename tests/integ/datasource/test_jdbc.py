@@ -633,13 +633,10 @@ def test_postgres_column_names_needing_quotes(
 ):
     """SNOW-4537772: column names used to be emitted raw as Java fields and UDTF
     output columns, so spaces, quotes, unicode and keywords failed to compile."""
+    # Table mode reads SELECT * FROM <table>, so a derived table exercises it
+    # without depending on session_init_statement during schema inference.
     source = (
-        {
-            "table": "jdbc_quoted_columns",
-            "session_init_statement": [
-                f"CREATE TEMP TABLE jdbc_quoted_columns AS SELECT 1 AS {alias}"
-            ],
-        }
+        {"table": f"(select 1 as {alias}) t"}
         if table_mode
         else {"query": f"select 1 as {alias}"}
     )
