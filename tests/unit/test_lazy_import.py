@@ -7,7 +7,7 @@ import textwrap
 
 import pytest
 
-from snowflake.snowpark._internal.lazy_import import lazy_class
+from snowflake.snowpark._internal.lazy_import import MockServerConnection, lazy_class
 
 
 def _run_in_fresh_interpreter(code: str) -> None:
@@ -26,7 +26,11 @@ def test_import_snowpark_does_not_import_mock():
         import sys
 
         import snowflake.snowpark
+        import snowflake.snowpark._internal.debug_config
+        import snowflake.snowpark._internal.df_trace
+        import snowflake.snowpark.dataframe_analytics_functions
         import snowflake.snowpark.session
+        import snowflake.snowpark.table
 
         loaded = sorted(m for m in sys.modules if m.startswith("snowflake.snowpark.mock"))
         assert not loaded, f"snowflake.snowpark.mock modules imported eagerly: {loaded}"
@@ -70,3 +74,11 @@ def test_lazy_class(monkeypatch):
     assert isinstance(value, stand_in)
     assert isinstance(value, (int, stand_in))
     assert not isinstance(object(), stand_in)
+
+
+def test_mock_server_connection_stand_in():
+    from snowflake.snowpark.mock._connection import MockServerConnection as Real
+
+    conn = Real.__new__(Real)
+    assert isinstance(conn, MockServerConnection)
+    assert not isinstance(object(), MockServerConnection)

@@ -11,9 +11,11 @@ class _LazyClassMeta(type):
     _lazy_name: str
 
     def __instancecheck__(cls, obj: Any) -> bool:
-        # An object cannot be an instance of a class whose module was never imported.
+        # An object cannot be an instance of a class whose module was never imported, or
+        # is still being imported and has not defined the class yet.
         module = sys.modules.get(cls._lazy_module)
-        return module is not None and isinstance(obj, getattr(module, cls._lazy_name))
+        real_class = getattr(module, cls._lazy_name, None)
+        return real_class is not None and isinstance(obj, real_class)
 
     def __call__(cls, *args: Any, **kwargs: Any) -> Any:
         module = importlib.import_module(cls._lazy_module)
@@ -24,3 +26,10 @@ def lazy_class(module: str, name: str) -> Any:
     """Returns a stand-in for ``module.name`` that supports ``isinstance`` checks and
     construction without importing ``module`` until it is constructed."""
     return _LazyClassMeta(name, (), {"_lazy_module": module, "_lazy_name": name})
+
+
+# Local testing is rarely used, and importing snowflake.snowpark.mock also imports pandas.
+# Use this in place of importing the class so that live sessions never import it.
+MockServerConnection = lazy_class(
+    "snowflake.snowpark.mock._connection", "MockServerConnection"
+)
