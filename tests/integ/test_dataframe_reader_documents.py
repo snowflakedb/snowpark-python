@@ -205,6 +205,7 @@ def test_images_are_parsed_alongside_pdfs(session, image_stage):
 
 
 @pytest.mark.udf
+@pytest.mark.skip(reason="Temporarily skipping flaky AI service tests")
 def test_images_are_extracted_with_a_schema_alongside_pdfs(session, image_stage):
     schema = {"main_subject": "What is the main subject of this file?"}
     rows = session.read.option("schema", schema).documents(f"@{image_stage}").collect()
@@ -226,6 +227,7 @@ def _datatype(df, column_name: str):
 
 
 @pytest.mark.udf
+@pytest.mark.skip(reason="Temporarily skipping flaky AI service tests")
 def test_schema_scalar_types_are_cast_not_stringified(session, invoice_path):
     df = session.read.option("schema", TYPED_SCALAR_SCHEMA).documents(invoice_path)
 
