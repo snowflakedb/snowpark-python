@@ -49,7 +49,7 @@
 
 #### Improvements
 
-- Improved the `DataFrameReader.documents()` (Private Preview) docstring: it now describes what the reader does for you, how stage paths are matched, and has a call-transcript schema example.
+- Improved the `DataFrameReader.documents()` (Private Preview) docstring: it now describes what the reader does for you, how stage paths are matched, the type of each output column, and has a call-transcript schema example.
 - UDFs, UDTFs, UDAFs and stored procedures registered from a free-threaded Python build (for example 3.14t) now default to the matching free-threaded `RUNTIME_VERSION` (`3.14t`) instead of the GIL runtime (`3.14`). The default artifact repository is looked up for the free-threaded version as well. Requirements that pin `python=3.14` (or `python=3.14t`) still select that runtime from either build.
   - The account must support the `3.14t` runtime; otherwise registration fails with the server's error, like any other unsupported runtime.
   - Packages must come from an artifact repository such as PyPI. Anaconda packages, including an Anaconda default artifact repository set on the account, database or schema, are not supported on `3.14t`.

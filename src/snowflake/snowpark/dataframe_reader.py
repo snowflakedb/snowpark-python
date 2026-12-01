@@ -1570,6 +1570,28 @@ class DataFrameReader:
         of its documents fail, or when document extraction is not available to the
         account.
 
+        The output columns, in order, with their types:
+
+            - ``SOURCE_FILE`` (:class:`~snowflake.snowpark.types.FileType`): every
+              read.
+            - no ``schema`` or ``prompt``: ``TOTAL_PAGES``
+              (:class:`~snowflake.snowpark.types.LongType`) and ``CONTENT``
+              (:class:`~snowflake.snowpark.types.StringType`).
+            - ``schema``: one column per top-level schema field, typed by the field's
+              ``type``: ``"string"`` is :class:`~snowflake.snowpark.types.StringType`,
+              ``"number"`` is :class:`~snowflake.snowpark.types.DoubleType`,
+              ``"integer"`` is :class:`~snowflake.snowpark.types.LongType` and
+              ``"boolean"`` is :class:`~snowflake.snowpark.types.BooleanType`. Arrays,
+              objects and fields without a type are
+              :class:`~snowflake.snowpark.types.VariantType`. Then
+              ``EXTRACTION_SCORES`` (:class:`~snowflake.snowpark.types.VariantType`).
+            - ``prompt`` only: ``RESPONSE``
+              (:class:`~snowflake.snowpark.types.StringType`).
+            - ``schema`` or ``prompt``: ``INPUT_TOKENS`` and ``OUTPUT_TOKENS``
+              (:class:`~snowflake.snowpark.types.LongType`).
+            - ``"_document_error"`` (:class:`~snowflake.snowpark.types.ArrayType`):
+              every read.
+
         Note:
             When ``documents()`` is called from inside a stored procedure, that
             procedure must run with caller's rights (``execute_as="caller"``).
