@@ -30,8 +30,8 @@ from snowflake.snowpark._internal.ast.utils import (
 from snowflake.snowpark._internal.data_source.utils import (
     track_data_source_statement_params,
 )
+from snowflake.snowpark._internal.lazy_import import MockServerConnection
 from snowflake.snowpark._internal.open_telemetry import open_telemetry_context_manager
-from snowflake.snowpark._internal.lazy_import import lazy_class
 from snowflake.snowpark._internal.telemetry import (
     add_api_call,
     dfw_collect_api_telemetry,
@@ -54,10 +54,6 @@ from snowflake.snowpark.column import Column, _to_col_if_str, _to_col_if_sql_exp
 from snowflake.snowpark.exceptions import SnowparkClientException
 from snowflake.snowpark.functions import sql_expr
 from snowflake.snowpark.row import Row
-
-MockServerConnection = lazy_class(
-    "snowflake.snowpark.mock._connection", "MockServerConnection"
-)
 
 WRITER_OPTIONS_ALIAS_MAP = {
     "SEP": "FIELD_DELIMITER",

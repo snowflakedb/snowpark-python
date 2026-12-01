@@ -42,6 +42,7 @@ from packaging.version import parse as parse_version
 import snowflake.snowpark._internal.proto.generated.ast_pb2 as proto
 import snowflake.snowpark.context as context
 from snowflake.connector import ProgrammingError, SnowflakeConnection
+from snowflake.snowpark._internal.lazy_import import MockServerConnection, lazy_class
 from snowflake.snowpark._internal.options import installed_pandas, pandas, pyarrow
 from snowflake.connector.pandas_tools import write_pandas
 
@@ -98,7 +99,6 @@ from snowflake.snowpark._internal.packaging_utils import (
     pip_install_packages_to_target_folder,
     zip_directory_contents,
 )
-from snowflake.snowpark._internal.lazy_import import lazy_class
 from snowflake.snowpark._internal.server_connection import ServerConnection
 from snowflake.snowpark._internal.telemetry import set_api_call_source
 from snowflake.snowpark._internal.temp_table_auto_cleaner import TempTableAutoCleaner
@@ -243,9 +243,6 @@ from collections.abc import Iterable
 # Local testing classes are only imported when a local testing session is created, because
 # snowflake.snowpark.mock imports pandas and is large.
 MockAnalyzer = lazy_class("snowflake.snowpark.mock._analyzer", "MockAnalyzer")
-MockServerConnection = lazy_class(
-    "snowflake.snowpark.mock._connection", "MockServerConnection"
-)
 NopAnalyzer = lazy_class("snowflake.snowpark.mock._nop_analyzer", "NopAnalyzer")
 NopConnection = lazy_class("snowflake.snowpark.mock._nop_connection", "NopConnection")
 MockSnowflakePlanBuilder = lazy_class(
@@ -3308,8 +3305,6 @@ class Session:
             ast.time_limit_seconds = timelimit
 
         # TODO: Support generator in MockServerConnection.
-        from snowflake.snowpark.mock._connection import MockServerConnection
-
         if (
             isinstance(self._conn, MockServerConnection)
             and self._conn._suppress_not_implemented_error

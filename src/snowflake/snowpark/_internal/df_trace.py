@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import List, Optional
 
 from snowflake.snowpark._internal import debug_config
+from snowflake.snowpark._internal.lazy_import import MockServerConnection
 
 SNOWPARK_LIB_PATH = Path(__file__).parent.parent.resolve()
 # The path of the package as Python imported it, which is what the code objects of its frames
@@ -153,8 +154,6 @@ def is_tracing_enabled(session=None) -> bool:
         or debug_config.enabled(session, "trace_sql_errors_to_dataframe")
     ):
         return False
-    from snowflake.snowpark.mock._connection import MockServerConnection
-
     return not isinstance(getattr(session, "_conn", None), MockServerConnection)
 
 

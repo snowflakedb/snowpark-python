@@ -32,6 +32,7 @@ from zoneinfo import ZoneInfo
 import snowflake.snowpark
 import snowflake.snowpark.context as context
 import snowflake.snowpark._internal.proto.generated.ast_pb2 as proto
+from snowflake.snowpark._internal.lazy_import import MockServerConnection, lazy_class
 from snowflake.snowpark._internal.options import installed_pandas, pandas, pyarrow
 
 from snowflake.snowpark._internal.analyzer.binary_plan_node import (
@@ -158,7 +159,6 @@ from snowflake.snowpark._internal.type_utils import (
     type_string_to_type_object,
 )
 from snowflake.snowpark._internal.udf_utils import add_package_to_existing_packages
-from snowflake.snowpark._internal.lazy_import import lazy_class
 from snowflake.snowpark._internal.utils import (
     SKIP_LEVELS_THREE,
     SKIP_LEVELS_TWO,
@@ -2209,8 +2209,6 @@ class DataFrame:
                 if isinstance(c, str):
                     names.append(c)
                 elif isinstance(c, Column) and isinstance(c._expression, Attribute):
-                    from snowflake.snowpark.mock._connection import MockServerConnection
-
                     if isinstance(self._session._conn, MockServerConnection):
                         self.schema  # to execute the plan and populate expr_to_alias
 
@@ -3265,8 +3263,6 @@ class DataFrame:
         )
 
         # TODO: Support unpivot in MockServerConnection.
-        from snowflake.snowpark.mock._connection import MockServerConnection
-
         df: DataFrame = (
             self._with_plan(
                 SelectStatement(
@@ -5157,8 +5153,6 @@ class DataFrame:
             _, kwargs[DATAFRAME_AST_PARAMETER] = self._session._ast_batch.flush(stmt)
 
         # TODO: Support copy_into_table in MockServerConnection.
-        from snowflake.snowpark.mock._connection import MockServerConnection
-
         if (
             isinstance(self._session._conn, MockServerConnection)
             and self._session._conn._suppress_not_implemented_error
@@ -5432,8 +5426,6 @@ class DataFrame:
     def _lateral(
         self, table_function: TableFunctionExpression, _ast_stmt: proto.Bind = None
     ) -> "DataFrame":
-        from snowflake.snowpark.mock._connection import MockServerConnection
-
         if isinstance(self._session._conn, MockServerConnection):
             return DataFrame(self._session, _ast_stmt=_ast_stmt)
 
@@ -5979,8 +5971,6 @@ class DataFrame:
                 build_expr_from_dict_str_str(expr.statement_params, statement_params)
             expr.copy_grants = copy_grants
         # TODO: Support create_or_replace_dynamic_table in MockServerConnection.
-        from snowflake.snowpark.mock._connection import MockServerConnection
-
         if (
             isinstance(self._session._conn, MockServerConnection)
             and self._session._conn._suppress_not_implemented_error
@@ -6667,8 +6657,6 @@ class DataFrame:
             old_name = quote_name(existing)
         elif isinstance(existing, Column):
             if isinstance(existing._expression, Attribute):
-                from snowflake.snowpark.mock._connection import MockServerConnection
-
                 if isinstance(self._session._conn, MockServerConnection):
                     self.schema
 
@@ -6804,7 +6792,7 @@ class DataFrame:
             the cached result.
         """
         with open_telemetry_context_manager(self.cache_result, self):
-            from snowflake.snowpark.mock._connection import MockServerConnection
+            pass
 
         temp_table_name = self._session.get_fully_qualified_name_if_possible(
             f'"{random_name_for_temp_object(TempObjectType.TABLE)}"'
@@ -7278,8 +7266,6 @@ Query List:
             if isinstance(c, str):
                 names.append(c)
             elif isinstance(c, Column) and isinstance(c._expression, Attribute):
-                from snowflake.snowpark.mock._connection import MockServerConnection
-
                 if isinstance(self._session._conn, MockServerConnection):
                     self.schema  # to execute the plan and populate expr_to_alias
 
