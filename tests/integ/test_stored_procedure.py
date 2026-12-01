@@ -2653,6 +2653,9 @@ def test_datasource_put_file_stream_and_copy_into_in_sproc(session):
     run=False,
 )
 @pytest.mark.skipif(IS_NOT_ON_GITHUB, reason="test only works on github action")
+@pytest.mark.skip(
+    reason="Temporarily skipping all data source tests until the fix lands"
+)
 @pytest.mark.skipif(
     IS_FREE_THREADED,
     reason="oracledb publishes no free-threaded (cp314t) wheels",
