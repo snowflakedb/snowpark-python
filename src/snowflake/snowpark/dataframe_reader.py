@@ -60,6 +60,7 @@ from snowflake.snowpark._internal.data_source.utils import (
 )
 from snowflake.snowpark._internal.error_message import SnowparkClientExceptionMessages
 from snowflake.snowpark._internal.telemetry import TelemetryField, set_api_call_source
+from snowflake.snowpark._internal.lazy_import import lazy_class
 from snowflake.snowpark._internal.type_utils import (
     ColumnOrName,
     convert_sf_to_sp_type,
@@ -100,7 +101,6 @@ from snowflake.snowpark.exceptions import (
     SnowparkDataframeReaderException,
 )
 from snowflake.snowpark.functions import sql_expr, col, concat, lit, to_file
-from snowflake.snowpark.mock._connection import MockServerConnection
 from snowflake.snowpark.table import Table
 from snowflake.snowpark.types import (
     ArrayType,
@@ -114,6 +114,10 @@ from snowflake.snowpark.types import (
 
 if TYPE_CHECKING:
     from snowflake.snowpark.datasource import DataSourceLike
+
+MockServerConnection = lazy_class(
+    "snowflake.snowpark.mock._connection", "MockServerConnection"
+)
 
 logger = getLogger(__name__)
 
