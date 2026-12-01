@@ -158,6 +158,7 @@ from snowflake.snowpark._internal.type_utils import (
     type_string_to_type_object,
 )
 from snowflake.snowpark._internal.udf_utils import add_package_to_existing_packages
+from snowflake.snowpark._internal.lazy_import import lazy_class
 from snowflake.snowpark._internal.utils import (
     SKIP_LEVELS_THREE,
     SKIP_LEVELS_TWO,
@@ -220,7 +221,6 @@ from snowflake.snowpark.functions import (
     stddev,
     to_char,
 )
-from snowflake.snowpark.mock._select_statement import MockSelectStatement
 from snowflake.snowpark.row import Row
 from snowflake.snowpark.table_function import (
     TableFunctionCall,
@@ -251,6 +251,10 @@ if TYPE_CHECKING:
     import modin.pandas  # pragma: no cover
     import polars  # pragma: no cover
     from table import Table  # pragma: no cover
+
+MockSelectStatement = lazy_class(
+    "snowflake.snowpark.mock._select_statement", "MockSelectStatement"
+)
 
 _logger = getLogger(__name__)
 

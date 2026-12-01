@@ -98,6 +98,7 @@ from snowflake.snowpark._internal.packaging_utils import (
     pip_install_packages_to_target_folder,
     zip_directory_contents,
 )
+from snowflake.snowpark._internal.lazy_import import lazy_class
 from snowflake.snowpark._internal.server_connection import ServerConnection
 from snowflake.snowpark._internal.telemetry import set_api_call_source
 from snowflake.snowpark._internal.temp_table_auto_cleaner import TempTableAutoCleaner
@@ -190,19 +191,6 @@ from snowflake.snowpark.functions import (
     to_variant,
 )
 from snowflake.snowpark.lineage import Lineage
-from snowflake.snowpark.mock._analyzer import MockAnalyzer
-from snowflake.snowpark.mock._connection import MockServerConnection
-from snowflake.snowpark.mock._nop_analyzer import NopAnalyzer
-from snowflake.snowpark.mock._nop_connection import NopConnection
-from snowflake.snowpark.mock._pandas_util import (
-    _convert_dataframe_to_table,
-    _extract_schema_and_data_from_pandas_df,
-)
-from snowflake.snowpark.mock._plan_builder import MockSnowflakePlanBuilder
-from snowflake.snowpark.mock._stored_procedure import MockStoredProcedureRegistration
-from snowflake.snowpark.mock._udaf import MockUDAFRegistration
-from snowflake.snowpark.mock._udf import MockUDFRegistration
-from snowflake.snowpark.mock._udtf import MockUDTFRegistration
 from snowflake.snowpark.query_history import AstListener, QueryHistory
 from snowflake.snowpark.row import Row
 from snowflake.snowpark.stored_procedure import StoredProcedureRegistration
@@ -251,6 +239,28 @@ if TYPE_CHECKING:
     from snowflake.snowpark.udf import UserDefinedFunction  # pragma: no cover
 
 from collections.abc import Iterable
+
+# Local testing classes are only imported when a local testing session is created, because
+# snowflake.snowpark.mock imports pandas and is large.
+MockAnalyzer = lazy_class("snowflake.snowpark.mock._analyzer", "MockAnalyzer")
+MockServerConnection = lazy_class(
+    "snowflake.snowpark.mock._connection", "MockServerConnection"
+)
+NopAnalyzer = lazy_class("snowflake.snowpark.mock._nop_analyzer", "NopAnalyzer")
+NopConnection = lazy_class("snowflake.snowpark.mock._nop_connection", "NopConnection")
+MockSnowflakePlanBuilder = lazy_class(
+    "snowflake.snowpark.mock._plan_builder", "MockSnowflakePlanBuilder"
+)
+MockStoredProcedureRegistration = lazy_class(
+    "snowflake.snowpark.mock._stored_procedure", "MockStoredProcedureRegistration"
+)
+MockUDAFRegistration = lazy_class(
+    "snowflake.snowpark.mock._udaf", "MockUDAFRegistration"
+)
+MockUDFRegistration = lazy_class("snowflake.snowpark.mock._udf", "MockUDFRegistration")
+MockUDTFRegistration = lazy_class(
+    "snowflake.snowpark.mock._udtf", "MockUDTFRegistration"
+)
 
 _logger = getLogger(__name__)
 
@@ -4237,6 +4247,10 @@ class Session:
                 random_name_for_temp_object(TempObjectType.TABLE)
             )
             if isinstance(self._conn, MockServerConnection):
+                from snowflake.snowpark.mock._pandas_util import (
+                    _extract_schema_and_data_from_pandas_df,
+                )
+
                 schema, data = _extract_schema_and_data_from_pandas_df(data)
                 # we do not return here as live connection and keep using the data frame logic and compose table
             else:
@@ -4545,6 +4559,8 @@ class Session:
             and isinstance(origin_data, pandas.DataFrame)
             and isinstance(self._conn, MockServerConnection)
         ):
+            from snowflake.snowpark.mock._pandas_util import _convert_dataframe_to_table
+
             # MockServerConnection internally creates a table, and returns Table object (which inherits from Dataframe).
             table = _convert_dataframe_to_table(df, temp_table_name, self)
 
