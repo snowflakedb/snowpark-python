@@ -197,7 +197,7 @@ class BaseDriver:
                 imports=imports,
                 artifact_repository=artifact_repository,
                 statement_params=statement_params,
-                _emit_ast=_emit_ast,  # internal function call, _emit_ast will be set to False by the caller
+                _emit_ast=False,
             )
         logger.debug(f"register ingestion udtf takes: {udtf_register_time()} seconds")
         call_udtf_sql = f"""
