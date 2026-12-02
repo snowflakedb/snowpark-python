@@ -71,6 +71,7 @@
 
 #### Bug Fixes
 
+- Fixed a bug where `trace_sql_errors_to_dataframe` matched existing object names by substring or cited the failing call as a prior reference. Hints now preserve quoted names and explicit qualifiers, exclude the failing invocation, and distinguish recorded references from successful creation.
 - Fixed a bug where `DataFrameReader.dbapi` with `fetch_with_process=False` could hang instead of raising when uploading the fetched data failed while fetch threads were still running.
 - Fixed a bug where `Table.sample` and seeded `DataFrame.stat.sample_by` ignored time travel and Iceberg incremental reads and sampled the current table. For Iceberg incremental reads, `seed` and `SYSTEM`/`BLOCK` sampling are now ignored with a warning.
 - Fixed a bug where `Table.sample` and seeded `DataFrame.stat.sample_by` on a table embedded `seed` into the SQL without validating it. A `seed` that is not an integer between 0 and 2147483647 now raises `ValueError`.
