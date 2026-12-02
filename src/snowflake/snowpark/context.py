@@ -78,6 +78,7 @@ _KNOWN_AGGREGATION_FUNCTIONS = frozenset(
         "approximate_jaccard_index",
         "approximate_similarity",
         "array_agg",
+        "array_sum",
         "array_union_agg",
         "array_unique_agg",
         "arrayagg",

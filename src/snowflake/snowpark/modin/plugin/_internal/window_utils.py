@@ -11,8 +11,8 @@ from typing import Any
 
 from snowflake.snowpark.column import Column as SnowparkColumn
 from snowflake.snowpark.functions import (
-    builtin,
     col,
+    count_if,
     iff,
     make_interval,
     stddev_pop,
@@ -228,7 +228,7 @@ def get_rolling_corr_column(
     # corr = top_exp / (count_exp * sig_exp)
 
     # count of non-null values in the window
-    count_exp = builtin("count_if")(
+    count_exp = count_if(
         col(quoted_identifier).is_not_null()
         & col(other_quoted_identifier).is_not_null()
     ).over(window_expr)

@@ -3055,3 +3055,212 @@ def test_try_to_double_decfloat(session, local_testing_mode):
                 df.select(f("a", "9.99")).collect()
             with pytest.raises(NotImplementedError):
                 df.select(f("a", col("fmt"))).collect()
+
+
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="FEAT: count_if and percentile_disc are not supported in local testing",
+)
+def test_count_if_and_percentile_disc(session):
+    from snowflake.snowpark.functions import count_if, percentile_disc
+    from snowflake.snowpark.window import Window
+
+    df = session.create_dataframe(
+        [[11, 101], [11, 102], [11, None], [12, 101], [None, 101], [None, 102]],
+        schema=["i", "j"],
+    )
+    assert df.select(count_if(col("j") > col("i"))).collect()[0][0] == 3
+    assert df.select(count_if(lit(True))).collect()[0][0] == 6
+    # no rows satisfy the condition
+    assert df.select(count_if(lit(False))).collect()[0][0] is None
+    # window form
+    rows = df.select(
+        "i", count_if(col("j") > 0).over(Window.partition_by("i")).alias("c")
+    ).collect()
+    assert {(r["I"], r["C"]) for r in rows} == {(11, 2), (12, 1), (None, 2)}
+
+    df2 = session.create_dataframe(
+        [
+            (0, 0),
+            (0, 10),
+            (0, 20),
+            (0, 30),
+            (0, 40),
+            (1, 10),
+            (1, 20),
+            (3, 60),
+            (4, None),
+        ],
+        schema=["k", "v"],
+    )
+    res = (
+        df2.group_by("k")
+        .agg(percentile_disc(0.25).within_group("v").as_("p"))
+        .sort("k")
+        .collect()
+    )
+    assert [(r["K"], r["P"]) for r in res] == [(0, 10), (1, 10), (3, 60), (4, None)]
+    # window form
+    res = df2.select(
+        "k",
+        percentile_disc(0.5)
+        .within_group("v")
+        .over(Window.partition_by("k"))
+        .alias("p"),
+    ).collect()
+    assert {(r["K"], r["P"]) for r in res} == {(0, 20), (1, 10), (3, 60), (4, None)}
+
+
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="FEAT: ratio_to_report and conditional_*_event are not supported in local testing",
+)
+def test_ratio_to_report_and_conditional_events(session):
+    from snowflake.snowpark.functions import (
+        conditional_change_event,
+        conditional_true_event,
+        ratio_to_report,
+    )
+    from snowflake.snowpark.window import Window
+
+    df = session.create_dataframe(
+        [[1, "A", 300], [2, "B", 250], [3, "A", 450], [4, "A", None]],
+        schema=["id", "grp", "x"],
+    )
+    res = (
+        df.select(
+            "id",
+            ratio_to_report("x").over(Window.partition_by("grp")).alias("r"),
+            ratio_to_report(col("x")).over().alias("total_r"),
+        )
+        .sort("id")
+        .collect()
+    )
+    assert [None if r["R"] is None else float(r["R"]) for r in res] == [
+        0.4,
+        1.0,
+        0.6,
+        None,
+    ]
+    assert [None if r["TOTAL_R"] is None else float(r["TOTAL_R"]) for r in res] == [
+        0.3,
+        0.25,
+        0.45,
+        None,
+    ]
+
+    ev = session.create_dataframe(
+        [[1, 120], [2, 120], [3, 0], [4, 0], [5, 120]], schema=["ts", "voltage"]
+    )
+    res = (
+        ev.select(
+            "ts",
+            conditional_change_event(col("voltage") == 0)
+            .over(Window.order_by("ts"))
+            .alias("chg"),
+            conditional_true_event(col("voltage") == 0)
+            .over(Window.order_by("ts"))
+            .alias("tru"),
+        )
+        .sort("ts")
+        .collect()
+    )
+    assert [r["CHG"] for r in res] == [0, 0, 1, 1, 2]
+    assert [r["TRU"] for r in res] == [0, 0, 1, 2, 2]
+
+    # partitioned
+    part = session.create_dataframe(
+        [["a", 1, 0], ["a", 2, 5], ["a", 3, 6], ["b", 1, 7]],
+        schema=["p", "ts", "v"],
+    )
+    res = (
+        part.select(
+            "p",
+            "ts",
+            conditional_true_event(col("v") > 0)
+            .over(Window.partition_by("p").order_by("ts"))
+            .alias("tru"),
+        )
+        .sort("p", "ts")
+        .collect()
+    )
+    assert [r["TRU"] for r in res] == [0, 1, 2, 1]
+
+
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="FEAT: interpolate_* are not supported in local testing",
+)
+def test_interpolate_functions(session):
+    from snowflake.snowpark.functions import (
+        interpolate_bfill,
+        interpolate_ffill,
+        interpolate_linear,
+    )
+    from snowflake.snowpark.window import Window
+
+    df = session.create_dataframe(
+        [["a", 1, None], ["a", 2, 1.0], ["a", 3, None], ["a", 4, 5.0], ["a", 5, None]],
+        schema=["p", "ts", "v"],
+    )
+    win = Window.partition_by("p").order_by("ts")
+    res = (
+        df.select(
+            "ts",
+            interpolate_bfill("v").over(win).alias("b"),
+            interpolate_ffill("v").over(win).alias("f"),
+            interpolate_linear("v").over(win).alias("l"),
+        )
+        .sort("ts")
+        .collect()
+    )
+    assert [r["B"] for r in res] == [1.0, 1.0, 5.0, 5.0, None]
+    assert [r["F"] for r in res] == [None, 1.0, 1.0, 5.0, 5.0]
+    assert [r["L"] for r in res] == [None, 1.0, 3.0, 5.0, None]
+
+
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="FEAT: hash_agg and array_sum are not supported in local testing",
+)
+def test_hash_agg_and_array_sum(session):
+    from snowflake.snowpark.functions import array_sum, get, hash_agg
+    from snowflake.snowpark.window import Window
+
+    df = session.create_dataframe([[1, "a"], [2, "b"], [2, "b"]], schema=["x", "y"])
+    star, explicit = df.select(hash_agg("*"), hash_agg("x", "y")).collect()[0]
+    assert star == explicit
+    # row order does not matter
+    reordered = session.create_dataframe(
+        [[2, "b"], [1, "a"], [2, "b"]], schema=["x", "y"]
+    )
+    assert reordered.select(hash_agg("*")).collect()[0][0] == star
+    # duplicates matter
+    assert df.distinct().select(hash_agg("*")).collect()[0][0] != star
+    # never NULL, 0 for empty input
+    assert df.select(hash_agg(lit(None))).collect()[0][0] == -5089618745711334219
+    assert df.filter(lit(False)).select(hash_agg("x")).collect()[0][0] == 0
+    # grouped and window forms
+    assert len(df.group_by("x").agg(hash_agg("y")).collect()) == 2
+    res = df.select(
+        "x", hash_agg("y").over(Window.partition_by("x")).alias("h")
+    ).collect()
+    assert len(res) == 3
+
+    arrays = session.sql(
+        "SELECT 1 AS store_id, [12.5, 8.0, 4.25]::ARRAY(DOUBLE) AS v "
+        "UNION ALL SELECT 1, [10.0, 6.5, 5.75]::ARRAY(DOUBLE) "
+        "UNION ALL SELECT 1, NULL::ARRAY(DOUBLE) "
+        "UNION ALL SELECT 2, [7.0, 3.0, 2.0]::ARRAY(DOUBLE)"
+    )
+    res = (
+        arrays.group_by("store_id")
+        .agg(
+            get(array_sum("v"), lit(0)).alias("a0"),
+            get(array_sum(col("v")), lit(1)).alias("a1"),
+            get(array_sum("v"), lit(2)).alias("a2"),
+        )
+        .sort("store_id")
+        .collect()
+    )
+    assert [tuple(r) for r in res] == [(1, 22.5, 14.5, 10.0), (2, 7.0, 3.0, 2.0)]

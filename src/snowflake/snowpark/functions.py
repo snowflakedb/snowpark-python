@@ -951,6 +951,31 @@ def count(e: ColumnOrName, _emit_ast: bool = True) -> Column:
 
 
 @publicapi
+def count_if(condition: ColumnOrName, _emit_ast: bool = True) -> Column:
+    """Returns the number of rows for which ``condition`` evaluates to TRUE. Rows for which
+    the condition is FALSE or NULL are not counted. The function returns NULL if no row
+    satisfies the condition. It can also be used as a window function with
+    :meth:`Column.over`.
+
+    Args:
+        condition: A column or SQL expression that evaluates to a BOOLEAN.
+
+    Example::
+
+        >>> df = session.create_dataframe(
+        ...     [[11, 101], [11, 102], [11, None], [12, 101], [None, 101], [None, 102]],
+        ...     schema=["i_col", "j_col"],
+        ... )
+        >>> df.select(count_if(col("j_col") > col("i_col")).alias("result")).collect()
+        [Row(RESULT=3)]
+        >>> df.select(count_if(lit(True)).alias("result")).collect()
+        [Row(RESULT=6)]
+    """
+    c = _to_col_if_str(condition, "count_if")
+    return _call_function("count_if", c, _emit_ast=_emit_ast)
+
+
+@publicapi
 def count_distinct(*cols: ColumnOrName, _emit_ast: bool = True) -> Column:
     """Returns either the number of non-NULL distinct records for the specified columns,
     or the total number of the distinct records.
@@ -2640,6 +2665,34 @@ def hash(*cols: ColumnOrName, _emit_ast: bool = True) -> Column:
     """
     columns = [_to_col_if_str(c, "hash") for c in cols]
     return _call_function("hash", *columns, _emit_ast=_emit_ast)
+
+
+@publicapi
+def hash_agg(*cols: ColumnOrName, _emit_ast: bool = True) -> Column:
+    """
+    Returns an aggregated signed 64-bit hash value over the (unordered) set of input rows.
+    The result is a fingerprint of the rows: it does not depend on row order, but it does
+    depend on column order. HASH_AGG never returns NULL, even for NULL inputs, and returns
+    0 for empty input. To hash all columns, pass ``"*"``. It can also be used as a window
+    function with :meth:`Column.over` (without ORDER BY or window frame).
+
+    Args:
+        *cols: The columns or expressions to hash, or ``"*"`` for all columns.
+
+    Examples::
+
+        >>> df = session.create_dataframe([[1, "a"], [2, "b"], [2, "b"]], schema=["x", "y"])
+        >>> df.select((hash_agg("*") == hash_agg("x", "y")).alias("same")).collect()
+        [Row(SAME=True)]
+        >>> df.select((hash_agg("x") == hash_agg("y")).alias("same")).collect()
+        [Row(SAME=False)]
+        >>> df.select(hash_agg(lit(None)).alias("r")).collect()
+        [Row(R=-5089618745711334219)]
+        >>> df.filter(lit(False)).select(hash_agg("x").alias("r")).collect()
+        [Row(R=0)]
+    """
+    columns = [_to_col_if_str(c, "hash_agg") for c in cols]
+    return _call_function("hash_agg", *columns, _emit_ast=_emit_ast)
 
 
 @publicapi
@@ -7066,6 +7119,36 @@ def array_agg(
 
 
 @publicapi
+def array_sum(array: ColumnOrName, _emit_ast: bool = True) -> Column:
+    """Aggregate function that returns the element-wise sum of the structured ARRAY values
+    of a group. Each position of the result is the sum of the values at that position
+    across the input arrays. NULL arrays are ignored, and a NULL element adds nothing to
+    its position. The function returns NULL if the group has no rows or all values are NULL.
+
+    The input must be a structured ARRAY of floating-point values (for example
+    ``ARRAY(DOUBLE)``), and all non-NULL arrays in a group must have the same length.
+
+    Args:
+        array: A column of structured ``ARRAY(FLOAT)``/``ARRAY(DOUBLE)`` values.
+
+    Example::
+
+        >>> df = session.sql(
+        ...     "SELECT 1 AS store_id, [12.5, 8.0, 4.25]::ARRAY(DOUBLE) AS v "
+        ...     "UNION ALL SELECT 1, [10.0, 6.5, 5.75]::ARRAY(DOUBLE) "
+        ...     "UNION ALL SELECT 2, [7.0, 3.0, 2.0]::ARRAY(DOUBLE)"
+        ... )
+        >>> df.group_by("store_id").agg(
+        ...     get(array_sum("v"), lit(0)).alias("first"),
+        ...     array_size(array_sum("v")).alias("size"),
+        ... ).sort("store_id").collect()
+        [Row(STORE_ID=1, FIRST=22.5, SIZE=3), Row(STORE_ID=2, FIRST=7.0, SIZE=3)]
+    """
+    c = _to_col_if_str(array, "array_sum")
+    return _call_function("array_sum", c, _emit_ast=_emit_ast)
+
+
+@publicapi
 def array_append(
     array: ColumnOrName, element: ColumnOrName, _emit_ast: bool = True
 ) -> Column:
@@ -9331,6 +9414,164 @@ def ntile(e: Union[int, ColumnOrName], _emit_ast: bool = True) -> Column:
 
 
 @publicapi
+def ratio_to_report(e: ColumnOrName, _emit_ast: bool = True) -> Column:
+    """
+    Returns the ratio of a value to the sum of the values in its window partition. The
+    result is NULL if the value is NULL or if the sum of the partition is 0. Use it with
+    :meth:`Column.over`; an ORDER BY in the window has no effect on the result.
+
+    Args:
+        e: A numeric column or expression.
+
+    Example::
+
+        >>> from snowflake.snowpark.window import Window
+        >>> from snowflake.snowpark.types import DecimalType
+        >>> df = session.create_dataframe(
+        ...     [[1, "Ontario", 300], [2, "Saskatchewan", 250], [3, "Ontario", 450], [4, "Ontario", None]],
+        ...     schema=["store_id", "province", "profit"],
+        ... )
+        >>> pct = (lit(100) * ratio_to_report("profit").over(Window.partition_by("province"))).cast(DecimalType(10, 2))
+        >>> df.select("store_id", pct.alias("percent_profit")).sort("store_id").collect()
+        [Row(STORE_ID=1, PERCENT_PROFIT=Decimal('40.00')), Row(STORE_ID=2, PERCENT_PROFIT=Decimal('100.00')), Row(STORE_ID=3, PERCENT_PROFIT=Decimal('60.00')), Row(STORE_ID=4, PERCENT_PROFIT=None)]
+    """
+    c = _to_col_if_str(e, "ratio_to_report")
+    return _call_function("ratio_to_report", c, _emit_ast=_emit_ast)
+
+
+@publicapi
+def conditional_change_event(e: ColumnOrName, _emit_ast: bool = True) -> Column:
+    """
+    Returns a window event number for each row. The number starts at 0 and increases by 1
+    each time the value of ``e`` differs from its value in the previous row (in the window
+    order). NULL values do not count as a change. The window must have an ORDER BY; use
+    it with :meth:`Column.over`.
+
+    Args:
+        e: The column or expression to compare with the same expression in the previous row.
+
+    Example::
+
+        >>> from snowflake.snowpark.window import Window
+        >>> df = session.create_dataframe(
+        ...     [[1, 120], [2, 120], [3, 0], [4, 0], [5, 0], [6, 0], [7, 120]],
+        ...     schema=["ts", "voltage"],
+        ... )
+        >>> df.select(
+        ...     "ts",
+        ...     conditional_change_event(col("voltage") == 0).over(Window.order_by("ts")).alias("power_changes"),
+        ... ).sort("ts").collect()
+        [Row(TS=1, POWER_CHANGES=0), Row(TS=2, POWER_CHANGES=0), Row(TS=3, POWER_CHANGES=1), Row(TS=4, POWER_CHANGES=1), Row(TS=5, POWER_CHANGES=1), Row(TS=6, POWER_CHANGES=1), Row(TS=7, POWER_CHANGES=2)]
+    """
+    c = _to_col_if_str(e, "conditional_change_event")
+    return _call_function("conditional_change_event", c, _emit_ast=_emit_ast)
+
+
+@publicapi
+def conditional_true_event(e: ColumnOrName, _emit_ast: bool = True) -> Column:
+    """
+    Returns a window event number for each row. The number starts at 0 and increases by 1
+    each time the boolean expression ``e`` evaluates to TRUE. NULL is not treated as TRUE.
+    The window must have an ORDER BY; use it with :meth:`Column.over`.
+
+    Args:
+        e: A boolean column or expression.
+
+    Example::
+
+        >>> from snowflake.snowpark.window import Window
+        >>> df = session.create_dataframe(
+        ...     [["Alberta", 0], ["Alberta", 13], ["Alberta", 14], ["Alberta", 15], ["Alberta", None], ["Manitoba", 30]],
+        ...     schema=["province", "o_col"],
+        ... )
+        >>> window = Window.partition_by("province").order_by("o_col")
+        >>> df.select(
+        ...     "province",
+        ...     "o_col",
+        ...     conditional_true_event(col("o_col") > 0).over(window).alias("true_event"),
+        ... ).sort("province", "o_col").collect()
+        [Row(PROVINCE='Alberta', O_COL=None, TRUE_EVENT=0), Row(PROVINCE='Alberta', O_COL=0, TRUE_EVENT=0), Row(PROVINCE='Alberta', O_COL=13, TRUE_EVENT=1), Row(PROVINCE='Alberta', O_COL=14, TRUE_EVENT=2), Row(PROVINCE='Alberta', O_COL=15, TRUE_EVENT=3), Row(PROVINCE='Manitoba', O_COL=30, TRUE_EVENT=1)]
+    """
+    c = _to_col_if_str(e, "conditional_true_event")
+    return _call_function("conditional_true_event", c, _emit_ast=_emit_ast)
+
+
+@publicapi
+def interpolate_bfill(e: ColumnOrName, _emit_ast: bool = True) -> Column:
+    """
+    Fills each NULL value of a time series with the next non-NULL value (backward fill).
+    The window must have an ORDER BY and cannot have a window frame; use it with
+    :meth:`Column.over`. The result has the same data type as the input. The last rows
+    stay NULL if no later value exists.
+
+    Args:
+        e: The column to fill.
+
+    Example::
+
+        >>> from snowflake.snowpark.window import Window
+        >>> df = session.create_dataframe(
+        ...     [[1, None], [2, 1], [3, None], [4, None], [5, 4], [6, None]],
+        ...     schema=["ts", "v"],
+        ... )
+        >>> df.select("ts", interpolate_bfill("v").over(Window.order_by("ts")).alias("filled")).sort("ts").collect()
+        [Row(TS=1, FILLED=1), Row(TS=2, FILLED=1), Row(TS=3, FILLED=4), Row(TS=4, FILLED=4), Row(TS=5, FILLED=4), Row(TS=6, FILLED=None)]
+    """
+    c = _to_col_if_str(e, "interpolate_bfill")
+    return _call_function("interpolate_bfill", c, _emit_ast=_emit_ast)
+
+
+@publicapi
+def interpolate_ffill(e: ColumnOrName, _emit_ast: bool = True) -> Column:
+    """
+    Fills each NULL value of a time series with the previous non-NULL value (forward fill).
+    The window must have an ORDER BY and cannot have a window frame; use it with
+    :meth:`Column.over`. The result has the same data type as the input. The first rows
+    stay NULL if no earlier value exists.
+
+    Args:
+        e: The column to fill.
+
+    Example::
+
+        >>> from snowflake.snowpark.window import Window
+        >>> df = session.create_dataframe(
+        ...     [[1, None], [2, 1], [3, None], [4, None], [5, 4], [6, None]],
+        ...     schema=["ts", "v"],
+        ... )
+        >>> df.select("ts", interpolate_ffill("v").over(Window.order_by("ts")).alias("filled")).sort("ts").collect()
+        [Row(TS=1, FILLED=None), Row(TS=2, FILLED=1), Row(TS=3, FILLED=1), Row(TS=4, FILLED=1), Row(TS=5, FILLED=4), Row(TS=6, FILLED=4)]
+    """
+    c = _to_col_if_str(e, "interpolate_ffill")
+    return _call_function("interpolate_ffill", c, _emit_ast=_emit_ast)
+
+
+@publicapi
+def interpolate_linear(e: ColumnOrName, _emit_ast: bool = True) -> Column:
+    """
+    Fills each NULL value of a time series by linear interpolation between the previous
+    and the next non-NULL values. The input must be numeric. The window must have an
+    ORDER BY with a single numeric, DATE or TIMESTAMP expression and cannot have a window
+    frame; use it with :meth:`Column.over`. The result has the same data type as the input.
+
+    Args:
+        e: The numeric column to fill.
+
+    Example::
+
+        >>> from snowflake.snowpark.window import Window
+        >>> df = session.create_dataframe(
+        ...     [[1, 10.0], [2, None], [3, 30.0]],
+        ...     schema=["ts", "v"],
+        ... )
+        >>> df.select("ts", interpolate_linear("v").over(Window.order_by("ts")).alias("filled")).sort("ts").collect()
+        [Row(TS=1, FILLED=10.0), Row(TS=2, FILLED=20.0), Row(TS=3, FILLED=30.0)]
+    """
+    c = _to_col_if_str(e, "interpolate_linear")
+    return _call_function("interpolate_linear", c, _emit_ast=_emit_ast)
+
+
+@publicapi
 def percentile_cont(percentile: float, _emit_ast: bool = True) -> Column:
     """
     Return a percentile value based on a continuous distribution of the
@@ -9358,6 +9599,33 @@ Row(K=3, PERCENTILE=Decimal('60.000')), \
 Row(K=4, PERCENTILE=None)]
     """
     return _call_function("percentile_cont", percentile, _emit_ast=_emit_ast)
+
+
+@publicapi
+def percentile_disc(percentile: float, _emit_ast: bool = True) -> Column:
+    """
+    Return a percentile value based on a discrete distribution of the
+    input column. This function returns the value of the input column that is
+    closest to the desired percentile, without interpolating between values
+    (unlike :func:`percentile_cont`). NULL values are ignored in the calculation.
+    Use :meth:`Column.within_group` to specify the column to order by.
+
+    Args:
+        percentile: the percentile of the value that you want to find.
+            The percentile must be a constant between 0.0 and 1.0. For example,
+            if you want to find the value at the 90th percentile, specify 0.9.
+
+    Example::
+
+        >>> df = session.create_dataframe([
+        ...     (0, 0), (0, 10), (0, 20), (0, 30), (0, 40),
+        ...     (1, 10), (1, 20), (2, 10), (2, 20), (2, 25),
+        ...     (2, 30), (3, 60), (4, None)
+        ... ], schema=["k", "v"])
+        >>> df.group_by("k").agg(percentile_disc(0.25).within_group("v").as_("percentile")).sort("k").collect()
+        [Row(K=0, PERCENTILE=10), Row(K=1, PERCENTILE=10), Row(K=2, PERCENTILE=10), Row(K=3, PERCENTILE=60), Row(K=4, PERCENTILE=None)]
+    """
+    return _call_function("percentile_disc", percentile, _emit_ast=_emit_ast)
 
 
 @publicapi

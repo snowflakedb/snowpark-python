@@ -65,6 +65,7 @@ Functions
     array_size
     array_slice
     array_sort
+    array_sum
     array_to_string
     array_union
     array_union_agg
@@ -147,6 +148,8 @@ Functions
     compress
     concat
     concat_ws
+    conditional_change_event
+    conditional_true_event
     contains
     convert_timezone
     corr
@@ -155,6 +158,7 @@ Functions
     count
     countDistinct
     count_distinct
+    count_if
     covar_pop
     covar_samp
     cot
@@ -249,6 +253,7 @@ Functions
     grouping
     grouping_id
     hash
+    hash_agg
     haversine
     hex
     hex_decode_binary
@@ -292,6 +297,9 @@ Functions
     initcap
     insert
     instr
+    interpolate_bfill
+    interpolate_ffill
+    interpolate_linear
     interval_day_time_from_parts
     interval_year_month_from_parts
     invoker_role
@@ -397,6 +405,7 @@ Functions
     percent_rank
     percentile_approx
     percentile_cont
+    percentile_disc
     position
     pow
     pi
@@ -407,6 +416,7 @@ Functions
     randn
     random
     rank
+    ratio_to_report
     regexp_count
     regexp_extract
     regexp_replace
