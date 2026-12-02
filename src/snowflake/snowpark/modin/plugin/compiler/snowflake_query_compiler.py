@@ -133,6 +133,9 @@ from snowflake.snowpark.functions import (
     hour,
     iff,
     initcap,
+    interpolate_bfill,
+    interpolate_ffill,
+    interpolate_linear,
     is_char,
     is_null,
     lag,
@@ -153,6 +156,7 @@ from snowflake.snowpark.functions import (
     pandas_udf,
     quarter,
     rank,
+    ratio_to_report,
     regexp_replace,
     reverse,
     round as snowpark_round,
@@ -16133,7 +16137,7 @@ class SnowflakeQueryCompiler(BaseQueryCompiler):
                 window = None
             internal_frame = query_compiler._modin_frame.project_columns(
                 [COUNT_LABEL],
-                builtin("ratio_to_report")(col(count_identifier)).over(window),
+                ratio_to_report(col(count_identifier)).over(window),
             )
             count_identifier = internal_frame.data_column_snowflake_quoted_identifiers[
                 0
@@ -16844,18 +16848,20 @@ class SnowflakeQueryCompiler(BaseQueryCompiler):
             update_expr = {}
             for column_identifier in columns_to_interpolate:
                 column = col(column_identifier)
-                cols = [builtin("interpolate_linear")(column).over(pos_window)]
+                cols = [interpolate_linear(column).over(pos_window)]
                 if limit_direction == "forward" or limit_direction == "both":
-                    cols.append(builtin("interpolate_ffill")(column).over(pos_window))
+                    cols.append(interpolate_ffill(column).over(pos_window))
                 if limit_direction == "backward" or limit_direction == "both":
-                    cols.append(builtin("interpolate_bfill")(column).over(pos_window))
+                    cols.append(interpolate_bfill(column).over(pos_window))
                 update_expr[column_identifier] = coalesce(*cols)
         else:
             # Other parameter combinations map directly to SQL behavior.
             update_expr = {
-                column_identifier: builtin(sql_fill_method)(
-                    col(column_identifier)
-                ).over(pos_window)
+                column_identifier: {
+                    "interpolate_linear": interpolate_linear,
+                    "interpolate_ffill": interpolate_ffill,
+                    "interpolate_bfill": interpolate_bfill,
+                }[sql_fill_method](col(column_identifier)).over(pos_window)
                 for column_identifier in columns_to_interpolate
             }
         return SnowflakeQueryCompiler(

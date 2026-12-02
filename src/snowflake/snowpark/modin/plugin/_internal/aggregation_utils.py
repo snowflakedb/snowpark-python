@@ -41,6 +41,7 @@ from snowflake.snowpark.functions import (
     col,
     count,
     count_distinct,
+    count_if,
     get,
     greatest,
     iff,
@@ -201,7 +202,7 @@ def _columns_coalescing_idxmax_idxmin_helper(
             # When performing groupby, if a group has any NaN values in its column, the idxmax/idxmin of that column
             # will always be NaN. Therefore, we need to check whether there are any NaN values in each group.
             return iff(
-                builtin("count_if")(Column(*cols).is_null()) > 0,
+                count_if(Column(*cols).is_null()) > 0,
                 pandas_lit(None),
                 extremum_position,
             )
@@ -587,7 +588,7 @@ _PANDAS_AGGREGATION_TO_SNOWPARK_PANDAS_AGGREGATION: MappingProxyType[
             (len, "size"),
             _SnowparkPandasAggregation(
                 # We must count the total number of rows regardless of if they're null.
-                axis_0_aggregation=lambda _: builtin("count_if")(pandas_lit(True)),
+                axis_0_aggregation=lambda _: count_if(pandas_lit(True)),
                 axis_1_aggregation_keepna=_columns_count_keep_nulls,
                 axis_1_aggregation_skipna=_columns_count_keep_nulls,
                 preserves_snowpark_pandas_types=False,

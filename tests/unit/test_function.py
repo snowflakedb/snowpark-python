@@ -473,3 +473,53 @@ def test_ai_extract_scores_and_config_named_arg_sql():
     assert "scale_factor" in sql
     assert sql.index("<input>") < sql.index("scores =>")
     assert sql.index("<input>") < sql.index("config =>")
+
+
+@pytest.mark.parametrize(
+    "func_name",
+    [
+        "array_sum",
+        "conditional_change_event",
+        "conditional_true_event",
+        "count_if",
+        "interpolate_bfill",
+        "interpolate_ffill",
+        "interpolate_linear",
+        "ratio_to_report",
+    ],
+)
+def test_single_arg_agg_window_functions(func_name):
+    import snowflake.snowpark.functions as F
+
+    func = getattr(F, func_name)
+    result = func("a")
+    assert result._expression.name == func_name
+    assert len(result._expression.children) == 1
+    # a non Column/str argument is rejected
+    with pytest.raises(TypeError) as ex_info:
+        func(1)
+    assert f"'{func_name.upper()}' expected Column or str, got: {int}" in str(ex_info)
+
+
+def test_hash_agg_expression():
+    import snowflake.snowpark.functions as F
+    from snowflake.snowpark._internal.analyzer.expression import Star
+
+    star = F.hash_agg("*")
+    assert star._expression.name == "hash_agg"
+    assert len(star._expression.children) == 1
+    assert isinstance(star._expression.children[0], Star)
+
+    multi = F.hash_agg("a", col("b"))
+    assert multi._expression.name == "hash_agg"
+    assert len(multi._expression.children) == 2
+
+    with pytest.raises(TypeError) as ex_info:
+        F.hash_agg("a", 1)
+    assert f"'HASH_AGG' expected Column or str, got: {int}" in str(ex_info)
+
+
+def test_percentile_disc_expression():
+    import snowflake.snowpark.functions as F
+
+    assert F.percentile_disc(0.25)._expression.name == "percentile_disc"
