@@ -473,3 +473,24 @@ def test_ai_extract_scores_and_config_named_arg_sql():
     assert "scale_factor" in sql
     assert sql.index("<input>") < sql.index("scores =>")
     assert sql.index("<input>") < sql.index("config =>")
+
+
+def test_to_file_try_to_file_fl_filter_pages_sql_generation():
+    from snowflake.snowpark.functions import fl_filter_pages, to_file, try_to_file
+
+    for fn, name in ((to_file, "to_file"), (try_to_file, "try_to_file")):
+        e = fn("@s/f.pdf")._expression
+        assert e.name == name and len(e.children) == 1
+        e = fn("@s", "f.pdf")._expression
+        assert e.name == name and len(e.children) == 2
+        e = fn({"STAGE": "s"})._expression
+        assert e.name == name and len(e.children) == 1
+
+    e = fl_filter_pages("f", "p")._expression
+    assert e.name == "fl_filter_pages" and len(e.children) == 2
+    e = fl_filter_pages("f", [{"start": 0, "end": 3}])._expression
+    assert e.name == "fl_filter_pages" and len(e.children) == 2
+    with pytest.raises(TypeError):
+        fl_filter_pages(1, "p")
+    with pytest.raises(TypeError):
+        fl_filter_pages("f", 1)
