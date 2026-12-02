@@ -221,6 +221,7 @@ Functions
     first_value
     flatten
     floor
+    format_string_template
     fl_get_content_type
     fl_get_etag
     fl_get_file_type
@@ -433,6 +434,7 @@ Functions
     rpad
     rtrim
     rtrimmed_length
+    search
     second
     seq1
     seq2
@@ -465,6 +467,7 @@ Functions
     stddev_pop
     stddev_samp
     strip_null_value
+    strtok_split_to_table
     strtok_to_array
     struct
     st_area

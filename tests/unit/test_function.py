@@ -473,3 +473,74 @@ def test_ai_extract_scores_and_config_named_arg_sql():
     assert "scale_factor" in sql
     assert sql.index("<input>") < sql.index("scores =>")
     assert sql.index("<input>") < sql.index("config =>")
+
+
+def _analyze_sql(column: Column) -> str:
+    from unittest import mock
+
+    from snowflake.snowpark import Session
+    from snowflake.snowpark._internal.analyzer.analyzer import Analyzer
+
+    fake_session = mock.create_autospec(Session)
+    fake_session.sql_simplifier_enabled = True
+    fake_session._join_alias_fix = False
+    fake_session._cte_optimization_enabled = False
+    fake_session._query_compilation_stage_enabled = False
+    fake_session._conn = mock.MagicMock()
+    fake_session._analyzer = Analyzer(fake_session)
+    return fake_session._analyzer.analyze(column._expression, {})
+
+
+def test_ilike_sql():
+    assert _analyze_sql(col("a").ilike("x%")) == """ilike("A", 'x%')"""
+    assert _analyze_sql(col("a").ilike(col("b"), escape="!")) == (
+        """ilike("A", "B", '!')"""
+    )
+    assert _analyze_sql(~col("a").ilike("x%")).replace(" ", "") == (
+        """NOTilike("A",'x%')"""
+    )
+
+
+def test_like_any_all_sql():
+    assert (
+        _analyze_sql(col("a").like_any("x%", "%y")) == """"A" LIKE ANY ('x%', '%y')"""
+    )
+    assert _analyze_sql(col("a").like_all("x%", col("b"))) == (
+        """"A" LIKE ALL ('x%', "B")"""
+    )
+    assert _analyze_sql(col("a").ilike_any(["x%"], escape="!")) == (
+        """"A" ILIKE ANY ('x%') ESCAPE '!'"""
+    )
+    with pytest.raises(ValueError, match="requires at least one pattern"):
+        col("a").like_any()
+
+
+def test_search_sql():
+    from snowflake.snowpark.functions import search
+
+    assert _analyze_sql(search("a", "x y")) == """search("A", 'x y')"""
+    assert _analyze_sql(search(["a", "b"], "x", "NO_OP_ANALYZER", "AND")) == (
+        """search(("A", "B"), 'x', ANALYZER => 'NO_OP_ANALYZER', SEARCH_MODE => 'AND')"""
+    )
+    assert _analyze_sql(search("*", "x", search_mode="PHRASE")) == (
+        """search(*, 'x', SEARCH_MODE => 'PHRASE')"""
+    )
+    with pytest.raises(ValueError, match="at least one column"):
+        search([], "x")
+
+
+def test_format_string_template_sql():
+    from snowflake.snowpark.functions import format_string_template
+
+    assert _analyze_sql(format_string_template("{} is {:.2f}", col("a"), 3.14)) == (
+        """format_string_template('{} is {:.2f}', "A", 3.14)"""
+    )
+
+
+def test_strtok_split_to_table_call():
+    from snowflake.snowpark.functions import strtok_split_to_table
+
+    tf = strtok_split_to_table("a", lit(","))
+    assert tf.name == "strtok_split_to_table"
+    assert len(tf.arguments) == 2
+    assert len(strtok_split_to_table("a").arguments) == 1
