@@ -13,6 +13,15 @@
   - `MCPServer` prints its specification (`to_yaml`), deploys it with its Python tools (`deploy`, which checks the definition first and has a `dry_run` option, with a suffix for dev and prod copies), calls deployed tools over a session (`call_tool`), and grants a role everything the tools need (`grant_usage`).
   - `Tool.builtin` adds the MCP server's built-in tool types (such as Cortex Agent, Cortex Analyst and Cortex Search) to a server.
 - Added `get_external_secret_json` to `snowflake.snowpark.secrets` (Private Preview) to read an external secret from AWS, Azure, or GCP. It returns JSON text with the secret value under the `value` key.
+- Added support for the following functions in `functions.py`:
+  - `vector_avg`
+  - `vector_cosine_similarity`
+  - `vector_l1_distance`
+  - `vector_max`
+  - `vector_min`
+  - `vector_normalize`
+  - `vector_sum`
+  - `vector_truncate`
 
 #### Improvements
 

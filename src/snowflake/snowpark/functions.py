@@ -8004,6 +8004,141 @@ def vector_inner_product(
 
 
 @publicapi
+def vector_cosine_similarity(
+    v1: ColumnOrName, v2: ColumnOrName, _emit_ast: bool = True
+) -> Column:
+    """Returns the cosine similarity between two vectors of equal dimension and element type.
+    The result is a FLOAT in the range [-1, 1].
+
+    Example::
+        >>> from snowflake.snowpark.functions import vector_cosine_similarity, round as round_
+        >>> df = session.sql("select [1,2,3]::vector(int,3) as a, [2,3,4]::vector(int,3) as b")
+        >>> df.select(round_(vector_cosine_similarity(df.a, df.b), 3).as_("sim")).collect()
+        [Row(SIM=0.993)]
+    """
+    v1 = _to_col_if_str(v1, "vector_cosine_similarity")
+    v2 = _to_col_if_str(v2, "vector_cosine_similarity")
+    return _call_function("vector_cosine_similarity", v1, v2, _emit_ast=_emit_ast)
+
+
+@publicapi
+def vector_l1_distance(
+    v1: ColumnOrName, v2: ColumnOrName, _emit_ast: bool = True
+) -> Column:
+    """Returns the L1 (Manhattan) distance between two vectors of equal dimension and element type.
+
+    Example::
+        >>> from snowflake.snowpark.functions import vector_l1_distance, round as round_
+        >>> df = session.sql("select [1,2,3]::vector(int,3) as a, [2,4,6]::vector(int,3) as b")
+        >>> df.select(round_(vector_l1_distance(df.a, df.b), 1).as_("dist")).collect()
+        [Row(DIST=6.0)]
+    """
+    v1 = _to_col_if_str(v1, "vector_l1_distance")
+    v2 = _to_col_if_str(v2, "vector_l1_distance")
+    return _call_function("vector_l1_distance", v1, v2, _emit_ast=_emit_ast)
+
+
+@publicapi
+def vector_normalize(v: ColumnOrName, _emit_ast: bool = True) -> Column:
+    """Normalizes a vector to unit length in the L2 space. The result is a vector
+    with FLOAT elements. Returns NULL if the input is NULL.
+
+    Example::
+        >>> df = session.sql("select [3,4]::vector(int,2) as a")
+        >>> df.select(vector_normalize(df.a).as_("n")).collect()  # doctest: +SKIP
+        [Row(N=[0.6, 0.8])]
+    """
+    v = _to_col_if_str(v, "vector_normalize")
+    return _call_function("vector_normalize", v, _emit_ast=_emit_ast)
+
+
+@publicapi
+def vector_truncate(
+    v: ColumnOrName, dimension: Union[ColumnOrName, int], _emit_ast: bool = True
+) -> Column:
+    """Truncates a vector to the first ``dimension`` elements. The element type is
+    preserved and the result is not normalized (see :func:`vector_normalize`).
+    Returns NULL if any input is NULL; a ``dimension`` larger than the dimension
+    of the vector causes an error.
+
+    Example::
+        >>> df = session.sql("select [1,2,3]::vector(int,3) as a")
+        >>> df.select(vector_truncate(df.a, 2).as_("t")).collect()  # doctest: +SKIP
+        [Row(T=[1, 2])]
+    """
+    ast = build_function_expr("vector_truncate", [v, dimension]) if _emit_ast else None
+    v_col = _to_col_if_str(v, "vector_truncate")
+    dim_col = (
+        lit(dimension, _emit_ast=False)
+        if isinstance(dimension, int)
+        else _to_col_if_str(dimension, "vector_truncate")
+    )
+    return _call_function(
+        "vector_truncate", v_col, dim_col, _ast=ast, _emit_ast=_emit_ast
+    )
+
+
+@publicapi
+def vector_avg(e: ColumnOrName, _emit_ast: bool = True) -> Column:
+    """Aggregate function. Returns the element-wise average of the vectors in a group.
+    The result is always a vector with FLOAT elements. NULL values are ignored; if
+    all values are NULL, the result is NULL.
+
+    Example::
+        >>> df = session.sql("select [1,3]::vector(int,2) as a union all select [2,4]::vector(int,2)")
+        >>> df.select(vector_avg("a").as_("r")).collect()  # doctest: +SKIP
+        [Row(R=[1.5, 3.5])]
+    """
+    c = _to_col_if_str(e, "vector_avg")
+    return _call_function("vector_avg", c, _emit_ast=_emit_ast)
+
+
+@publicapi
+def vector_sum(e: ColumnOrName, _emit_ast: bool = True) -> Column:
+    """Aggregate function. Returns the element-wise sum of the vectors in a group,
+    with the same element type and dimension as the input. NULL values are ignored;
+    if all values are NULL, the result is NULL.
+
+    Example::
+        >>> df = session.sql("select [1,3]::vector(int,2) as a union all select [2,4]::vector(int,2)")
+        >>> df.select(vector_sum("a").as_("r")).collect()  # doctest: +SKIP
+        [Row(R=[3, 7])]
+    """
+    c = _to_col_if_str(e, "vector_sum")
+    return _call_function("vector_sum", c, _emit_ast=_emit_ast)
+
+
+@publicapi
+def vector_min(e: ColumnOrName, _emit_ast: bool = True) -> Column:
+    """Aggregate function. Returns the element-wise minimum of the vectors in a group,
+    with the same element type and dimension as the input. NULL values are ignored;
+    if all values are NULL, the result is NULL.
+
+    Example::
+        >>> df = session.sql("select [1,4]::vector(int,2) as a union all select [2,3]::vector(int,2)")
+        >>> df.select(vector_min("a").as_("r")).collect()  # doctest: +SKIP
+        [Row(R=[1, 3])]
+    """
+    c = _to_col_if_str(e, "vector_min")
+    return _call_function("vector_min", c, _emit_ast=_emit_ast)
+
+
+@publicapi
+def vector_max(e: ColumnOrName, _emit_ast: bool = True) -> Column:
+    """Aggregate function. Returns the element-wise maximum of the vectors in a group,
+    with the same element type and dimension as the input. NULL values are ignored;
+    if all values are NULL, the result is NULL.
+
+    Example::
+        >>> df = session.sql("select [1,4]::vector(int,2) as a union all select [2,3]::vector(int,2)")
+        >>> df.select(vector_max("a").as_("r")).collect()  # doctest: +SKIP
+        [Row(R=[2, 4])]
+    """
+    c = _to_col_if_str(e, "vector_max")
+    return _call_function("vector_max", c, _emit_ast=_emit_ast)
+
+
+@publicapi
 def ln(c: ColumnOrLiteral, _emit_ast: bool = True) -> Column:
     """Returns the natrual logarithm of given column expression.
 
