@@ -76,6 +76,7 @@ if TYPE_CHECKING:
     )
     from snowflake.snowpark._internal.analyzer.select_statement import Selectable
     from snowflake.snowpark.types import TimestampTimeZone
+    from snowflake.snowpark._internal.df_trace import TraceNode
 
     try:
         from snowflake.connector.cursor import ResultMetadataV2
@@ -2815,8 +2816,17 @@ def get_plan_from_line_numbers(
     plan_node: Union["SnowflakePlan", "Selectable"],
     line_number: int,
 ) -> "SnowflakePlan":
+    """Return the plan containing the line without changing its trace nodes."""
+    return _get_plan_and_trace_nodes_from_line_numbers(plan_node, line_number)[0]
+
+
+def _get_plan_and_trace_nodes_from_line_numbers(
+    plan_node: Union["SnowflakePlan", "Selectable"],
+    line_number: int,
+) -> Tuple["SnowflakePlan", Optional[List["TraceNode"]]]:
     """
-    Given a parent plan node and a line number, return the plan node that contains the line number.
+    Return the plan containing the line and its effective trace nodes without mutating it.
+    A node without trace nodes inherits those of its nearest ancestor for this lookup only.
     Each parent node has a list of disjoint query line intervals, which are sorted by start line number,
     and each interval is associated with a plan node uuid. Each node either knows it is responsible for
     the lines in the interval if its uuid is the same as the interval's uuid, or that one of its descendants
@@ -2860,8 +2870,7 @@ def get_plan_from_line_numbers(
             if node.uuid == uuid or (
                 isinstance(source_plan, Selectable) and source_plan.uuid == uuid
             ):
-                node.df_trace_nodes = df_trace_nodes
-                return node
+                return node, df_trace_nodes
             else:
                 for child in node.children_plan_nodes:
                     if child.uuid == uuid:
