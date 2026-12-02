@@ -6,6 +6,7 @@ import copy
 import hashlib
 import io
 import json
+import os
 import sys
 import types
 
@@ -2515,7 +2516,7 @@ class TestPerFileFailures:
             "s/run.exe",
             "s/archive.zip",
             "s/scan.tiff",
-            "s/photo.heic",
+            "s/photo.avif",
             "s/image.bmp",
             "s/no_extension",
         ],
@@ -2559,6 +2560,85 @@ class TestPerFileFailures:
         image = extraction.load_file("@s/scan.png", 30, None)
         assert not image.failed and image.pages == 1 and not image.splittable
         assert extraction.stage_part(image, 1, 1) == "@s/scan.png"
+
+    @pytest.mark.parametrize("name", ["s/photo.heic", "s/PHOTO.HEIC", "s/photo.heif"])
+    def test_a_heic_image_is_converted_and_its_jpeg_sent(self, monkeypatch, name):
+        session = _FakeSession()
+        extraction = _doc_extraction(session)
+        monkeypatch.setattr(extraction, "read_bytes", lambda name: b"heic bytes")
+        monkeypatch.setattr(proc, "heic_to_jpeg", lambda content: b"jpeg bytes")
+        image = extraction.load_file(f"@{name}", 30, None)
+        assert not image.failed and image.pages == 1 and not image.splittable
+        # The output row keeps naming the original file; the JPEG goes to the model.
+        assert image.path == f"@{name}" and image.size == len(b"jpeg bytes")
+        [(target, data, kwargs)] = session.file.staged
+        assert target.startswith("@stage/document_parts/") and target.endswith(".jpg")
+        assert data == b"jpeg bytes" and kwargs["auto_compress"] is False
+        assert image.send_path == target
+        assert extraction.stage_part(image, 1, 1) == target
+
+    def test_a_heic_image_that_cannot_be_converted_is_a_failed_state(self, monkeypatch):
+        session = _FakeSession()
+        extraction = _doc_extraction(session)
+        monkeypatch.setattr(extraction, "read_bytes", lambda name: b"not an image")
+
+        def fail(content):
+            raise ValueError("cannot identify image file")
+
+        monkeypatch.setattr(proc, "heic_to_jpeg", fail)
+        image = extraction.load_file("@s/photo.heic", 30, None)
+        assert image.failed and image.errors == [
+            "could not convert the HEIC image to JPEG: cannot identify image file"
+        ]
+        assert session.file.staged == []
+
+    def test_a_heic_image_that_cannot_be_staged_is_a_failed_state(self, monkeypatch):
+        extraction = _doc_extraction(_FakeSession(stage_error=OSError("denied")))
+        monkeypatch.setattr(extraction, "read_bytes", lambda name: b"heic bytes")
+        monkeypatch.setattr(proc, "heic_to_jpeg", lambda content: b"jpeg bytes")
+        image = extraction.load_file("@s/photo.heic", 30, None)
+        assert image.failed and image.errors == [
+            "could not stage the converted JPEG: denied"
+        ]
+
+
+class TestEncodeJpeg:
+    """encode_jpeg runs on any PIL image, so it is tested without pi-heif."""
+
+    @staticmethod
+    def _decode(data):
+        from PIL import Image
+
+        return Image.open(io.BytesIO(data))
+
+    def test_writes_a_jpeg(self):
+        Image = pytest.importorskip("PIL.Image")
+        jpeg = proc.encode_jpeg(Image.new("RGBA", (40, 30), (255, 0, 0, 128)))
+        decoded = self._decode(jpeg)
+        assert decoded.format == "JPEG" and decoded.size == (40, 30)
+
+    def test_turns_the_image_upright_by_its_exif_orientation(self):
+        Image = pytest.importorskip("PIL.Image")
+        image = Image.new("RGB", (40, 30))
+        exif = image.getexif()
+        exif[0x0112] = 6  # Orientation: rotate 90 degrees clockwise to display
+        source = io.BytesIO()
+        image.save(source, format="JPEG", exif=exif)
+        source.seek(0)
+        assert self._decode(proc.encode_jpeg(Image.open(source))).size == (30, 40)
+
+    def test_shrinks_the_longer_side_to_the_limit(self, monkeypatch):
+        Image = pytest.importorskip("PIL.Image")
+        monkeypatch.setattr(proc, "MAX_IMAGE_SIDE", 100)
+        decoded = self._decode(proc.encode_jpeg(Image.new("RGB", (300, 150))))
+        assert decoded.size == (100, 50)
+
+    def test_shrinks_until_the_jpeg_fits_the_byte_limit(self, monkeypatch):
+        Image = pytest.importorskip("PIL.Image")
+        monkeypatch.setattr(proc, "MAX_IMAGE_BYTES", 20_000)
+        noisy = Image.frombytes("RGB", (400, 400), os.urandom(400 * 400 * 3))
+        jpeg = proc.encode_jpeg(noisy)
+        assert len(jpeg) <= 20_000 and self._decode(jpeg).size[0] < 400
 
     def test_a_file_over_the_read_limit_is_not_read_and_is_a_failed_state(
         self, monkeypatch
