@@ -302,7 +302,7 @@ def snapshot_async_plan(
                 if key != "_last_execution_queries"
             }
             result.__dict__ = state.copy()
-            if isinstance(value, SnowflakePlan):
+            if isinstance(result, SnowflakePlan):
                 result._last_execution_queries = None
             state = {
                 key: item for key, item in state.items() if key not in shared_fields
@@ -326,16 +326,18 @@ def snapshot_async_plan(
 
     # Tuples can reference mutable shells before those shells are populated.
     # Resolve tuple-only dependencies iteratively, including shared tuples.
-    pending = [(value, False) for value in tuples.values()]
-    while pending:
-        value, ready = pending.pop()
+    pending_tuples: List[Tuple[Tuple[object, ...], bool]] = [
+        (value, False) for value in tuples.values()
+    ]
+    while pending_tuples:
+        value, ready = pending_tuples.pop()
         if id(value) in memo:
             continue
         if ready:
             memo[id(value)] = tuple(memo.get(id(item), item) for item in value)
         else:
-            pending.append((value, True))
-            pending.extend(
+            pending_tuples.append((value, True))
+            pending_tuples.extend(
                 (item, False)
                 for item in value
                 if isinstance(item, tuple) and id(item) not in memo
