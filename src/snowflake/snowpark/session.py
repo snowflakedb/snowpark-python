@@ -42,6 +42,7 @@ from packaging.version import parse as parse_version
 import snowflake.snowpark._internal.proto.generated.ast_pb2 as proto
 import snowflake.snowpark.context as context
 from snowflake.connector import ProgrammingError, SnowflakeConnection
+from snowflake.snowpark._internal.lazy_import import MockServerConnection, lazy_class
 from snowflake.snowpark._internal.options import installed_pandas, pandas, pyarrow
 from snowflake.connector.pandas_tools import write_pandas
 
@@ -190,19 +191,6 @@ from snowflake.snowpark.functions import (
     to_variant,
 )
 from snowflake.snowpark.lineage import Lineage
-from snowflake.snowpark.mock._analyzer import MockAnalyzer
-from snowflake.snowpark.mock._connection import MockServerConnection
-from snowflake.snowpark.mock._nop_analyzer import NopAnalyzer
-from snowflake.snowpark.mock._nop_connection import NopConnection
-from snowflake.snowpark.mock._pandas_util import (
-    _convert_dataframe_to_table,
-    _extract_schema_and_data_from_pandas_df,
-)
-from snowflake.snowpark.mock._plan_builder import MockSnowflakePlanBuilder
-from snowflake.snowpark.mock._stored_procedure import MockStoredProcedureRegistration
-from snowflake.snowpark.mock._udaf import MockUDAFRegistration
-from snowflake.snowpark.mock._udf import MockUDFRegistration
-from snowflake.snowpark.mock._udtf import MockUDTFRegistration
 from snowflake.snowpark.query_history import AstListener, QueryHistory
 from snowflake.snowpark.row import Row
 from snowflake.snowpark.stored_procedure import StoredProcedureRegistration
@@ -251,6 +239,45 @@ if TYPE_CHECKING:
     from snowflake.snowpark.udf import UserDefinedFunction  # pragma: no cover
 
 from collections.abc import Iterable
+
+# Local testing classes are only imported when a local testing session is created, because
+# snowflake.snowpark.mock imports pandas and is large. Type checkers see the real classes.
+if TYPE_CHECKING:
+    from snowflake.snowpark.mock._analyzer import MockAnalyzer  # pragma: no cover
+    from snowflake.snowpark.mock._nop_analyzer import NopAnalyzer  # pragma: no cover
+    from snowflake.snowpark.mock._nop_connection import (  # pragma: no cover
+        NopConnection,
+    )
+    from snowflake.snowpark.mock._plan_builder import (  # pragma: no cover
+        MockSnowflakePlanBuilder,
+    )
+    from snowflake.snowpark.mock._stored_procedure import (  # pragma: no cover
+        MockStoredProcedureRegistration,
+    )
+    from snowflake.snowpark.mock._udaf import MockUDAFRegistration  # pragma: no cover
+    from snowflake.snowpark.mock._udf import MockUDFRegistration  # pragma: no cover
+    from snowflake.snowpark.mock._udtf import MockUDTFRegistration  # pragma: no cover
+else:
+    MockAnalyzer = lazy_class("snowflake.snowpark.mock._analyzer", "MockAnalyzer")
+    NopAnalyzer = lazy_class("snowflake.snowpark.mock._nop_analyzer", "NopAnalyzer")
+    NopConnection = lazy_class(
+        "snowflake.snowpark.mock._nop_connection", "NopConnection"
+    )
+    MockSnowflakePlanBuilder = lazy_class(
+        "snowflake.snowpark.mock._plan_builder", "MockSnowflakePlanBuilder"
+    )
+    MockStoredProcedureRegistration = lazy_class(
+        "snowflake.snowpark.mock._stored_procedure", "MockStoredProcedureRegistration"
+    )
+    MockUDAFRegistration = lazy_class(
+        "snowflake.snowpark.mock._udaf", "MockUDAFRegistration"
+    )
+    MockUDFRegistration = lazy_class(
+        "snowflake.snowpark.mock._udf", "MockUDFRegistration"
+    )
+    MockUDTFRegistration = lazy_class(
+        "snowflake.snowpark.mock._udtf", "MockUDTFRegistration"
+    )
 
 _logger = getLogger(__name__)
 
@@ -3298,8 +3325,6 @@ class Session:
             ast.time_limit_seconds = timelimit
 
         # TODO: Support generator in MockServerConnection.
-        from snowflake.snowpark.mock._connection import MockServerConnection
-
         if (
             isinstance(self._conn, MockServerConnection)
             and self._conn._suppress_not_implemented_error
@@ -4237,6 +4262,10 @@ class Session:
                 random_name_for_temp_object(TempObjectType.TABLE)
             )
             if isinstance(self._conn, MockServerConnection):
+                from snowflake.snowpark.mock._pandas_util import (
+                    _extract_schema_and_data_from_pandas_df,
+                )
+
                 schema, data = _extract_schema_and_data_from_pandas_df(data)
                 # we do not return here as live connection and keep using the data frame logic and compose table
             else:
@@ -4545,6 +4574,8 @@ class Session:
             and isinstance(origin_data, pandas.DataFrame)
             and isinstance(self._conn, MockServerConnection)
         ):
+            from snowflake.snowpark.mock._pandas_util import _convert_dataframe_to_table
+
             # MockServerConnection internally creates a table, and returns Table object (which inherits from Dataframe).
             table = _convert_dataframe_to_table(df, temp_table_name, self)
 

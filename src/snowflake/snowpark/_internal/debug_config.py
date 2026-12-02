@@ -7,6 +7,8 @@
 import threading
 from typing import TYPE_CHECKING, Dict, Optional
 
+from snowflake.snowpark._internal.lazy_import import MockServerConnection
+
 if TYPE_CHECKING:
     from snowflake.snowpark.session import Session  # pragma: no cover
 
@@ -53,8 +55,6 @@ class DebugConfig:
     """
 
     def __init__(self, session: "Session") -> None:
-        from snowflake.snowpark.mock._connection import MockServerConnection
-
         # Local testing sessions do not record the DataFrame trace.
         self._can_trace = not isinstance(
             getattr(session, "_conn", None), MockServerConnection

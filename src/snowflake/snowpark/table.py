@@ -31,6 +31,7 @@ from snowflake.snowpark._internal.ast.utils import (
     build_table_name,
 )
 from snowflake.snowpark._internal.error_message import SnowparkClientExceptionMessages
+from snowflake.snowpark._internal.lazy_import import MockServerConnection
 from snowflake.snowpark._internal.telemetry import add_api_call, set_api_call_source
 from snowflake.snowpark._internal.type_utils import ColumnOrLiteral
 from snowflake.snowpark._internal.utils import (
@@ -525,8 +526,6 @@ class Table(DataFrame):
             raise ValueError(
                 f"'sampling_method' value {sampling_method} must be None or one of 'BERNOULLI', 'ROW', 'SYSTEM', or 'BLOCK'."
             )
-
-        from snowflake.snowpark.mock._connection import MockServerConnection
 
         # Snowflake rejects a SAMPLE clause on the same object reference as a CHANGES clause.
         if (
@@ -1045,8 +1044,6 @@ class Table(DataFrame):
             **kwargs,
         )
 
-        from snowflake.snowpark.mock._connection import MockServerConnection
-
         # Note that local testing mode is non-blocking regardless of block specified.
         if not block and not isinstance(self._session._conn, MockServerConnection):
             result._inserted = inserted
@@ -1070,8 +1067,6 @@ class Table(DataFrame):
         Note that subsequent operations such as :meth:`DataFrame.select`, :meth:`DataFrame.collect` on this ``Table`` instance and the derived DataFrame will raise errors because the underlying
         table in the Snowflake database no longer exists.
         """
-
-        from snowflake.snowpark.mock._connection import MockServerConnection
 
         kwargs = {}
         stmt = None

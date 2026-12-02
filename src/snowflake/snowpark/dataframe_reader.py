@@ -48,6 +48,7 @@ from snowflake.snowpark._internal.data_source.utils import (
     get_jdbc_dbms,
 )
 from snowflake.snowpark._internal.error_message import SnowparkClientExceptionMessages
+from snowflake.snowpark._internal.lazy_import import MockServerConnection
 from snowflake.snowpark._internal.telemetry import TelemetryField, set_api_call_source
 from snowflake.snowpark._internal.type_utils import (
     ColumnOrName,
@@ -89,7 +90,6 @@ from snowflake.snowpark.exceptions import (
     SnowparkDataframeReaderException,
 )
 from snowflake.snowpark.functions import sql_expr, col, concat, lit, to_file
-from snowflake.snowpark.mock._connection import MockServerConnection
 from snowflake.snowpark.table import Table
 from snowflake.snowpark.types import (
     ArrayType,
