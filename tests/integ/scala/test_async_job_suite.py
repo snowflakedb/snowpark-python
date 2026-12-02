@@ -191,6 +191,29 @@ def test_async_traced_cte_snapshot(session):
         session.debug.set(trace_sql_errors_to_dataframe=old_trace)
 
 
+@pytest.mark.parametrize("alias_fix_enabled", [False, True])
+@pytest.mark.parametrize("depth", [0, 500])
+def test_async_traced_submission_preserves_results(session, alias_fix_enabled, depth):
+    old_alias_fix = session._join_alias_fix
+    old_cte = session.cte_optimization_enabled
+    old_trace = session.debug.trace_sql_errors_to_dataframe
+    try:
+        session._join_alias_fix = alias_fix_enabled
+        session.cte_optimization_enabled = False
+        session.debug.enable_trace_sql_errors_to_dataframe()
+        dataframe = session.sql("select 1 as a")
+        for _ in range(depth):
+            dataframe = dataframe.limit(1).sort("a")
+        job = dataframe.collect_nowait()
+        assert job._error_context is not None
+        for _ in range(2):
+            assert job.result() == [Row(A=1)]
+    finally:
+        session._join_alias_fix = old_alias_fix
+        session.cte_optimization_enabled = old_cte
+        session.debug.set(trace_sql_errors_to_dataframe=old_trace)
+
+
 def test_async_collect_common(session):
     df = session.create_dataframe(
         [[float("nan"), 3, 5], [2.0, -4, 7], [3.0, 5, 6], [4.0, 6, 8]],

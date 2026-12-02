@@ -267,6 +267,212 @@ def test_async_submission_captures_context_only_when_enabled(
         session.debug.set()
 
 
+@pytest.mark.parametrize("trace", [False, True])
+@pytest.mark.parametrize("join_alias_fix", [False, True])
+def test_async_submission_with_join_alias_fix(
+    mock_server_connection, trace, join_alias_fix
+):
+    session = Session(mock_server_connection)
+    session._ast_enabled = False
+    session._join_alias_fix = join_alias_fix
+    session.debug.set(trace_sql_errors_to_dataframe=trace)
+    try:
+        mock_server_connection.execute_async_and_notify_query_listener = MagicMock(
+            return_value={"queryId": "job"}
+        )
+        job = session.sql("select 1 as a").collect_nowait()
+        assert isinstance(job, AsyncJob)
+        assert (job._error_context is not None) == trace
+        mock_server_connection.execute_async_and_notify_query_listener.assert_called_once()
+    finally:
+        session.debug.set()
+
+
+def test_async_snapshot_preserves_alias_inheritance():
+    from snowflake.snowpark._internal.utils import ExprAliasUpdateDict
+
+    session, _ = _make_session_with_cursor()
+    plan = _error_plan(session)
+    aliases = ExprAliasUpdateDict()
+    aliases["inherited"] = ("alias", True)
+    aliases["original"] = ("other", False)
+    plan.expr_to_alias = aliases
+    captured = snapshot_async_plan(plan, {PlanQueryType.QUERIES: plan.queries})
+    assert isinstance(captured.expr_to_alias, ExprAliasUpdateDict)
+    assert captured.expr_to_alias is not aliases
+    assert captured.expr_to_alias["inherited"] == "alias"
+    assert captured.expr_to_alias.was_updated_due_to_inheritance("inherited")
+    assert not captured.expr_to_alias.was_updated_due_to_inheritance("original")
+    aliases["inherited"] = "changed"
+    assert captured.expr_to_alias["inherited"] == "alias"
+
+
+def test_async_snapshot_deep_submission(mock_server_connection):
+    session = Session(mock_server_connection)
+    session._ast_enabled = False
+    session.cte_optimization_enabled = False
+    session.debug.enable_trace_sql_errors_to_dataframe()
+    recursion_limit = sys.getrecursionlimit()
+    try:
+        dataframe = session.sql("select 1 as a")
+        for _ in range(500):
+            dataframe = dataframe.limit(1).sort("a")
+        mock_server_connection.execute_async_and_notify_query_listener = MagicMock(
+            return_value={"queryId": "job"}
+        )
+        job = dataframe.collect_nowait()
+        assert isinstance(job, AsyncJob)
+        assert job._error_context is not dataframe._plan
+        assert job._error_context.uuid == dataframe._plan.uuid
+        assert job._error_context.df_trace_nodes == dataframe._plan.df_trace_nodes
+        assert job._error_context.df_trace_nodes is not dataframe._plan.df_trace_nodes
+        assert sys.getrecursionlimit() == recursion_limit
+        mock_server_connection.execute_async_and_notify_query_listener.assert_called_once()
+    finally:
+        session.debug.set()
+
+
+def test_async_snapshot_shared_and_cyclic_containers():
+    session, _ = _make_session_with_cursor()
+    plan = _error_plan(session)
+    shared = []
+    nested = (shared,)
+    shared.append(nested)
+    plan.api_calls = [nested, nested, {"nested": nested}]
+    captured = snapshot_async_plan(plan, {PlanQueryType.QUERIES: plan.queries})
+    first, second, mapping = captured.api_calls
+    assert first is second is mapping["nested"]
+    assert first is not nested
+    assert first[0] is not shared
+    assert first[0][0] is first
+
+
+def test_async_snapshot_deep_shared_tuples():
+    session, _ = _make_session_with_cursor()
+    plan = _error_plan(session)
+    nested = []
+    for _ in range(2000):
+        nested = (nested, nested)
+    plan.api_calls = nested
+    captured = snapshot_async_plan(plan, {PlanQueryType.QUERIES: plan.queries})
+    saved = captured.api_calls
+    for _ in range(2000):
+        assert saved is not nested
+        assert saved[0] is saved[1]
+        saved, nested = saved[0], nested[0]
+    assert saved == []
+    assert saved is not nested
+
+
+@pytest.mark.parametrize("traced", [False, True])
+def test_async_no_data_matches_connector_retry_budget(mock_server_connection, traced):
+    from snowflake.connector import SnowflakeConnection
+    from snowflake.connector.constants import QueryStatus
+    from snowflake.connector.cursor import ASYNC_NO_DATA_MAX_RETRY, SnowflakeCursor
+
+    session = Session(mock_server_connection)
+    connection = session.connection
+    connection._reuse_results = False
+    connection.is_still_running.side_effect = SnowflakeConnection.is_still_running
+    connection.get_query_status_throw_if_error.return_value = QueryStatus.NO_DATA
+    connection._get_query_status.return_value = (QueryStatus.NO_DATA, {})
+    connection.cursor.return_value = SnowflakeCursor(connection)
+    job = AsyncJob(
+        str(uuid.uuid4()),
+        "select 1",
+        session,
+        _error_context=_error_plan(session) if traced else None,
+    )
+
+    def guard_retry_budget(_):
+        assert sleep.call_count <= ASYNC_NO_DATA_MAX_RETRY
+
+    with mock.patch("time.sleep", side_effect=guard_retry_budget) as sleep:
+        with pytest.raises(DatabaseError, match="Cannot retrieve data on the status"):
+            job.result()
+    assert sleep.call_count == ASYNC_NO_DATA_MAX_RETRY
+    if traced:
+        # One initial cursor status request, then the bounded completion loop.
+        assert connection.get_query_status_throw_if_error.call_count == (
+            ASYNC_NO_DATA_MAX_RETRY + 2
+        )
+    else:
+        assert connection._get_query_status.call_count == ASYNC_NO_DATA_MAX_RETRY + 1
+
+
+@pytest.mark.parametrize("terminal", ["success", "error", "no_data"])
+def test_async_no_data_budget_across_running_statuses(terminal):
+    from snowflake.connector import SnowflakeConnection
+    from snowflake.connector.constants import QueryStatus
+    from snowflake.connector.cursor import ASYNC_NO_DATA_MAX_RETRY
+
+    session, cursor = _make_session_with_cursor()
+    connection = session.connection
+    connection.is_still_running.side_effect = SnowflakeConnection.is_still_running
+    statuses = [QueryStatus.NO_DATA, QueryStatus.RUNNING] * ASYNC_NO_DATA_MAX_RETRY
+    error = _sql_error()
+    statuses.append(
+        {
+            "success": QueryStatus.SUCCESS,
+            "error": error,
+            "no_data": QueryStatus.NO_DATA,
+        }[terminal]
+    )
+    connection.get_query_status_throw_if_error.side_effect = statuses
+    job = AsyncJob("job", "select 1", session, _error_context=_error_plan(session))
+    with mock.patch("time.sleep") as sleep:
+        if terminal == "success":
+            job._wait_for_completion()
+        elif terminal == "error":
+            with pytest.raises(ProgrammingError) as caught:
+                job._wait_for_completion()
+            assert caught.value is error
+        else:
+            with pytest.raises(
+                DatabaseError, match="Cannot retrieve data on the status"
+            ):
+                job._wait_for_completion()
+    assert sleep.call_count == 2 * ASYNC_NO_DATA_MAX_RETRY
+    cursor.fetchall.assert_not_called()
+
+
+def test_async_traced_no_result_uses_completed_status():
+    from snowflake.connector import SnowflakeConnection
+    from snowflake.connector.constants import QueryStatus
+
+    session, cursor = _make_session_with_cursor()
+    connection = session.connection
+    connection.is_still_running.side_effect = SnowflakeConnection.is_still_running
+    connection.get_query_status_throw_if_error.side_effect = [
+        QueryStatus.RUNNING,
+        QueryStatus.SUCCESS,
+    ]
+    # After the bounded wait completes, do not enter the legacy unbounded loop.
+    connection.get_query_status.side_effect = AssertionError("redundant status poll")
+    job = AsyncJob("job", "select 1", session, _error_context=_error_plan(session))
+    with mock.patch("time.sleep") as sleep:
+        assert job.result("no_result") is None
+    sleep.assert_called_once_with(0.5)
+    assert connection.get_query_status_throw_if_error.call_count == 2
+    cursor.fetchall.assert_not_called()
+
+
+def test_async_snapshot_plan_cycles_and_shared_data():
+    session, _ = _make_session_with_cursor()
+    plan = _error_plan(session)
+    child = _error_plan(session)
+    plan.source_plan = child
+    child.source_plan = plan
+    plan.rows = [[1]]
+    plan.queries[0].params = ["parameter"]
+    captured = snapshot_async_plan(plan, {PlanQueryType.QUERIES: plan.queries})
+    assert captured.source_plan is not child
+    assert captured.source_plan.source_plan is captured
+    assert captured.rows is plan.rows
+    assert captured.queries[0].params is plan.queries[0].params
+    assert captured._last_execution_queries[PlanQueryType.QUERIES] is captured.queries
+
+
 def test_async_pandas_fallback_query_is_not_mapped_to_job():
     session, cursor = _make_session_with_cursor()
     session.debug.set(trace_sql_errors_to_dataframe=True, dataframe_trace_on_error=True)
@@ -306,7 +512,10 @@ def test_async_wait_checks_failure_before_deferred_fetch():
         session.debug.set()
 
 
-def test_async_cleanup_is_not_attributed_to_result():
+@pytest.mark.parametrize(
+    "result_type", [_AsyncResultType.COUNT, _AsyncResultType.NO_RESULT]
+)
+def test_async_cleanup_is_not_attributed_to_result(result_type):
     session, cursor = _make_session_with_cursor()
     cursor.fetchall.return_value = [(1,)]
     error = _sql_error(query="drop table temp")
@@ -315,7 +524,7 @@ def test_async_cleanup_is_not_attributed_to_result():
         "job",
         "select 1",
         session,
-        _AsyncResultType.COUNT,
+        result_type,
         post_actions=[Query("drop table temp")],
         _error_context=_error_plan(session),
     )

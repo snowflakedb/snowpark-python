@@ -281,37 +281,77 @@ def snapshot_async_plan(
     from snowflake.snowpark._internal.analyzer.snowflake_plan_node import LogicalPlan
 
     memo = {}
+    states = {}
+    tuples = {}
+    pending = [top_plan, execution_queries]
+    plan_types = (LogicalPlan, Query, QueryLineInterval, CteSegment)
+    shared_fields = ("rows", "data", "params")
 
-    def snapshot(value):
-        if id(value) in memo:
-            return memo[id(value)]
-        if isinstance(value, (LogicalPlan, Query, QueryLineInterval, CteSegment)):
+    # Allocate shells before filling them. Work is bounded by the stored graph,
+    # not the Python call stack, and shared nodes/cycles retain their identity.
+    while pending:
+        value = pending.pop()
+        identity = id(value)
+        if identity in memo or identity in tuples:
+            continue
+        if isinstance(value, plan_types):
             result = object.__new__(type(value))
-            memo[id(value)] = result
-            result.__dict__ = {
-                key: item if key in ("rows", "data", "params") else snapshot(item)
+            state = {
+                key: item
                 for key, item in value.__dict__.items()
                 if key != "_last_execution_queries"
             }
+            result.__dict__ = state.copy()
             if isinstance(value, SnowflakePlan):
                 result._last_execution_queries = None
-            return result
-        if isinstance(value, list):
-            result = []
-            memo[id(value)] = result
-            result.extend(snapshot(item) for item in value)
-            return result
-        if isinstance(value, dict):
+            state = {
+                key: item for key, item in state.items() if key not in shared_fields
+            }
+        elif isinstance(value, list):
+            result, state = [], list(value)
+        elif isinstance(value, dict):
             result = value.copy()
-            memo[id(value)] = result
-            result.update((key, snapshot(item)) for key, item in value.items())
-            return result
-        if isinstance(value, tuple):
-            return tuple(snapshot(item) for item in value)
-        return value
+            # Use stored values, not subclass views/update hooks: alias maps
+            # expose strings but store (alias, inherited) pairs.
+            state = dict(dict.items(value))
+        elif isinstance(value, tuple):
+            tuples[identity] = value
+            pending.extend(value)
+            continue
+        else:
+            continue
+        memo[identity] = result
+        states[identity] = state
+        pending.extend(state.values() if isinstance(state, dict) else state)
 
-    result = snapshot(top_plan)
-    result._last_execution_queries = snapshot(execution_queries)
+    # Tuples can reference mutable shells before those shells are populated.
+    # Resolve tuple-only dependencies iteratively, including shared tuples.
+    pending = [(value, False) for value in tuples.values()]
+    while pending:
+        value, ready = pending.pop()
+        if id(value) in memo:
+            continue
+        if ready:
+            memo[id(value)] = tuple(memo.get(id(item), item) for item in value)
+        else:
+            pending.append((value, True))
+            pending.extend(
+                (item, False)
+                for item in value
+                if isinstance(item, tuple) and id(item) not in memo
+            )
+
+    for identity, state in states.items():
+        result = memo[identity]
+        if isinstance(result, list):
+            result.extend(memo.get(id(item), item) for item in state)
+        else:
+            target = result.__dict__ if isinstance(result, plan_types) else result
+            for key, item in state.items():
+                dict.__setitem__(target, key, memo.get(id(item), item))
+
+    result = memo[id(top_plan)]
+    result._last_execution_queries = memo[id(execution_queries)]
     return result
 
 
