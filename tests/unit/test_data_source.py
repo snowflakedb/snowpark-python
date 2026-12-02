@@ -20,7 +20,13 @@ from snowflake.snowpark.context import (
     _PYPI_SHARED_REPOSITORY,
 )
 from snowflake.snowpark.exceptions import SnowparkClientException
-from snowflake.snowpark.types import StructType, StructField, StringType
+from snowflake.snowpark.types import (
+    BinaryType,
+    IntegerType,
+    StringType,
+    StructField,
+    StructType,
+)
 
 
 @pytest.mark.parametrize(
@@ -961,8 +967,9 @@ def test_jdbc_security_both_registration_sinks(url):
         properties={"sslpassword": "INPUT_TLS", "applicationName": 'benign"\\q\n$$'},
     )
     client.schema
-    with patch.object(BaseDriver, "to_result_snowpark_df_udtf", return_value=None):
-        client.read("PARTITIONS")
+    # read() ends by projecting the UDTF result; only the registered DDL matters.
+    session.sql.return_value.__getitem__ = Mock()
+    client.read("PARTITIONS")
     calls = session.sql.call_args_list
     assert len(calls) == 4
     for index in (0, 2):
@@ -989,8 +996,9 @@ def _assert_jdbc_correction_registration(
     client.secret_detector()
     assert (client.url, client.properties) == (expected_url, expected_properties)
     client.schema
-    with patch.object(BaseDriver, "to_result_snowpark_df_udtf", return_value=None):
-        client.read("PARTITIONS")
+    # read() ends by projecting the UDTF result; only the registered DDL matters.
+    session.sql.return_value.__getitem__ = Mock()
+    client.read("PARTITIONS")
     assert session.sql.call_count == 4
     for index in (0, 2):
         ddl = session.sql.call_args_list[index].args[0]
@@ -1222,3 +1230,124 @@ def test_local_ingestion_raises_when_upload_fails_while_fetch_threads_wait():
 
     assert not hung, "local_ingestion did not return after the upload failed"
     assert len(errors) == 1 and "upload failed" in str(errors[0])
+
+
+@pytest.mark.parametrize("jdbc_type", ["BINARY", "VARBINARY", "LONGVARBINARY", "BLOB"])
+@pytest.mark.parametrize("custom_schema", [None, "C BINARY", "C STRING"])
+def test_jdbc_binary_reader_and_projection(jdbc_type, custom_schema):
+    from snowflake.snowpark import Session
+
+    # A real local DataFrame exercises the projection, rather than swallowing an
+    # exception after DDL registration as the DDL-only helper does.
+    with Session.builder.config("local_testing", True).create() as local_session:
+        raw = local_session.create_dataframe(
+            [(None,), ("",), ("0080FFDEADBEEF00",)],
+            schema=StructType([StructField("C", StringType())]),
+        )
+        session = Mock()
+        metadata = [("C", jdbc_type, "[B", 256, 0, True)]
+        session.sql.return_value.collect.return_value = metadata
+        client = JDBC(
+            session,
+            "jdbc:mysql://host/db",
+            "T",
+            "EAI",
+            [],
+            False,
+            "cred",
+            custom_schema=custom_schema,
+            _emit_ast=False,
+        )
+        assert client.schema.fields[0].datatype == (
+            StringType() if custom_schema == "C STRING" else BinaryType()
+        )
+        assert "row.C = toHex(rs.getBytes(1));" in client.create_output_row_java_code()
+        session.sql.side_effect = [Mock(), raw]
+        result = client.read("PARTITIONS")
+        values = [row[0] for row in result.collect()]
+        assert values == (
+            [None, "", "0080FFDEADBEEF00"]
+            if custom_schema == "C STRING"
+            else [None, b"", bytes.fromhex("0080FFDEADBEEF00")]
+        )
+
+
+@pytest.mark.parametrize(
+    "jdbc_type, java_type, expected_type, has_to_hex",
+    [
+        ("BIT", "[B", StringType(), False),
+        ("OTHER", "[B", BinaryType(), True),
+        ("VARCHAR", "java.lang.String", StringType(), False),
+    ],
+)
+def test_jdbc_binary_reader_selection(jdbc_type, java_type, expected_type, has_to_hex):
+    client = JDBC(
+        session=Mock(),
+        url="jdbc:mysql://h/d",
+        table_or_query="T",
+        external_access_integration="EAI",
+        imports=[],
+        is_query=False,
+        secret="cred",
+    )
+    client.raw_schema = [("C", jdbc_type, java_type, 8, 0, True)]
+    client.__dict__["schema"] = client.to_snow_type()
+    assert client.schema.fields[0].datatype == expected_type
+    assert ("toHex(byte[] bytes)" in client.create_to_hex_java_code()) == has_to_hex
+
+
+@pytest.mark.parametrize(
+    "custom_schema, expected_types, expected_values",
+    [
+        (
+            "PAYLOAD STRING",
+            [IntegerType(), StringType(), StringType()],
+            [7, "0080FF", "hello"],
+        ),
+        (
+            "LABEL STRING, PAYLOAD BINARY, ID STRING",
+            [StringType(), BinaryType(), StringType()],
+            ["7", bytes.fromhex("0080FF"), "hello"],
+        ),
+    ],
+)
+def test_jdbc_binary_mixed_schema_preserves_source_positions(
+    custom_schema, expected_types, expected_values
+):
+    from snowflake.snowpark import Session
+
+    with Session.builder.config("local_testing", True).create() as local_session:
+        raw = local_session.create_dataframe(
+            [("7", "0080FF", "hello")],
+            schema=StructType(
+                [StructField(name, StringType()) for name in ("ID", "PAYLOAD", "LABEL")]
+            ),
+        )
+        session = Mock()
+        session.sql.return_value.collect.return_value = [
+            ("ID", "INTEGER", "java.lang.Integer", 10, 0, True),
+            ("PAYLOAD", "VARBINARY", "[B", 3, 0, True),
+            ("LABEL", "VARCHAR", "java.lang.String", 10, 0, True),
+        ]
+        client = JDBC(
+            session,
+            "jdbc:mysql://host/db",
+            "T",
+            "EAI",
+            [],
+            False,
+            "cred",
+            custom_schema=custom_schema,
+            _emit_ast=False,
+        )
+        assert client.schema.names == ["ID", "PAYLOAD", "LABEL"]
+        assert [field.datatype for field in client.schema.fields] == expected_types
+        assert client.create_output_row_java_code() == (
+            "row.ID = rs.getString(1);\n"
+            "row.PAYLOAD = toHex(rs.getBytes(2));\n"
+            "row.LABEL = rs.getString(3);\n"
+        )
+        session.sql.side_effect = [Mock(), raw]
+        result = client.read("PARTITIONS")
+        assert result.columns == ["ID", "PAYLOAD", "LABEL"]
+        assert list(result.collect()[0]) == expected_values
