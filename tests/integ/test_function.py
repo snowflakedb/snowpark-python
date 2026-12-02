@@ -23,6 +23,11 @@ from snowflake.snowpark.functions import (
     array_compact,
     array_construct,
     array_construct_compact,
+    array_construct_structured,
+    array_repeat,
+    map_construct,
+    map_entries,
+    object_construct_keep_null_structured,
     array_contains,
     array_distinct,
     array_flatten,
@@ -3055,3 +3060,77 @@ def test_try_to_double_decfloat(session, local_testing_mode):
                 df.select(f("a", "9.99")).collect()
             with pytest.raises(NotImplementedError):
                 df.select(f("a", col("fmt"))).collect()
+
+
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="FEAT: array_repeat not supported in local testing",
+)
+def test_array_repeat(session):
+    df = session.create_dataframe([[3], [0], [None]], schema=["n"])
+    rows = df.select("n", array_repeat(lit("x"), "n").alias("r")).collect()
+    result = {row["N"]: row["R"] for row in rows}
+    assert json.loads(result[3]) == ["x", "x", "x"]
+    assert json.loads(result[0]) == []
+    assert result[None] is None
+
+    row = df.select(array_repeat(42, 2).alias("r")).collect()[0]
+    assert json.loads(row["R"]) == [42, 42]
+
+
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="FEAT: structured construct functions not supported in local testing",
+)
+@pytest.mark.parametrize("structured", [False, True])
+def test_structured_construct_functions(session, structured):
+    if structured and not structured_types_supported(session, False):
+        pytest.skip("Structured types not enabled in this account.")
+
+    def run():
+        df = session.create_dataframe(
+            [["a", 1, "b", 2]], schema=["k1", "v1", "k2", "v2"]
+        )
+        res = df.select(
+            map_construct("k2", "v2", "k1", "v1").alias("m"),
+            array_construct_structured("v1", "v2").alias("arr"),
+            object_construct_keep_null_structured(
+                lit("a"), col("v1"), lit("b"), lit(None).cast("string")
+            ).alias("obj"),
+        )
+        row = res.collect()[0]
+        assert json.loads(row["M"]) == {"a": 1, "b": 2}
+        assert json.loads(row["ARR"]) == [1, 2]
+        assert json.loads(row["OBJ"]) == {"a": 1, "b": None}
+        return res
+
+    if structured:
+        with structured_types_enabled_session(session):
+            res = run()
+            types = [f.datatype for f in res.schema.fields]
+            assert isinstance(types[0], MapType)
+            assert isinstance(types[1], ArrayType)
+            assert isinstance(types[2], (StructType, MapType))
+            assert all(getattr(t, "structured", False) for t in types)
+    else:
+        run()
+
+
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="FEAT: map_entries not supported in local testing",
+)
+def test_map_entries(session):
+    df = session.sql(
+        "select {'a': 1, 'b': 2} :: MAP(VARCHAR, INT) as M, "
+        "{} :: MAP(VARCHAR, INT) as E, NULL :: MAP(VARCHAR, INT) as N"
+    )
+    row = df.select(
+        map_entries("M").alias("m"),
+        map_entries(col("E")).alias("e"),
+        map_entries("N").alias("n"),
+    ).collect()[0]
+    entries = sorted(json.loads(row["M"]), key=lambda x: x["key"])
+    assert entries == [{"key": "a", "value": 1}, {"key": "b", "value": 2}]
+    assert json.loads(row["E"]) == []
+    assert row["N"] is None

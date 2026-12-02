@@ -473,3 +473,30 @@ def test_ai_extract_scores_and_config_named_arg_sql():
     assert "scale_factor" in sql
     assert sql.index("<input>") < sql.index("scores =>")
     assert sql.index("<input>") < sql.index("config =>")
+
+
+def test_new_structured_functions_sql_generation():
+    from snowflake.snowpark.functions import (
+        array_construct_structured,
+        array_repeat,
+        col,
+        map_construct,
+        map_entries,
+        object_construct_keep_null_structured,
+    )
+
+    def name_and_nargs(c):
+        return c._expression.name, len(c._expression.children)
+
+    assert name_and_nargs(map_construct("a", "b", "c", "d")) == ("map_construct", 4)
+    assert name_and_nargs(map_entries("m")) == ("map_entries", 1)
+    assert name_and_nargs(array_construct_structured("a", "b")) == (
+        "array_construct_structured",
+        2,
+    )
+    assert name_and_nargs(array_repeat("x", 3)) == ("array_repeat", 2)
+    assert name_and_nargs(array_repeat(col("x"), "n")) == ("array_repeat", 2)
+    assert name_and_nargs(object_construct_keep_null_structured("k", "v")) == (
+        "object_construct_keep_null_structured",
+        2,
+    )

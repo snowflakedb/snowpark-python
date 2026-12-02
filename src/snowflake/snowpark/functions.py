@@ -7290,6 +7290,38 @@ def array_construct_compact(*cols: ColumnOrName, _emit_ast: bool = True) -> Colu
 
 
 @publicapi
+def array_construct_structured(*cols: ColumnOrName, _emit_ast: bool = True) -> Column:
+    """Returns a structured ARRAY constructed from one or more inputs. Unlike
+    :func:`array_construct`, which returns a semi-structured ARRAY, all inputs are cast to a
+    common element type and the result is of type ``ARRAY(<type>)``. NULL inputs are kept
+    as elements. At least one input is required.
+
+    Args:
+        cols: Columns containing the values (or expressions that evaluate to values). The
+            values are cast to a common type.
+
+    Example::
+        >>> df = session.create_dataframe([[1, 2], [3, 4]], schema=["a", "b"])
+        >>> df.select(array_construct_structured("a", "b").alias("result")).show()  # doctest: +SKIP
+        ------------
+        |"RESULT"  |
+        ------------
+        |[         |
+        |  1,      |
+        |  2       |
+        |]         |
+        |[         |
+        |  3,      |
+        |  4       |
+        |]         |
+        ------------
+        <BLANKLINE>
+    """
+    cs = [_to_col_if_str(c, "array_construct_structured") for c in cols]
+    return _call_function("array_construct_structured", *cs, _emit_ast=_emit_ast)
+
+
+@publicapi
 def array_contains(
     variant: ColumnOrName, array: ColumnOrName, _emit_ast: bool = True
 ) -> Column:
@@ -7430,6 +7462,51 @@ def array_prepend(
     a = _to_col_if_str(array, "array_prepend")
     e = _to_col_if_str(element, "array_prepend")
     return _call_function("array_prepend", a, e, _emit_ast=_emit_ast)
+
+
+@publicapi
+def array_repeat(
+    element: ColumnOrLiteral,
+    count: Union[ColumnOrName, int],
+    _emit_ast: bool = True,
+) -> Column:
+    """Returns an ARRAY containing ``count`` copies of ``element``. If ``count`` is 0 or
+    negative, an empty ARRAY is returned. If ``count`` is NULL, NULL is returned. Structured
+    types (such as MAP) are not supported as ``element``.
+
+    Args:
+        element: The value to repeat. A :class:`~snowflake.snowpark.Column` or a Python literal
+            (a string is treated as a string literal, not a column name).
+        count: The number of repetitions. A column name, :class:`~snowflake.snowpark.Column` or int.
+
+    Example::
+        >>> df = session.create_dataframe([[3], [0]], schema=["n"])
+        >>> df.select(array_repeat(lit("x"), "n").alias("result")).show()
+        ------------
+        |"RESULT"  |
+        ------------
+        |[         |
+        |  "x",    |
+        |  "x",    |
+        |  "x"     |
+        |]         |
+        |[]        |
+        ------------
+        <BLANKLINE>
+        >>> df.select(array_repeat(42, 2).alias("result")).limit(1).show()
+        ------------
+        |"RESULT"  |
+        ------------
+        |[         |
+        |  42,     |
+        |  42      |
+        |]         |
+        ------------
+        <BLANKLINE>
+    """
+    e = _to_col_if_lit(element, "array_repeat")
+    c = _to_col_if_str_or_int(count, "array_repeat")
+    return _call_function("array_repeat", e, c, _emit_ast=_emit_ast)
 
 
 @publicapi
@@ -7654,6 +7731,64 @@ def map_contains_key(value: ColumnOrLiteral, col: ColumnOrName, _emit_ast: bool 
 
 
 @publicapi
+def map_construct(*key_values: ColumnOrName, _emit_ast: bool = True) -> Column:
+    """Returns a structured MAP constructed from key-value pairs. Keys must be VARCHAR or
+    numeric and are cast to a common key type; values are cast to a common value type.
+    Entries are sorted by key, a pair with a NULL key is omitted, a pair with a NULL value
+    is kept, and duplicate keys cause an error.
+
+    Unlike :func:`create_map` (which builds a semi-structured OBJECT), this function builds a
+    structured ``MAP(<key type>, <value type>)``.
+
+    Args:
+        key_values: An even number (at least two) of columns, alternating key and value.
+
+    Example::
+        >>> df = session.create_dataframe([["a", 1, "b", 2]], schema=["k1", "v1", "k2", "v2"])
+        >>> df.select(map_construct("k1", "v1", "k2", "v2").alias("result")).show()  # doctest: +SKIP
+        --------------
+        |"RESULT"    |
+        --------------
+        |{           |
+        |  "a": 1,   |
+        |  "b": 2    |
+        |}           |
+        --------------
+        <BLANKLINE>
+    """
+    kvs = [_to_col_if_str(kv, "map_construct") for kv in key_values]
+    return _call_function("map_construct", *kvs, _emit_ast=_emit_ast)
+
+
+@publicapi
+def map_entries(col: ColumnOrName, _emit_ast: bool = True) -> Column:
+    """Returns the entries of a MAP as an ARRAY of OBJECTs, each with a ``key`` field and a
+    ``value`` field. Returns NULL if the input is NULL and an empty ARRAY if the MAP is empty.
+    The order of the entries is undefined.
+
+    Args:
+        col: The input MAP.
+
+    Example::
+        >>> df = session.sql("select {'a': 1} :: MAP(VARCHAR, INT) as M")
+        >>> df.select(map_entries("M").alias("result")).show()  # doctest: +SKIP
+        ------------------
+        |"RESULT"        |
+        ------------------
+        |[               |
+        |  {             |
+        |    "key": "a", |
+        |    "value": 1  |
+        |  }             |
+        |]               |
+        ------------------
+        <BLANKLINE>
+    """
+    m = _to_col_if_str(col, "map_entries")
+    return _call_function("map_entries", m, _emit_ast=_emit_ast)
+
+
+@publicapi
 def map_keys(col: ColumnOrName, _emit_ast: bool = True):
     """Returns the keys in a MAP.
 
@@ -7809,6 +7944,40 @@ def object_construct_keep_null(
     """
     kvs = [_to_col_if_str(kv, "object_construct_keep_null") for kv in key_values]
     return _call_function("object_construct_keep_null", *kvs, _emit_ast=_emit_ast)
+
+
+@publicapi
+def object_construct_keep_null_structured(
+    *key_values: ColumnOrName, _emit_ast: bool = True
+) -> Column:
+    """Returns a structured OBJECT constructed from key-value pairs. Pairs whose value is
+    NULL are kept. Keys must be unique, non-empty constant VARCHAR values, and the result
+    has type ``OBJECT(<key> <type>, ...)``. An untyped NULL value causes an error, so cast it
+    (for example, ``lit(None).cast("string")``).
+
+    Args:
+        key_values: An even number of columns, alternating key and value, or ``"*"`` to build the
+            object from all columns.
+
+    Example::
+        >>> df = session.create_dataframe([[1, None]], schema=["a", "b"])
+        >>> df.select(object_construct_keep_null_structured(lit("a"), col("a"), lit("b"), col("b").cast("string")).alias("result")).show()  # doctest: +SKIP
+        ---------------
+        |"RESULT"     |
+        ---------------
+        |{            |
+        |  "a": 1,    |
+        |  "b": null  |
+        |}            |
+        ---------------
+        <BLANKLINE>
+    """
+    kvs = [
+        _to_col_if_str(kv, "object_construct_keep_null_structured") for kv in key_values
+    ]
+    return _call_function(
+        "object_construct_keep_null_structured", *kvs, _emit_ast=_emit_ast
+    )
 
 
 @publicapi

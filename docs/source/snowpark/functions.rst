@@ -47,6 +47,7 @@ Functions
     array_compact
     array_construct
     array_construct_compact
+    array_construct_structured
     array_contains
     array_distinct
     array_except
@@ -59,6 +60,7 @@ Functions
     array_min
     array_position
     array_prepend
+    array_repeat
     array_remove
     array_remove_at
     array_reverse
@@ -347,7 +349,9 @@ Functions
     make_interval
     map_cat
     map_concat
+    map_construct
     map_contains_key
+    map_entries
     map_keys
     map_delete
     map_insert
@@ -384,6 +388,7 @@ Functions
     object_agg
     object_construct
     object_construct_keep_null
+    object_construct_keep_null_structured
     object_delete
     object_insert
     object_keys
