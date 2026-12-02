@@ -8770,6 +8770,10 @@ def test_table_changes_clause(session, changes_table):
     "config.getoption('local_testing_mode', default=False)",
     reason="Change tracking is not supported in Local Testing",
 )
+@pytest.mark.xfail(
+    reason="GS may throw an exception under certain backend parameters",
+    strict=False,
+)
 def test_table_changes_end_timestamp_and_stream(session):
     table_name = Utils.random_name_for_temp_object(TempObjectType.TABLE)
     stream_name = Utils.random_name_for_temp_object(TempObjectType.TABLE)
@@ -8910,6 +8914,10 @@ def test_table_changes_sample_not_supported(session):
     "config.getoption('local_testing_mode', default=False)",
     reason="Change tracking is not supported in Local Testing",
 )
+@pytest.mark.xfail(
+    reason="GS may throw an exception under certain backend parameters",
+    strict=False,
+)
 @pytest.mark.parametrize("simplifier_enabled", [True, False])
 @pytest.mark.parametrize("reduce_describe", [False, True])
 def test_table_changes_sample_subquery_workaround(
@@ -8954,6 +8962,10 @@ def test_table_changes_sample_subquery_workaround(
 @pytest.mark.skipif(
     "config.getoption('local_testing_mode', default=False)",
     reason="Change tracking is not supported in Local Testing",
+)
+@pytest.mark.xfail(
+    reason="GS may throw an exception under certain backend parameters",
+    strict=False,
 )
 def test_sample_by_seed_keeps_time_travel_and_changes(session, changes_table, caplog):
     table_name, insert_qid, _, _ = changes_table
