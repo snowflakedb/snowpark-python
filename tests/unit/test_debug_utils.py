@@ -89,6 +89,117 @@ def test_created_object_name(sql, target, expected):
     assert bool(name and debug_utils.object_name_matches(name, target)) is expected
 
 
+@pytest.mark.parametrize(
+    "target,expected",
+    [
+        ("IDENTIFIER('OTHER') (a int)", None),
+        ("identifier(?) (a int)", None),
+        ("IdEnTiFiEr ($name) (a int)", None),
+        ("IDENTIFIER /* target */ ('OTHER') (a int)", None),
+        ("IDENTIFIER -- target\n ('OTHER') (a int)", None),
+        ("IDENTIFIER(name_variable) (a int)", None),
+        ("IDENTIFIER(:name_variable) (a int)", None),
+        ("IDENTIFIER(%s) (a int)", None),
+        ("IDENTIFIER($$OTHER$$) (a int)", None),
+        ("IDENTIFIER(a int)", "IDENTIFIER"),
+        ('IDENTIFIER("a" int)', "IDENTIFIER"),
+        ('"IDENTIFIER"(a int)', '"IDENTIFIER"'),
+        ("D.S.IDENTIFIER(a int)", "D.S.IDENTIFIER"),
+        ("IDENTIFIER AS SELECT 1", "IDENTIFIER"),
+    ],
+)
+def test_create_target_expression_is_not_an_object_token(target, expected):
+    assert debug_utils.created_object_name("CREATE TEMP TABLE " + target) == expected
+
+
+@pytest.mark.parametrize(
+    "prior,current,error_name,expected",
+    [
+        ('D.S."a""b"', 'D.S."a""b"', 'D.S."a"b"', True),
+        ('"a""b"', 'D.S."a""b"', '"a"b"', True),
+        ('"a""""b"', '"a""""b"', '"a""b"', True),
+        ('"a""b"', '"a""b"', '"a""b"', False),
+        ('"a""b"', '"a""""b"', '"a""b"', False),
+        ('""""', '""""', '"""', True),
+        ('"a.b""c"', '"a.b""c"', '"a.b"c"', True),
+        ('"a\'b""c"', '"a\'b""c"', '"a\'b"c"', True),
+        ('" a""b "', '" a""b "', '" a"b "', True),
+        ('S1."a""b"', 'S2."a""b"', '"a"b"', False),
+        ('"A""b"', '"a""b"', '"a"b"', False),
+        ('"a""b"', '"a""b"', '"a"b" ', False),
+        ('"a""b"', '"a""b"', '"a"b', False),
+        # Raw server quotes cannot distinguish these qualified/unqualified names.
+        ('"a"."b"', '"a"."b"', '"a"."b"', False),
+        ('"a"".""b"', '"a"".""b"', '"a"."b"', False),
+    ],
+)
+def test_existing_object_context_server_rendered_names(
+    prior, current, error_name, expected
+):
+    from snowflake.snowpark._internal.df_trace import ObjectCreationRegistry
+
+    registry = ObjectCreationRegistry()
+    registry.add("table", prior, SrcPosition("prior.py", 7), trace_call_id=1)
+    registry.add("table", current, SrcPosition("current.py", 9), trace_call_id=2)
+    plan = types.SimpleNamespace(
+        session=types.SimpleNamespace(_df_trace_registry=registry), _df_trace_call_id=2
+    )
+    result = debug_utils.get_existing_object_context(
+        plan, f"SQL compilation error: Object '{error_name}' already exists."
+    )
+    assert bool(result) is expected
+    if expected:
+        assert "prior.py: line 7." in result
+        assert "current.py" not in result
+
+
+@pytest.mark.parametrize(
+    "server_name,expected",
+    [
+        ("D..T", "D..T"),
+        ("D.S.T", "D.S.T"),
+        ('D."s".T', 'D."s".T'),
+        ('"s".T', '"s".T'),
+        ('"a"b"', '"a""b"'),
+        ('"a""b"', '"a""""b"'),
+        ('"a".T."b"', None),
+        ('"a"."b"', None),
+        ("", None),
+        ('""', None),
+        ('"a"', '"a"'),
+        ('"""', '""""'),
+        ("T ", None),
+        (" T", None),
+        ("T\n", None),
+        ("D.S.T.X", None),
+        ("D...T", None),
+        ("D.S.", None),
+        ("D..", None),
+        (".T", None),
+        ('"unterminated', None),
+    ],
+)
+def test_server_rendered_name_requires_unique_parse(server_name, expected):
+    assert debug_utils._existing_object_sql_name(server_name) == expected
+
+
+@pytest.mark.parametrize("expression", ["IDENTIFIER('OTHER')", "identifier(?)"])
+def test_existing_object_context_ignores_dynamic_target(expression):
+    from snowflake.snowpark._internal.df_trace import ObjectCreationRegistry
+
+    registry = ObjectCreationRegistry()
+    registry.add(
+        "sql", f"CREATE TABLE {expression} (a int)", SrcPosition("other.py", 1), 1
+    )
+    registry.add("table", "D.S.IDENTIFIER", SrcPosition("current.py", 2), 2)
+    plan = types.SimpleNamespace(
+        session=types.SimpleNamespace(_df_trace_registry=registry), _df_trace_call_id=2
+    )
+    assert not debug_utils.get_existing_object_context(
+        plan, "SQL compilation error: Object 'D.S.IDENTIFIER' already exists."
+    )
+
+
 def test_existing_object_context_uses_invocations_not_source_lines():
     from snowflake.snowpark._internal.df_trace import ObjectCreationRegistry
 

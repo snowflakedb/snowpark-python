@@ -1003,7 +1003,60 @@ _CREATE_OBJECT = re.compile(
 def created_object_name(sql: str) -> Optional[str]:
     """Return a supported CREATE TABLE/VIEW target without executing the SQL."""
     match = _CREATE_OBJECT.match(sql)
-    return match.group(1) if match else None
+    if not match:
+        return None
+    name = match.group(1)
+    if name.upper() == "IDENTIFIER":
+        # IDENTIFIER(<string or bind>) is a target expression, not the object
+        # token IDENTIFIER followed by column definitions. Do not parse comments.
+        suffix = sql[match.end() :]
+        if re.match(r"\s*(?:/\*|--)", suffix):
+            return None
+        if re.match(r"\s*\(", suffix) and not re.match(
+            rf"\s*\(\s*{_SQL_IDENTIFIER}\s+[a-zA-Z_]", suffix
+        ):
+            return None
+    return name
+
+
+def _existing_object_sql_name(server_name: str) -> Optional[str]:
+    """Convert a uniquely parseable server rendering to a SQL identifier.
+
+    Already-exists messages wrap special names in quotes but do not double
+    embedded quotes. Thus a rendered '"a"."b"' could be two components or a
+    single name containing quotes and a dot. Never choose between such parses.
+    """
+    candidates = []
+
+    def parse(start: int, parts: Tuple[str, ...]) -> None:
+        if len(candidates) > 1 or len(parts) == 3:
+            return
+        if server_name[start : start + 1] == '"':
+            ends = [
+                index + 1
+                for index in range(start + 2, len(server_name))
+                if server_name[index] == '"'
+                and (index + 1 == len(server_name) or server_name[index + 1] == ".")
+            ]
+        else:
+            match = re.match(r"[a-zA-Z_][a-zA-Z0-9_$]*", server_name[start:])
+            ends = [start + match.end()] if match else []
+            if len(parts) == 1 and server_name[start : start + 1] == ".":
+                ends = [start]  # Preserve the omitted schema in DB..TABLE.
+        for end in ends:
+            part = server_name[start:end]
+            if part.startswith('"'):
+                part = '"' + part[1:-1].replace('"', '""') + '"'
+            parsed = (*parts, part)
+            if end == len(server_name):
+                candidates.append(".".join(parsed))
+            elif server_name[end] == ".":
+                parse(end + 1, parsed)
+            if len(candidates) > 1:
+                return
+
+    parse(0, ())
+    return candidates[0] if len(candidates) == 1 else None
 
 
 def get_existing_object_context(top_plan: "SnowflakePlan", error_msg: str) -> str:
@@ -1019,6 +1072,9 @@ def get_existing_object_context(top_plan: "SnowflakePlan", error_msg: str) -> st
     if not match:
         return ""
     object_name = match.group(1)
+    server_sql_name = _existing_object_sql_name(object_name)
+    if server_sql_name is None:
+        return ""
     registry = getattr(top_plan.session, "_df_trace_registry", None)
     call_id = getattr(top_plan, "_df_trace_call_id", None)
     if registry is None or call_id is None:
@@ -1037,7 +1093,7 @@ def get_existing_object_context(top_plan: "SnowflakePlan", error_msg: str) -> st
         for index, creation in enumerate(entries)
         if creation.trace_call_id == call_id
         and (name := reference_name(creation))
-        and object_name_matches(name, object_name)
+        and object_name_matches(name, server_sql_name)
     ]
     # Do not infer a cutoff from an unrelated plan's construction call. The
     # current record also preserves qualifiers omitted from a server message.
@@ -1050,7 +1106,7 @@ def get_existing_object_context(top_plan: "SnowflakePlan", error_msg: str) -> st
         name = reference_name(creation)
         if (
             name
-            and object_name_matches(name, object_name)
+            and object_name_matches(name, server_sql_name)
             and object_name_matches(name, target_name)
         ):
             location = _format_source_location(creation.src)

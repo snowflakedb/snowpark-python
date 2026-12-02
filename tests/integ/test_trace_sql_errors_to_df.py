@@ -1235,6 +1235,102 @@ def test_existing_object_reference_is_not_the_failing_invocation(
             cursor.execute(f"drop table if exists {name}")
 
 
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "identifier_literal",
+        "identifier_bind",
+        "identifier_quoted",
+        "identifier_unquoted",
+        "identifier_qualified",
+        "quote",
+        "double_quote",
+        "quote_dot",
+        "quote_apostrophe",
+        "quote_spaces",
+        "quote_qualified",
+        "quote_case_negative",
+        "quote_qualifier_negative",
+        "quote_ambiguous",
+    ],
+)
+def test_existing_object_target_and_server_spelling(session, multiline, scenario):
+    df = session.range(1)
+    name = Utils.random_name_for_temp_object(TempObjectType.TABLE)
+    target = f'"{name}""mixed"'
+    prior = target
+    if scenario.startswith("identifier"):
+        target = "IDENTIFIER"
+        if scenario == "identifier_quoted":
+            target = '"IDENTIFIER"'
+        elif scenario != "identifier_unquoted":
+            target = f"{session.get_current_database()}.{session.get_current_schema()}.IDENTIFIER"
+        prior = target
+    elif scenario == "double_quote":
+        target = prior = f'"{name}""""mixed"'
+    elif scenario == "quote_dot":
+        target = prior = f'"{name}.dot""mixed"'
+    elif scenario == "quote_apostrophe":
+        target = prior = f'"{name}\'apostrophe""mixed"'
+    elif scenario == "quote_spaces":
+        target = prior = f'" {name}""mixed "'
+    elif scenario == "quote_qualified":
+        target = (
+            f"{session.get_current_database()}.{session.get_current_schema()}.{target}"
+        )
+        prior = target
+    elif scenario == "quote_case_negative":
+        prior = target.upper()
+    elif scenario == "quote_qualifier_negative":
+        prior = f"OTHER_SCHEMA.{target}"
+        target = (
+            f"{session.get_current_database()}.{session.get_current_schema()}.{target}"
+        )
+    elif scenario == "quote_ambiguous":
+        target = prior = f'"{name}"".""mixed"'
+    expect_hint = scenario not in (
+        "identifier_literal",
+        "identifier_bind",
+        "quote_case_negative",
+        "quote_qualifier_negative",
+        "quote_ambiguous",
+    )
+    from snowflake.snowpark._internal.df_trace import ObjectCreationRegistry
+
+    original_registry = session._df_trace_registry
+    session._df_trace_registry = ObjectCreationRegistry()
+    with session.connection.cursor() as cursor:
+        try:
+            cursor.execute(f"CREATE TEMP TABLE {target}(a int)")
+            if scenario == "identifier_literal":
+                session.sql(f"CREATE TEMP TABLE IDENTIFIER('{name}_OTHER') (a int)")
+            elif scenario == "identifier_bind":
+                session.sql(
+                    "CREATE TEMP TABLE IDENTIFIER(?) (a int)", params=[name + "_OTHER"]
+                )
+            else:
+                prior_line = Utils.get_current_line_number_sys() + 1
+                session.sql(f"CREATE TEMP TABLE {prior}(a int)")
+            with session.query_history(
+                include_describe=True, include_error=True
+            ) as history:
+                with pytest.raises(SnowparkSQLException, match="already exists") as ex:
+                    df.write.save_as_table(target, table_type="temp")
+            assert ex.value.sfqid
+            assert any(query.query_id == ex.value.sfqid for query in history.queries)
+            assert "CREATE" in ex.value.query.upper()
+            result = ex.value.debug_context
+            evidence = (ex.value.sfqid, ex.value.query, str(ex.value), history.queries)
+            if expect_hint:
+                assert f"line {prior_line}." in result, evidence
+                assert "Recorded calls may be lazy or unsuccessful." in result
+            else:
+                assert not result, evidence
+        finally:
+            session._df_trace_registry = original_registry
+            cursor.execute(f"DROP TABLE IF EXISTS {target}")
+
+
 def test_existing_table_with_save_as_table(session):
     table_name = Utils.random_name_for_temp_object(TempObjectType.TABLE)
     df = session.create_dataframe([{"a": 1, "b": 2}])
