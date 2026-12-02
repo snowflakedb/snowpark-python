@@ -12,6 +12,8 @@
 
 #### Bug Fixes
 
+- Fixed DataFrame debug source traces recording internal Modin wrapper locations for pandas-to-Snowpark conversions, while preserving user callbacks and unrelated library frames.
+
 - Updated `DataFrameReader.jdbc` to remove recognized credential options from URL/properties before registration and reject unsupported or ambiguous connection syntax. Supported forms include simple PostgreSQL/MySQL network URLs, SQL Server braced properties, and unquoted Oracle thin URLs and credential-free descriptors. Credentials must come from the Snowflake secret; arbitrary query and session-initialization SQL is not sanitized. Generated Java literals now preserve special characters, and JDBC failures report static stage messages without driver messages or exception causes.
 
 ## 1.59.0 (2026-11-30)
