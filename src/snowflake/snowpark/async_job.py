@@ -7,10 +7,14 @@ from logging import getLogger
 from typing import TYPE_CHECKING, Iterator, List, Literal, Optional, Union
 
 import snowflake.snowpark
-from snowflake.connector.errors import DatabaseError
+from snowflake.connector.errors import DatabaseError, ProgrammingError
 from snowflake.snowpark._internal.options import pandas
 from snowflake.snowpark._internal.analyzer.analyzer_utils import result_scan_statement
-from snowflake.snowpark._internal.analyzer.snowflake_plan import Query
+from snowflake.snowpark._internal.analyzer.snowflake_plan import (
+    PlanQueryType,
+    Query,
+    SnowflakePlan,
+)
 from snowflake.snowpark._internal.utils import (
     is_in_stored_procedure,
     result_set_to_iter,
@@ -191,6 +195,7 @@ class AsyncJob:
         log_on_exception: bool = False,
         case_sensitive: bool = True,
         num_statements: Optional[int] = None,
+        _error_context: Optional[SnowflakePlan] = None,
         **kwargs,
     ) -> None:
         self.query_id: str = query_id  #: The query ID of the executed query
@@ -203,6 +208,7 @@ class AsyncJob:
         self._log_on_exception = log_on_exception
         self._case_sensitive = case_sensitive
         self._num_statements = num_statements
+        self._error_context = _error_context
         self._parameters = kwargs
         self._result_meta = None
         self._inserted = False
@@ -393,11 +399,89 @@ class AsyncJob:
                 other classes, ``result_type`` is optional and it will return results with
                 corresponding type. If you still provide a value for it, this value will overwrite
                 the original result data type.
+
+        Note:
+            Jobs submitted with a DataFrame tracing feature enabled convert SQL programming
+            errors to :class:`~snowflake.snowpark.exceptions.SnowparkSQLException`, using
+            the submitted plan's diagnostic snapshot. Debug context also requires the
+            corresponding feature to remain enabled when retrieving results. Jobs recreated
+            from a query ID do not have source context and retain connector exceptions.
+            For multi-statement jobs, source mapping requires the failing statement's SQL
+            or a child query ID; a batch-level error alone is not attributed to a statement.
         """
         async_result_type = (
             _AsyncResultType(result_type.lower()) if result_type else self._result_type
         )
+        if self._error_context is None:
+            result = self._result(async_result_type)
+        else:
+            result = self._result_with_error_context(async_result_type)
+        for action in self._post_actions:
+            self._session._conn.run_query(
+                action.sql,
+                is_ddl_on_temp_object=action.is_ddl_on_temp_object,
+                log_on_exception=self._log_on_exception,
+                **self._parameters,
+            )
+        return result
+
+    def _result_with_error_context(self, async_result_type: _AsyncResultType):
+        try:
+            return self._result(async_result_type)
+        except ProgrammingError as error:
+            # Status checks often omit the SQL. Never use a later compilation or
+            # assume that a multi-statement error belongs to the final statement.
+            query = getattr(error, "query", None)
+            if query is None and self._num_statements is None:
+                if error.sfqid in (None, self.query_id):
+                    query = self._query
+            if query is None and self._num_statements is not None:
+                query_ids = self._cursor.multi_statement_savedIds
+                if error.sfqid in query_ids:
+                    queries = self._error_context._last_execution_queries[
+                        PlanQueryType.QUERIES
+                    ]
+                    if len(query_ids) == len(queries):
+                        query = queries[query_ids.index(error.sfqid)].sql
+            error.query = query
+
+            @SnowflakePlan.Decorator.wrap_exception
+            def convert(plan, exception):
+                raise exception
+
+            # A batch status error without a child query identity has no reliable
+            # source coordinates. It is still converted, without invented context.
+            from snowflake.snowpark._internal.debug_utils import _same_query
+
+            submitted = self._error_context._last_execution_queries[
+                PlanQueryType.QUERIES
+            ]
+            matches = sum(
+                query is not None and _same_query(query.strip(), statement.sql)
+                for statement in submitted
+            )
+            identified = matches == 1
+            return convert(self._error_context if identified else None, error)
+
+    def _wait_for_completion(self) -> None:
+        retry_pattern_pos = 0
+        while True:
+            status = self._session.connection.get_query_status_throw_if_error(
+                self.query_id
+            )
+            if not self._session.connection.is_still_running(status):
+                return
+            time.sleep(0.5 * ASYNC_RETRY_PATTERN[retry_pattern_pos])
+            if retry_pattern_pos < len(ASYNC_RETRY_PATTERN) - 1:
+                retry_pattern_pos += 1
+
+    def _result(self, async_result_type: _AsyncResultType):
         self._cursor.get_results_from_sfqid(self.query_id)
+        if self._error_context is not None:
+            # Check failure through the status API before fetch: older connectors'
+            # deferred fetch hooks raise a generic DatabaseError instead of the
+            # ProgrammingError (with SQL diagnostics) returned by this API.
+            self._wait_for_completion()
         if self._num_statements is not None:
             for _ in range(self._num_statements - 1):
                 self._cursor.nextset()
@@ -436,11 +520,19 @@ class AsyncJob:
             result = None
         elif async_result_type == _AsyncResultType.PANDAS:
             result = self._session._conn._to_data_or_iter(
-                self._cursor, to_pandas=True, to_iter=False, from_query_id=True
+                self._cursor,
+                to_pandas=True,
+                to_iter=False,
+                from_query_id=True,
+                preserve_sql_error=self._error_context is not None,
             )["data"]
         elif async_result_type == _AsyncResultType.PANDAS_BATCH:
             result = self._session._conn._to_data_or_iter(
-                self._cursor, to_pandas=True, to_iter=True, from_query_id=True
+                self._cursor,
+                to_pandas=True,
+                to_iter=True,
+                from_query_id=True,
+                preserve_sql_error=self._error_context is not None,
             )["data"]
         else:
             result_data = self._cursor.fetchall()
@@ -467,11 +559,4 @@ class AsyncJob:
                 result = self._table_result(result_data, async_result_type)
             else:
                 raise ValueError(f"{async_result_type} is not supported")
-        for action in self._post_actions:
-            self._session._conn.run_query(
-                action.sql,
-                is_ddl_on_temp_object=action.is_ddl_on_temp_object,
-                log_on_exception=self._log_on_exception,
-                **self._parameters,
-            )
         return result
