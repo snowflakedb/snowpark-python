@@ -252,9 +252,15 @@ if TYPE_CHECKING:
     import polars  # pragma: no cover
     from table import Table  # pragma: no cover
 
-MockSelectStatement = lazy_class(
-    "snowflake.snowpark.mock._select_statement", "MockSelectStatement"
-)
+# Imported lazily because snowflake.snowpark.mock imports pandas. Type checkers see the real class.
+if TYPE_CHECKING:
+    from snowflake.snowpark.mock._select_statement import (  # pragma: no cover
+        MockSelectStatement,
+    )
+else:
+    MockSelectStatement = lazy_class(
+        "snowflake.snowpark.mock._select_statement", "MockSelectStatement"
+    )
 
 _logger = getLogger(__name__)
 
@@ -6791,6 +6797,8 @@ class DataFrame:
             To retain a persistent table, consider using :meth:`DataFrameWriter.save_as_table` to persist
             the cached result.
         """
+        # This span is part of the telemetry contract (see test_open_telemetry_from_cache_result),
+        # although it has never covered any work.
         with open_telemetry_context_manager(self.cache_result, self):
             pass
 

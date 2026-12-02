@@ -68,6 +68,7 @@ def test_lazy_class(monkeypatch):
 
     assert not isinstance(object(), stand_in)
     assert "fractions" not in sys.modules
+    assert stand_in.__module__ == "fractions"
 
     value = stand_in(1, 2)
     assert "fractions" in sys.modules

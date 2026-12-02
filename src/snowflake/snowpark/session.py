@@ -241,23 +241,43 @@ if TYPE_CHECKING:
 from collections.abc import Iterable
 
 # Local testing classes are only imported when a local testing session is created, because
-# snowflake.snowpark.mock imports pandas and is large.
-MockAnalyzer = lazy_class("snowflake.snowpark.mock._analyzer", "MockAnalyzer")
-NopAnalyzer = lazy_class("snowflake.snowpark.mock._nop_analyzer", "NopAnalyzer")
-NopConnection = lazy_class("snowflake.snowpark.mock._nop_connection", "NopConnection")
-MockSnowflakePlanBuilder = lazy_class(
-    "snowflake.snowpark.mock._plan_builder", "MockSnowflakePlanBuilder"
-)
-MockStoredProcedureRegistration = lazy_class(
-    "snowflake.snowpark.mock._stored_procedure", "MockStoredProcedureRegistration"
-)
-MockUDAFRegistration = lazy_class(
-    "snowflake.snowpark.mock._udaf", "MockUDAFRegistration"
-)
-MockUDFRegistration = lazy_class("snowflake.snowpark.mock._udf", "MockUDFRegistration")
-MockUDTFRegistration = lazy_class(
-    "snowflake.snowpark.mock._udtf", "MockUDTFRegistration"
-)
+# snowflake.snowpark.mock imports pandas and is large. Type checkers see the real classes.
+if TYPE_CHECKING:
+    from snowflake.snowpark.mock._analyzer import MockAnalyzer  # pragma: no cover
+    from snowflake.snowpark.mock._nop_analyzer import NopAnalyzer  # pragma: no cover
+    from snowflake.snowpark.mock._nop_connection import (  # pragma: no cover
+        NopConnection,
+    )
+    from snowflake.snowpark.mock._plan_builder import (  # pragma: no cover
+        MockSnowflakePlanBuilder,
+    )
+    from snowflake.snowpark.mock._stored_procedure import (  # pragma: no cover
+        MockStoredProcedureRegistration,
+    )
+    from snowflake.snowpark.mock._udaf import MockUDAFRegistration  # pragma: no cover
+    from snowflake.snowpark.mock._udf import MockUDFRegistration  # pragma: no cover
+    from snowflake.snowpark.mock._udtf import MockUDTFRegistration  # pragma: no cover
+else:
+    MockAnalyzer = lazy_class("snowflake.snowpark.mock._analyzer", "MockAnalyzer")
+    NopAnalyzer = lazy_class("snowflake.snowpark.mock._nop_analyzer", "NopAnalyzer")
+    NopConnection = lazy_class(
+        "snowflake.snowpark.mock._nop_connection", "NopConnection"
+    )
+    MockSnowflakePlanBuilder = lazy_class(
+        "snowflake.snowpark.mock._plan_builder", "MockSnowflakePlanBuilder"
+    )
+    MockStoredProcedureRegistration = lazy_class(
+        "snowflake.snowpark.mock._stored_procedure", "MockStoredProcedureRegistration"
+    )
+    MockUDAFRegistration = lazy_class(
+        "snowflake.snowpark.mock._udaf", "MockUDAFRegistration"
+    )
+    MockUDFRegistration = lazy_class(
+        "snowflake.snowpark.mock._udf", "MockUDFRegistration"
+    )
+    MockUDTFRegistration = lazy_class(
+        "snowflake.snowpark.mock._udtf", "MockUDTFRegistration"
+    )
 
 _logger = getLogger(__name__)
 

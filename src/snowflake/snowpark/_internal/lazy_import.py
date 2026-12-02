@@ -3,7 +3,7 @@
 #
 import importlib
 import sys
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 
 class _LazyClassMeta(type):
@@ -25,11 +25,19 @@ class _LazyClassMeta(type):
 def lazy_class(module: str, name: str) -> Any:
     """Returns a stand-in for ``module.name`` that supports ``isinstance`` checks and
     construction without importing ``module`` until it is constructed."""
-    return _LazyClassMeta(name, (), {"_lazy_module": module, "_lazy_name": name})
+    return _LazyClassMeta(
+        name,
+        (),
+        {"_lazy_module": module, "_lazy_name": name, "__module__": module},
+    )
 
 
 # Local testing is rarely used, and importing snowflake.snowpark.mock also imports pandas.
-# Use this in place of importing the class so that live sessions never import it.
-MockServerConnection = lazy_class(
-    "snowflake.snowpark.mock._connection", "MockServerConnection"
-)
+# Use this in place of importing the class so that live sessions never import it. Type
+# checkers see the real class.
+if TYPE_CHECKING:
+    from snowflake.snowpark.mock._connection import MockServerConnection  # noqa: F401
+else:
+    MockServerConnection = lazy_class(
+        "snowflake.snowpark.mock._connection", "MockServerConnection"
+    )
