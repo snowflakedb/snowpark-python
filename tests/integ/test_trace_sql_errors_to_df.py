@@ -123,6 +123,56 @@ def test_syntax_error_source_location(
         )
 
 
+@pytest.mark.parametrize("simplifier", [False, True])
+@pytest.mark.parametrize("cte", [False, True])
+def test_error_lookup_does_not_mutate_plan_provenance(session, simplifier, cte):
+    from snowflake.snowpark._internal.analyzer.select_statement import Selectable
+
+    original_simplifier = session.sql_simplifier_enabled
+    original_cte = session.cte_optimization_enabled
+    session.sql_simplifier_enabled = simplifier
+    session.cte_optimization_enabled = cte
+    try:
+        df = session.range(3)
+        result = df.filter(col("MISSING_LOOKUP_COLUMN") > 0)
+        line = Utils.get_current_line_number_sys() - 1
+        plan = result._plan
+        stack, seen, snapshots = [plan], set(), []
+        while stack:
+            node = stack.pop()
+            if id(node) in seen:
+                continue
+            seen.add(id(node))
+            if isinstance(node, Selectable):
+                stack.append(node.get_snowflake_plan(skip_schema_query=False))
+            snapshots.append(
+                (node, node.df_trace_nodes, list(node.df_trace_nodes or []))
+            )
+            stack.extend(node.children_plan_nodes)
+        sql = plan.queries[-1].sql
+        for _ in range(2):
+            with session.query_history(
+                include_describe=True, include_error=True
+            ) as history:
+                with pytest.raises(SnowparkSQLException) as ex:
+                    result.collect()
+            assert _mapped_lines(ex) == [line]
+            assert any(
+                query.query_id == ex.value.sfqid
+                and query.sql_text == ex.value.query
+                and not query.is_describe
+                for query in history.queries
+            )
+            assert plan.queries[-1].sql == sql
+            for node, nodes, contents in snapshots:
+                assert node.df_trace_nodes is nodes
+                assert list(node.df_trace_nodes or []) == contents
+        assert df.collect() == [Row(ID=0), Row(ID=1), Row(ID=2)]
+    finally:
+        session.sql_simplifier_enabled = original_simplifier
+        session.cte_optimization_enabled = original_cte
+
+
 def test_python_source_location_in_sql_error(session):
     df = session.create_dataframe([[1, 2], [3, 4]], schema=["a", "b"])
     df1 = df.select(col("a").alias("x"), col("b").alias("y"))

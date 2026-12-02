@@ -198,7 +198,9 @@ def _format_source_location(src: Optional[SrcPosition]) -> str:
 
 
 def _get_own_trace_nodes(
-    plan: "SnowflakePlan", strict: bool = False
+    plan: "SnowflakePlan",
+    strict: bool = False,
+    trace_nodes: Optional[List[TraceNode]] = None,
 ) -> List[TraceNode]:
     """
     Return the trace nodes of the DataFrame operations that produced this plan's
@@ -214,7 +216,8 @@ def _get_own_trace_nodes(
     """
     from snowflake.snowpark._internal.analyzer.select_statement import SelectSQL
 
-    trace_nodes = plan.df_trace_nodes or []
+    if trace_nodes is None:
+        trace_nodes = plan.df_trace_nodes or []
     inherited_ids = set()
     for child in plan.children_plan_nodes:
         if isinstance(child, SelectSQL):
@@ -226,7 +229,9 @@ def _get_own_trace_nodes(
 
 
 def _extract_source_locations_from_plan(
-    plan: "SnowflakePlan", own_only: bool = False
+    plan: "SnowflakePlan",
+    own_only: bool = False,
+    trace_nodes: Optional[List[TraceNode]] = None,
 ) -> List[str]:
     """
     Extract source locations from the trace nodes of a SnowflakePlan.
@@ -235,6 +240,7 @@ def _extract_source_locations_from_plan(
         plan: The SnowflakePlan object to extract source locations from
         own_only: Only use the trace nodes of the operations that produced the plan's
             own SQL text (see ``_get_own_trace_nodes``).
+        trace_nodes: Effective trace nodes from a line lookup, if different from the plan's.
 
     Returns:
         List of unique source location strings (e.g., "file.py: line 42")
@@ -242,13 +248,15 @@ def _extract_source_locations_from_plan(
     source_locations = []
     found_locations = set()
 
-    if plan.df_trace_nodes is not None:
-        trace_nodes = _get_own_trace_nodes(plan) if own_only else plan.df_trace_nodes
-        for trace_node in trace_nodes:
-            location = _format_source_location(trace_node.src)
-            if location and location not in found_locations:
-                found_locations.add(location)
-                source_locations.append(location)
+    if trace_nodes is None:
+        trace_nodes = plan.df_trace_nodes or []
+    if own_only:
+        trace_nodes = _get_own_trace_nodes(plan, trace_nodes=trace_nodes)
+    for trace_node in trace_nodes:
+        location = _format_source_location(trace_node.src)
+        if location and location not in found_locations:
+            found_locations.add(location)
+            source_locations.append(location)
 
     return source_locations
 
@@ -685,14 +693,15 @@ def get_python_source_from_sql_error(
     )
 
     from snowflake.snowpark._internal.utils import (
-        get_plan_from_line_numbers,
+        _get_plan_and_trace_nodes_from_line_numbers,
     )
 
-    plan = (
-        plan_root
-        if line_number is None
-        else get_plan_from_line_numbers(plan_root, line_number)
-    )
+    if line_number is None:
+        plan, trace_nodes = plan_root, plan_root.df_trace_nodes
+    else:
+        plan, trace_nodes = _get_plan_and_trace_nodes_from_line_numbers(
+            plan_root, line_number
+        )
     # An error in a SELECT statement that flattens several operations is mapped to the one
     # that wrote the part of the statement with the error, found from the executed line.
     if own_only and executed_sql is not None:
@@ -710,9 +719,13 @@ def get_python_source_from_sql_error(
                 location = _format_source_location(clause_node.src)
                 # Lifted clauses can belong to an inherited operation. Its provenance
                 # must still identify an operation present in this plan's trace nodes.
-                if location and location in _extract_source_locations_from_plan(plan):
+                if location and location in _extract_source_locations_from_plan(
+                    plan, trace_nodes=trace_nodes
+                ):
                     return f"\nSQL compilation error corresponds to Python source at {location}.\n"
-    source_locations = _extract_source_locations_from_plan(plan, own_only=own_only)
+    source_locations = _extract_source_locations_from_plan(
+        plan, own_only=own_only, trace_nodes=trace_nodes
+    )
 
     if source_locations:
         if len(source_locations) == 1:
