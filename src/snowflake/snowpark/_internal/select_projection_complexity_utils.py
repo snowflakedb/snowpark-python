@@ -94,6 +94,7 @@ VALID_PROJECTION_MERGE_FUNCTIONS = (
     "dayname",
     "dayofmonth",
     "dayofweek",
+    "dayofweekiso",
     "dayofyear",
     "degrees",
     "div0",
@@ -179,6 +180,7 @@ VALID_PROJECTION_MERGE_FUNCTIONS = (
     "sysdate",
     "tan",
     "time_from_parts",
+    "time_slice",
     "timestamp_from_parts",
     "timestamp_ltz_from_parts",
     "timestamp_ntz_from_parts",
@@ -210,8 +212,12 @@ VALID_PROJECTION_MERGE_FUNCTIONS = (
     "vector_cosine_distance",
     "vector_inner_product",
     "vector_l2_distance",
+    "week",
+    "weekiso",
     "weekofyear",
     "year",
+    "yearofweek",
+    "yearofweekiso",
 )
 
 

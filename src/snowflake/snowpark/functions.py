@@ -1955,6 +1955,91 @@ def uniform(
 
 
 @publicapi
+def randstr(
+    length: Union[ColumnOrName, int],
+    gen: Union[ColumnOrName, int, float],
+    _emit_ast: bool = True,
+) -> Column:
+    """
+    Returns a random string of the specified length. Individual characters are chosen
+    uniformly at random from ``0-9``, ``a-z`` and ``A-Z``.
+
+    Args:
+        length: The length of the string to return.
+        gen: A generator expression used as the seed of the random distribution, e.g. :func:`random`.
+            A constant seed returns the same string for every row.
+
+    Example::
+        >>> df = session.create_dataframe([[1], [2]], schema=["a"])
+        >>> df.select(randstr(5, 1234).alias("RANDSTR")).collect()
+        [Row(RANDSTR='E5tav'), Row(RANDSTR='E5tav')]
+        >>> df.select(randstr(5, random()).alias("RANDSTR")).collect()  # doctest: +SKIP
+    """
+    ast = build_function_expr("randstr", [length, gen]) if _emit_ast else None
+
+    length_col = _to_col_if_str_or_int(length, "randstr")
+    gen_col = (
+        lit(gen, _emit_ast=False)
+        if isinstance(gen, (int, float))
+        else _to_col_if_str(gen, "randstr")
+    )
+    return _call_function(
+        "randstr",
+        length_col,
+        gen_col,
+        is_data_generator=True,
+        _ast=ast,
+        _emit_ast=_emit_ast,
+    )
+
+
+@publicapi
+def zipf(
+    s: Union[ColumnOrName, int, float],
+    n: Union[ColumnOrName, int],
+    gen: Union[ColumnOrName, int, float],
+    _emit_ast: bool = True,
+) -> Column:
+    """
+    Returns a Zipf-distributed integer, for ``n`` elements and characteristic exponent ``s``.
+
+    Args:
+        s: The characteristic exponent of the distribution. It must be a constant.
+        n: The number of elements, which must be a constant between 1 and 16777215 (inclusive).
+        gen: A generator expression used as the seed of the random distribution, e.g. :func:`random`.
+            A constant seed returns the same value for every row.
+
+    Example::
+        >>> df = session.create_dataframe([[1], [2]], schema=["a"])
+        >>> df.select(zipf(1, 10, 1234).alias("ZIPF")).collect()
+        [Row(ZIPF=4), Row(ZIPF=4)]
+        >>> df.select(zipf(1, 10, random()).alias("ZIPF")).collect()  # doctest: +SKIP
+    """
+    ast = build_function_expr("zipf", [s, n, gen]) if _emit_ast else None
+
+    s_col = (
+        lit(s, _emit_ast=False)
+        if isinstance(s, (int, float))
+        else _to_col_if_str(s, "zipf")
+    )
+    n_col = _to_col_if_str_or_int(n, "zipf")
+    gen_col = (
+        lit(gen, _emit_ast=False)
+        if isinstance(gen, (int, float))
+        else _to_col_if_str(gen, "zipf")
+    )
+    return _call_function(
+        "zipf",
+        s_col,
+        n_col,
+        gen_col,
+        is_data_generator=True,
+        _ast=ast,
+        _emit_ast=_emit_ast,
+    )
+
+
+@publicapi
 def seq1(sign: int = 0, _emit_ast: bool = True) -> Column:
     """Returns a sequence of monotonically increasing integers, with wrap-around
     which happens after largest representable integer of integer width 1 byte.
@@ -4515,6 +4600,56 @@ def current_date(_emit_ast: bool = True) -> Column:
 
 
 @publicapi
+def scheduled_time(_emit_ast: bool = True) -> Column:
+    """Returns the scheduled time of the current alert, as a ``TIMESTAMP_LTZ``. See
+    `SCHEDULED_TIME <https://docs.snowflake.com/en/sql-reference/functions/scheduled_time>`_ for details.
+
+    Note:
+        This function calls ``SNOWFLAKE.ALERT.SCHEDULED_TIME()``, which can only be called from within
+        the condition or action of an alert, and requires the ``SNOWFLAKE.ALERT_VIEWER`` database role.
+        It fails when the query is not run by an alert, for example when calling :meth:`DataFrame.collect`.
+
+    Example::
+        >>> df = session.table("dual").select(scheduled_time().alias("scheduled_time"))
+        >>> "snowflake.alert.scheduled_time()" in df.queries["queries"][-1]
+        True
+    """
+    ast = build_function_expr("scheduled_time", []) if _emit_ast else None
+    return _call_function(
+        "snowflake.alert.scheduled_time", _ast=ast, _emit_ast=_emit_ast
+    )
+
+
+@publicapi
+def last_successful_scheduled_time(_emit_ast: bool = True) -> Column:
+    """Returns the scheduled time of the most recent successful evaluation of the current alert's
+    condition, as a ``TIMESTAMP_LTZ``. If there is no recent successful evaluation, it returns the
+    UNIX epoch in the local time zone. See
+    `LAST_SUCCESSFUL_SCHEDULED_TIME <https://docs.snowflake.com/en/sql-reference/functions/last_successful_scheduled_time>`_
+    for details.
+
+    Note:
+        This function calls ``SNOWFLAKE.ALERT.LAST_SUCCESSFUL_SCHEDULED_TIME()``, which can only be
+        called from within the condition or action of an alert, and requires the ``SNOWFLAKE.ALERT_VIEWER``
+        database role. It fails when the query is not run by an alert, for example when calling
+        :meth:`DataFrame.collect`.
+
+    Example::
+        >>> df = session.table("dual").select(
+        ...     last_successful_scheduled_time().alias("last_time")
+        ... )
+        >>> "snowflake.alert.last_successful_scheduled_time()" in df.queries["queries"][-1]
+        True
+    """
+    ast = (
+        build_function_expr("last_successful_scheduled_time", []) if _emit_ast else None
+    )
+    return _call_function(
+        "snowflake.alert.last_successful_scheduled_time", _ast=ast, _emit_ast=_emit_ast
+    )
+
+
+@publicapi
 def current_time(_emit_ast: bool = True) -> Column:
     """Returns the current time for the system.
 
@@ -5944,6 +6079,76 @@ def date_trunc(part: str, expr: ColumnOrName, _emit_ast: bool = True) -> Column:
 
 
 @publicapi
+def time_slice(
+    date_or_time_expr: ColumnOrName,
+    slice_length: Union[ColumnOrName, int],
+    date_or_time_part: str = "DAY",
+    start_or_end: str = "START",
+    _emit_ast: bool = True,
+) -> Column:
+    """
+    Calculates the beginning or end of a "slice" of time, where the length of the slice is
+    a multiple of a standard unit of time (minute, hour, day, etc.). Slices are aligned to
+    ``1970-01-01 00:00:00``. See
+    `TIME_SLICE <https://docs.snowflake.com/en/sql-reference/functions/time_slice>`_ for details.
+
+    Args:
+        date_or_time_expr: The column expression of a ``DATE`` or ``TIMESTAMP_NTZ`` to locate within a slice.
+            ``TIMESTAMP_LTZ`` and ``TIMESTAMP_TZ`` values must be cast to ``TIMESTAMP_NTZ`` first.
+        slice_length: The width of the slice, i.e. how many units of time are contained in the slice.
+            It must be an integer greater than or equal to 1.
+        date_or_time_part: The time unit of the slice length. Valid values are ``YEAR``, ``QUARTER``, ``MONTH``,
+            ``WEEK``, ``DAY``, ``HOUR``, ``MINUTE`` and ``SECOND`` (the last three are only valid for timestamps).
+            Defaults to ``DAY``.
+        start_or_end: Whether to return the beginning (``START``) or the end (``END``) of the slice.
+            Defaults to ``START``.
+
+    Example::
+
+        >>> import datetime
+        >>> df = session.create_dataframe(
+        ...     [[datetime.datetime(2020, 5, 1, 13, 11, 20)]],
+        ...     schema=["a"],
+        ... )
+        >>> df.select(
+        ...     time_slice("a", 4, "HOUR").alias("start"),
+        ...     time_slice("a", 4, "HOUR", "END").alias("end"),
+        ... ).collect()
+        [Row(START=datetime.datetime(2020, 5, 1, 12, 0), END=datetime.datetime(2020, 5, 1, 16, 0))]
+        >>> df.select(time_slice(to_date("a"), 1, "MONTH").alias("month")).collect()
+        [Row(MONTH=datetime.date(2020, 5, 1))]
+    """
+    if not isinstance(date_or_time_part, str):
+        raise ValueError("date_or_time_part must be a string")
+    if not isinstance(start_or_end, str) or start_or_end.upper() not in (
+        "START",
+        "END",
+    ):
+        raise ValueError("start_or_end must be either 'START' or 'END'")
+
+    ast = (
+        build_function_expr(
+            "time_slice",
+            [date_or_time_expr, slice_length, date_or_time_part, start_or_end],
+        )
+        if _emit_ast
+        else None
+    )
+
+    expr_col = _to_col_if_str(date_or_time_expr, "time_slice")
+    slice_length_col = _to_col_if_str_or_int(slice_length, "time_slice")
+    return _call_function(
+        "time_slice",
+        expr_col,
+        slice_length_col,
+        lit(date_or_time_part, _emit_ast=False),
+        lit(start_or_end, _emit_ast=False),
+        _ast=ast,
+        _emit_ast=_emit_ast,
+    )
+
+
+@publicapi
 def dayname(e: ColumnOrName, _emit_ast: bool = True) -> Column:
     """
     Extracts the three-letter day-of-week name from the specified date or timestamp.
@@ -5995,6 +6200,25 @@ def dayofweek(e: ColumnOrName, _emit_ast: bool = True) -> Column:
     """
     c = _to_col_if_str(e, "dayofweek")
     return _call_function("dayofweek", c, _emit_ast=_emit_ast)
+
+
+@publicapi
+def dayofweekiso(e: ColumnOrName, _emit_ast: bool = True) -> Column:
+    """
+    Extracts the corresponding ISO day (number) of the week from a date or timestamp.
+    The value ranges from 1 (Monday) to 7 (Sunday) regardless of the ``WEEK_START`` session parameter.
+
+    Example::
+        >>> import datetime
+        >>> df = session.create_dataframe(
+        ...     [[datetime.date(2020, 5, 3)]],
+        ...     schema=["a"],
+        ... )
+        >>> df.select(dayofweekiso("a")).collect()
+        [Row(DAYOFWEEKISO("A")=7)]
+    """
+    c = _to_col_if_str(e, "dayofweekiso")
+    return _call_function("dayofweekiso", c, _emit_ast=_emit_ast)
 
 
 @publicapi
@@ -6777,6 +7001,86 @@ def weekofyear(e: ColumnOrName, _emit_ast: bool = True) -> Column:
     """
     c = _to_col_if_str(e, "weekofyear")
     return _call_function("weekofyear", c, _emit_ast=_emit_ast)
+
+
+@publicapi
+def week(e: ColumnOrName, _emit_ast: bool = True) -> Column:
+    """
+    Extracts the corresponding week (number) of the year from a date or timestamp.
+    The result depends on the ``WEEK_START`` and ``WEEK_OF_YEAR_POLICY`` session parameters.
+    This is equivalent to :func:`weekofyear`.
+
+    Example::
+
+        >>> import datetime
+        >>> df = session.create_dataframe(
+        ...     [[datetime.datetime.strptime("2020-05-01 13:11:20.000", "%Y-%m-%d %H:%M:%S.%f")]],
+        ...     schema=["a"],
+        ... )
+        >>> df.select(week("a")).collect()
+        [Row(WEEK("A")=18)]
+    """
+    c = _to_col_if_str(e, "week")
+    return _call_function("week", c, _emit_ast=_emit_ast)
+
+
+@publicapi
+def weekiso(e: ColumnOrName, _emit_ast: bool = True) -> Column:
+    """
+    Extracts the corresponding ISO week (number) of the year from a date or timestamp.
+    ISO weeks start on Monday, and the first week of a year is the week that contains January 4th.
+
+    Example::
+
+        >>> import datetime
+        >>> df = session.create_dataframe(
+        ...     [[datetime.date(2021, 1, 1)]],
+        ...     schema=["a"],
+        ... )
+        >>> df.select(weekiso("a")).collect()
+        [Row(WEEKISO("A")=53)]
+    """
+    c = _to_col_if_str(e, "weekiso")
+    return _call_function("weekiso", c, _emit_ast=_emit_ast)
+
+
+@publicapi
+def yearofweek(e: ColumnOrName, _emit_ast: bool = True) -> Column:
+    """
+    Extracts the year that the week of a date or timestamp belongs to.
+    The result depends on the ``WEEK_START`` and ``WEEK_OF_YEAR_POLICY`` session parameters.
+
+    Example::
+
+        >>> import datetime
+        >>> df = session.create_dataframe(
+        ...     [[datetime.date(2020, 5, 1)]],
+        ...     schema=["a"],
+        ... )
+        >>> df.select(yearofweek("a")).collect()
+        [Row(YEAROFWEEK("A")=2020)]
+    """
+    c = _to_col_if_str(e, "yearofweek")
+    return _call_function("yearofweek", c, _emit_ast=_emit_ast)
+
+
+@publicapi
+def yearofweekiso(e: ColumnOrName, _emit_ast: bool = True) -> Column:
+    """
+    Extracts the year that the ISO week of a date or timestamp belongs to.
+
+    Example::
+
+        >>> import datetime
+        >>> df = session.create_dataframe(
+        ...     [[datetime.date(2021, 1, 1)]],
+        ...     schema=["a"],
+        ... )
+        >>> df.select(yearofweekiso("a")).collect()
+        [Row(YEAROFWEEKISO("A")=2020)]
+    """
+    c = _to_col_if_str(e, "yearofweekiso")
+    return _call_function("yearofweekiso", c, _emit_ast=_emit_ast)
 
 
 @publicapi

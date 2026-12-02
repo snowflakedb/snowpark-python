@@ -3,17 +3,14 @@
 #
 
 import datetime as dt
-from typing import Any, Literal, NoReturn, Optional, Union
+from typing import Any, NoReturn, Optional, Union
 
 import modin.pandas as pd
 from pandas._libs.lib import no_default, NoDefault
 from pandas._libs.tslibs import to_offset
 from pandas._typing import Frequency
 
-from snowflake.snowpark._internal.type_utils import ColumnOrName
-from snowflake.snowpark.column import Column
 from snowflake.snowpark.functions import (
-    builtin,
     dateadd,
     datediff,
     last_day,
@@ -22,6 +19,7 @@ from snowflake.snowpark.functions import (
     date_trunc,
     max as max_,
     min as min_,
+    time_slice,
 )
 from snowflake.snowpark.modin.plugin._internal import join_utils
 from snowflake.snowpark.modin.plugin._internal.frame import InternalFrame
@@ -310,43 +308,6 @@ def get_snowflake_quoted_identifier_for_resample_index_col(frame: InternalFrame)
     return index_col
 
 
-def time_slice(
-    column: ColumnOrName,
-    slice_length: int,
-    date_or_time_part: str,
-    start_or_end: Union[str, Literal["start"]] = "start",
-) -> Column:
-    """
-    Calculates the beginning or end of a “slice” of time, where
-    the length of the slice is a multiple of a standard unit of
-    time (minute, hour, day, etc.).
-
-    `Supported date and time parts <https://docs.snowflake.com/en/sql-reference/functions-date-time.html#label-supported-date-time-parts>`_
-
-    Parameters
-    ----------
-    column : ColumnOrName
-        The timestamp column to calculate the time slice of.
-
-    slice_length : str
-        Width of the slice (i.e. how many units of time are contained
-        in the slice). For example, if the unit is MONTH and the slice_length is 2, then
-        each slice is 2 months wide. The slice_length must be an integer greater than or equal to 1.
-
-    date_or_time_part : str
-        Time unit for the slice length.
-
-    start_or_end : str, default 'start'
-        Determines whether the start or end of the slice should be returned.
-
-    Returns
-    -------
-    column : Column
-        Beginning or end of a "slice" of time.
-    """
-    return builtin("TIME_SLICE")(column, slice_length, date_or_time_part, start_or_end)
-
-
 def compute_resample_start_and_end_date(
     frame: InternalFrame,
     datetime_index_col_identifier: str,
@@ -542,7 +503,7 @@ def perform_resample_binning_on_frame(
     # Call time_slice on the normalized datetime column with the slice_width and slice_unit.
     # time_slice is not supported for timestamps with timezones, only TIMESTAMP_NTZ
     normalized_dates_set_to_bins = time_slice(
-        column=normalized_dates,
+        date_or_time_expr=normalized_dates,
         slice_length=slice_width,
         date_or_time_part=slice_unit,
         start_or_end="start" if slice_unit in RULE_SECOND_TO_DAY else "end",

@@ -108,6 +108,7 @@ SEQUENCE_DEPENDENT_DATA_GENERATION = (
     "normal",
     "zipf",
     "uniform",
+    "randstr",
     "seq1",
     "seq2",
     "seq4",
