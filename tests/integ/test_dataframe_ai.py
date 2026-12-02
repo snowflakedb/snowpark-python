@@ -55,7 +55,6 @@ def test_dataframe_ai_complete_with_named_placeholders(session):
         assert len(row["SENTIMENT_ANALYSIS"]) > 0
 
 
-@pytest.mark.skip(reason="Temporarily skipping flaky AI service tests")
 def test_dataframe_ai_complete_with_positional_placeholders(session):
     """Test DataFrame.ai.complete with positional placeholders."""
     # Create a DataFrame
@@ -1195,7 +1194,6 @@ def test_dataframe_ai_extract_default_output_column(session):
     assert data["response"]["location"] == "Denver"
 
 
-@pytest.mark.skip(reason="Temporarily skipping flaky AI service tests")
 def test_dataframe_ai_extract_file(session, resources_path):
     """Test DataFrame.ai.extract on a staged PDF file."""
     stage_name = Utils.random_stage_name()
@@ -1226,7 +1224,6 @@ def test_dataframe_ai_extract_file(session, resources_path):
     assert data["response"]["amount"] == "USD $950.00"
 
 
-@pytest.mark.skip(reason="Temporarily skipping flaky AI service tests")
 def test_dataframe_ai_extract_file_column_referenced_from_earlier_step_with_scores(
     session, resources_path
 ):
@@ -1265,7 +1262,6 @@ def test_dataframe_ai_extract_file_column_referenced_from_earlier_step_with_scor
     assert "scoring" in data
 
 
-@pytest.mark.skip(reason="Temporarily skipping flaky AI service tests")
 def test_dataframe_ai_extract_file_column_referenced_from_earlier_step_with_config(
     session, resources_path
 ):
@@ -1929,7 +1925,6 @@ def test_ai_redact_column_input(session):
 # ── df.ai.redact ─────────────────────────────────────────────────────────────
 
 
-@pytest.mark.skip(reason="Temporarily skipping flaky AI service tests")
 def test_dataframe_ai_redact_basic(session):
     """Test DataFrame.ai.redact basic redaction."""
     df = session.create_dataframe(
@@ -1945,7 +1940,6 @@ def test_dataframe_ai_redact_basic(session):
     assert any("[NAME]" in row["REDACTED_TEXT"] for row in results)
 
 
-@pytest.mark.skip(reason="Temporarily skipping flaky AI service tests")
 def test_dataframe_ai_redact_detect_mode(session):
     """Test DataFrame.ai.redact in detect mode."""
     df = session.create_dataframe(
