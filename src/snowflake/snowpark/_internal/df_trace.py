@@ -93,9 +93,10 @@ def capture_user_src_position(
 ) -> Optional[SrcPosition]:
     """Returns the position of the code of interest in the user's code.
 
-    The frame walk is the one of ``ast.utils.with_src_position``: it steps out of the Snowpark
-    package (or back ``caller_frame_depth`` frames) from the caller's caller. Returns None if the
-    frame cannot be determined.
+    Like ``ast.utils.with_src_position``, starts at the caller's caller and steps out of the
+    Snowpark package. Also skips loaded Modin package frames used by pandas conversions, but
+    stops at user callbacks and unrelated libraries. An explicit ``caller_frame_depth`` bypasses
+    filtering. Returns None if the frame cannot be determined.
     """
     frame = inspect.currentframe()
     try:
@@ -103,9 +104,23 @@ def capture_user_src_position(
             return None
         if caller_frame_depth is None:
             frame = frame.f_back.f_back  # type: ignore[union-attr]
-            while frame is not None and not SNOWPARK_LIB_PATHS.isdisjoint(
-                Path(frame.f_code.co_filename).parents
-            ):
+            while frame is not None:
+                parents = Path(frame.f_code.co_filename).parents
+                if SNOWPARK_LIB_PATHS.isdisjoint(parents):
+                    module_name = frame.f_globals.get("__name__", "")
+                    # Do not import the optional dependency, or hide user files merely named
+                    # modin. Both the module namespace and the loaded package path must match.
+                    if not (
+                        isinstance(module_name, str)
+                        and (module_name == "modin" or module_name.startswith("modin."))
+                        and any(
+                            Path(root) in parents
+                            for root in getattr(
+                                sys.modules.get("modin"), "__path__", ()
+                            )
+                        )
+                    ):
+                        break
                 frame = frame.f_back
         else:
             depth = 0
