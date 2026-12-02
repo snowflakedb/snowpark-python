@@ -5,6 +5,8 @@
 from functools import cached_property
 import os
 import sys
+import textwrap
+import tokenize
 from typing import Dict, List, Optional, Set, Tuple
 import itertools
 import re
@@ -184,17 +186,57 @@ def get_df_transform_trace_message(root: TraceNode) -> str:
     return "\n".join(debug_info_lines)
 
 
-def _format_source_location(src: Optional[SrcPosition]) -> str:
+def _format_source_location(
+    src: Optional[SrcPosition], *, traceback_style: bool = False
+) -> str:
     """Helper function to format source location information."""
     if src is None:
         return ""
 
     # if we cannot find the file, we use a placeholder
     filename = src.filename or "UNKNOWN_FILE"
-    lines_info = f"{filename}: line {src.start_line}"
+    lines_info = f"line {src.start_line}"
     if src.end_line > src.start_line:
-        lines_info = f"{filename}: lines {src.start_line}-{src.end_line}"
-    return lines_info
+        lines_info = f"lines {src.start_line}-{src.end_line}"
+    if traceback_style:
+        return f'  File "{filename}", {lines_info}'
+    return f"{filename}: {lines_info}"
+
+
+def _format_sql_error_sources(source_locations: List[SrcPosition]) -> str:
+    """Render related source locations, keeping them even if excerpts cannot be read."""
+    entries = []
+    seen = set()
+    for src in source_locations:
+        location = _format_source_location(src, traceback_style=True)
+        if location in seen:
+            continue
+        seen.add(location)
+        entries.append(location + "\n")
+        if not src.filename or src.start_line < 1:
+            continue
+        try:
+            # Python source may declare an encoding. Read whole lines, not the
+            # byte-based expression columns, and preserve their relative indentation.
+            with tokenize.open(src.filename) as source_file:
+                snippet = "".join(
+                    itertools.islice(
+                        source_file,
+                        src.start_line - 1,
+                        max(src.start_line, src.end_line),
+                    )
+                )
+            snippet = textwrap.dedent(snippet).rstrip("\r\n")
+            if snippet:
+                entries.append(textwrap.indent(snippet, "    ") + "\n")
+        except (OSError, SyntaxError, LookupError, ValueError):
+            # Source retrieval is best effort and must not hide the SQL error.
+            pass
+    return (
+        "\nDataFrame operation that produced the failing SQL:\n" + "".join(entries)
+        if entries
+        else ""
+    )
 
 
 def _get_own_trace_nodes(
@@ -232,7 +274,7 @@ def _extract_source_locations_from_plan(
     plan: "SnowflakePlan",
     own_only: bool = False,
     trace_nodes: Optional[List[TraceNode]] = None,
-) -> List[str]:
+) -> List[SrcPosition]:
     """
     Extract source locations from the trace nodes of a SnowflakePlan.
 
@@ -243,7 +285,7 @@ def _extract_source_locations_from_plan(
         trace_nodes: Effective trace nodes from a line lookup, if different from the plan's.
 
     Returns:
-        List of unique source location strings (e.g., "file.py: line 42")
+        List of source positions, unique by filename and displayed line range.
     """
     source_locations = []
     found_locations = set()
@@ -254,9 +296,9 @@ def _extract_source_locations_from_plan(
         trace_nodes = _get_own_trace_nodes(plan, trace_nodes=trace_nodes)
     for trace_node in trace_nodes:
         location = _format_source_location(trace_node.src)
-        if location and location not in found_locations:
+        if trace_node.src is not None and location not in found_locations:
             found_locations.add(location)
-            source_locations.append(location)
+            source_locations.append(trace_node.src)
 
     return source_locations
 
@@ -766,21 +808,18 @@ def get_python_source_from_sql_error(
                 location = _format_source_location(clause_node.src)
                 # Lifted clauses can belong to an inherited operation. Its provenance
                 # must still identify an operation present in this plan's trace nodes.
-                if location and location in _extract_source_locations_from_plan(
-                    plan, trace_nodes=trace_nodes
-                ):
-                    return f"\nSQL compilation error corresponds to Python source at {location}.\n"
+                if clause_node.src is not None and location in {
+                    _format_source_location(src)
+                    for src in _extract_source_locations_from_plan(
+                        plan, trace_nodes=trace_nodes
+                    )
+                }:
+                    return _format_sql_error_sources([clause_node.src])
     source_locations = _extract_source_locations_from_plan(
         plan, own_only=own_only, trace_nodes=trace_nodes
     )
 
-    if source_locations:
-        if len(source_locations) == 1:
-            return f"\nSQL compilation error corresponds to Python source at {source_locations[0]}.\n"
-        else:
-            locations_str = "\n  - ".join(source_locations)
-            return f"\nSQL compilation error corresponds to Python sources at:\n  - {locations_str}\n"
-    return ""
+    return _format_sql_error_sources(source_locations)
 
 
 # The number of describe queries a SQL compilation error without a line number may issue to
@@ -852,7 +891,7 @@ def get_line_less_error_context(
 
     target = signature(error)
     describes = 0
-    source_locations: List[str] = []
+    source_locations: List[SrcPosition] = []
 
     if not main_query_failed:
         query = top_plan.queries[0]
@@ -915,17 +954,13 @@ def get_line_less_error_context(
         if not owner_trace_nodes:
             return False
         for trace_node in owner_trace_nodes:
-            location = _format_source_location(trace_node.src)
-            if location and location not in source_locations:
-                source_locations.append(location)
+            if trace_node.src is not None:
+                source_locations.append(trace_node.src)
         return True
 
     if not visit(top_plan, []) or not source_locations:
         return ""
-    if len(source_locations) == 1:
-        return f"\nSQL compilation error corresponds to Python source at {source_locations[0]}.\n"
-    locations_str = "\n  - ".join(source_locations)
-    return f"\nSQL compilation error corresponds to Python sources at:\n  - {locations_str}\n"
+    return _format_sql_error_sources(source_locations)
 
 
 def get_missing_object_context(top_plan: "SnowflakePlan", error_msg: str) -> str:

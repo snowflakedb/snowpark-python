@@ -6,6 +6,7 @@ import copy
 import os
 import re
 import tempfile
+import traceback
 import types
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
@@ -1001,7 +1002,7 @@ def test_schema_coordinates_do_not_use_execution_intervals(line_less_session):
     context = get_python_source_from_sql_error(
         top, "SQL compilation error: error line 3 at position 19", top.schema_query
     )
-    assert re.findall(r"f\.py: line (\d+)", context) == ["20"]
+    assert re.findall(r'File "f\.py", line (\d+)', context) == ["20"]
     line_less_session._conn._cursor._describe_internal.assert_not_called()
 
 
@@ -1088,7 +1089,7 @@ def test_schema_mapping_preserves_inherited_context(
             plan._analyze_attributes()
     context = caught.value.debug_context
     mapping = context.split("Trace of the most recent")[0]
-    assert f"{__file__}: line {culprit}" in mapping
+    assert f'File "{__file__}", line {culprit}\n' in mapping
     assert "Trace of the most recent" in context
     assert caught.value.query == sql
     assert caught.value.conn_error is original
@@ -1131,7 +1132,7 @@ def test_schema_routing_survives_schema_cache_replacement(
         "diagnostics must not describe"
     )
     expected = get_python_source_from_sql_error(top, error, sql)
-    assert f"{__file__}: line {culprit}" in expected
+    assert f'File "{__file__}", line {culprit}\n' in expected
     barrier = Barrier(2, timeout=10)
 
     def resolve_then_pause(*args):
@@ -1506,7 +1507,7 @@ def test_sql_error_coordinates_map_source(error_kind, separator, position):
         return_value=(plan, plan.df_trace_nodes),
     ) as lookup:
         assert get_python_source_from_sql_error(plan, message, sql) == (
-            "\nSQL compilation error corresponds to Python source at f.py: line 42.\n"
+            '\nDataFrame operation that produced the failing SQL:\n  File "f.py", line 42\n'
         )
     lookup.assert_called_once_with(plan, 0)
 
@@ -1607,7 +1608,7 @@ def test_sql_coordinate_dispatch_preserves_exception(
     assert plan.queries[0].sql == sql
     assert exc.value.query == sql
     assert exc.value.error_code == expected_code
-    assert ("f.py: line 42" in (exc.value.debug_context or "")) == tracing
+    assert ('File "f.py", line 42' in (exc.value.debug_context or "")) == tracing
     if expected_code == "1301":
         assert isinstance(exc.value, SnowparkSQLUnexpectedAliasException)
         assert "You can only define aliases for the root Columns" in exc.value.message
@@ -1649,7 +1650,7 @@ def test_sql_error_coordinates_use_first_diagnostic(error_kind, separator):
         return_value=(plan, plan.df_trace_nodes),
     ) as lookup:
         assert get_python_source_from_sql_error(plan, message, sql) == (
-            "\nSQL compilation error corresponds to Python source at f.py: line 42.\n"
+            '\nDataFrame operation that produced the failing SQL:\n  File "f.py", line 42\n'
         )
     resolve.assert_called_once_with(plan, 1, 3, sql)
     lookup.assert_called_once_with(plan, 1)
@@ -1736,7 +1737,7 @@ def test_line_lookup_preserves_shared_provenance(child_nodes, reverse, own_only)
         )
         expected = parent.df_trace_nodes[0].src.start_line
         assert message == (
-            f"\nSQL compilation error corresponds to Python source at f.py: line {expected}.\n"
+            f'\nDataFrame operation that produced the failing SQL:\n  File "f.py", line {expected}\n'
         )
         assert child.df_trace_nodes is child_nodes
 
@@ -1758,8 +1759,8 @@ def test_line_lookup_uses_nearest_provenance_without_changing_plan():
     message = get_python_source_from_sql_error(
         root, "SQL compilation error: error line 1 at position 0"
     )
-    assert "f.py: line 22" in message
-    assert "f.py: line 11" not in message
+    assert 'File "f.py", line 22' in message
+    assert 'File "f.py", line 11' not in message
     assert leaf.df_trace_nodes is None
 
 
@@ -1840,8 +1841,8 @@ def test_line_lookup_filters_child_operations_using_effective_provenance():
     message = get_python_source_from_sql_error(
         root, "SQL compilation error: error line 1 at position 0", "SELECT 1"
     )
-    assert "f.py: line 22" in message
-    assert "f.py: line 11" not in message
+    assert 'File "f.py", line 22' in message
+    assert 'File "f.py", line 11' not in message
     assert owner.df_trace_nodes is None
 
 
@@ -1857,9 +1858,173 @@ def test_line_lookup_keeps_inherited_clause_provenance():
         root, "SQL compilation error: error line 3 at position 10", _FLATTENED_SQL
     )
     assert message == (
-        "\nSQL compilation error corresponds to Python source at f.py: line 22.\n"
+        '\nDataFrame operation that produced the failing SQL:\n  File "f.py", line 22\n'
     )
     assert owner.df_trace_nodes is None
+
+
+@pytest.fixture(params=["line_number", "line_less", "clause"])
+def render_sql_sources(request):
+    def render(sources):
+        nodes = [TraceNode(src) for src in sources]
+        if request.param == "line_less":
+            plan = _fake_plan(None)
+            plan.df_trace_nodes = nodes
+            return _line_less_context(plan, set())[0]
+        sql = "SELECT bad"
+        plan = _plan_with_query(sql, [QueryLineInterval(0, 0, "top")])
+        plan.df_trace_nodes = nodes
+        # A clause can have just one owner; the broader mapping covers multiple sources.
+        if request.param == "clause" and len(nodes) == 1:
+            plan.source_plan = _cached_statement(sql, nodes)
+        return get_python_source_from_sql_error(
+            plan, "SQL compilation error: error line 1 at position 7", sql
+        )
+
+    return render
+
+
+@pytest.mark.parametrize("end_line", [0, 42, 44])
+def test_sql_source_full_lines_and_relative_indentation(
+    tmp_path, render_sql_sources, end_line
+):
+    source = tmp_path / "source.py"
+    source.write_text(
+        "# preceding line\n" * 40
+        + "def enclosing_function():\n"
+        + "    result = frame.select(\n"
+        + '        "missing",\n'
+        + "    )\n"
+        + "    unrelated = 1\n",
+        encoding="utf-8",
+    )
+    src = SrcPosition(str(source), 42, 13, end_line, 1)
+    expected_location = "lines 42-44" if end_line == 44 else "line 42"
+    expected_code = (
+        '    result = frame.select(\n        "missing",\n    )\n'
+        if end_line == 44
+        else "    result = frame.select(\n"
+    )
+    assert render_sql_sources([src]) == (
+        f'\nDataFrame operation that produced the failing SQL:\n  File "{source}", {expected_location}\n'
+        + expected_code
+    )
+
+
+def test_sql_source_multiple_locations_deduplicate_without_losing_order(
+    tmp_path, render_sql_sources
+):
+    source = tmp_path / "source.py"
+    source.write_text("    first = 1\n    second = 2\n", encoding="utf-8")
+    sources = [
+        SrcPosition(str(source), 2, 4, 2, 6),
+        None,
+        SrcPosition(str(source), 1, 4, 1, 6),
+        # Different expression columns on the same line still display once.
+        SrcPosition(str(source), 2, 8, 2, 10),
+    ]
+    assert render_sql_sources(sources) == (
+        f'\nDataFrame operation that produced the failing SQL:\n  File "{source}", line 2\n'
+        f'    second = 2\n  File "{source}", line 1\n    first = 1\n'
+    )
+
+
+@pytest.mark.parametrize("sources", [[], [None], [None, None]])
+def test_sql_source_without_positions_has_no_header(render_sql_sources, sources):
+    assert render_sql_sources(sources) == ""
+
+
+@pytest.mark.parametrize(
+    "unavailable",
+    ["missing", "permission", "directory", "empty", "past_eof", "unknown", "zero"],
+)
+def test_sql_source_unavailable_excerpt_keeps_location(
+    tmp_path, monkeypatch, render_sql_sources, unavailable
+):
+    source = tmp_path / "unavailable.py"
+    start_line = 42
+    if unavailable == "directory":
+        source.mkdir()
+    elif unavailable in ("empty", "past_eof", "permission", "zero"):
+        source.write_text(
+            "" if unavailable == "empty" else "value = 1\n", encoding="utf-8"
+        )
+    if unavailable == "permission":
+        monkeypatch.setattr(
+            debug_utils.tokenize, "open", mock.Mock(side_effect=PermissionError)
+        )
+    if unavailable == "zero":
+        start_line = 0
+    filename = "" if unavailable == "unknown" else str(source)
+    assert render_sql_sources([SrcPosition(filename, start_line)]) == (
+        f'\nDataFrame operation that produced the failing SQL:\n  File "{filename or "UNKNOWN_FILE"}", line {start_line}\n'
+    )
+
+
+@pytest.mark.parametrize(
+    "content, expected",
+    [
+        (b"# coding: latin-1\n    text = 'caf\xe9'\n", "    text = 'caf\u00e9'\n"),
+        (
+            b"\xef\xbb\xbf# utf-8 BOM\n    text = 'caf\xc3\xa9'\n",
+            "    text = 'caf\u00e9'\n",
+        ),
+        (b"# default UTF-8\n    text = 'caf\xc3\xa9'\n", "    text = 'caf\u00e9'\n"),
+        (b"# invalid UTF-8\n    text = '\xff'\n", ""),
+        (b"# coding: unknown-encoding\n    value = 1\n", ""),
+    ],
+)
+def test_sql_source_encoding(tmp_path, render_sql_sources, content, expected):
+    source = tmp_path / "encoded.py"
+    source.write_bytes(content)
+    assert render_sql_sources([SrcPosition(str(source), 2, 8, 2, 9)]) == (
+        f'\nDataFrame operation that produced the failing SQL:\n  File "{source}", line 2\n'
+        + expected
+    )
+
+
+def test_sql_source_unreadable_location_does_not_hide_other_sources(
+    tmp_path, render_sql_sources
+):
+    missing = tmp_path / "missing.py"
+    source = tmp_path / "available.py"
+    source.write_text(
+        "\tresult = frame.select(\n\t\t'missing',\n\t)\n", encoding="utf-8"
+    )
+    assert render_sql_sources(
+        [SrcPosition(str(missing), 42, 0, 44), SrcPosition(str(source), 1, 8, 3, 1)]
+    ) == (
+        f'\nDataFrame operation that produced the failing SQL:\n  File "{missing}", lines 42-44\n'
+        f'  File "{source}", lines 1-3\n'
+        "    result = frame.select(\n    \t'missing',\n    )\n"
+    )
+
+
+def test_independent_object_contexts_keep_their_format():
+    src = SrcPosition("original.py", 42, 0, 44, 0)
+    plan = _plan([TraceNode(src)])
+    plan._df_trace_call_id = 2
+    plan.session._df_trace_registry.items.return_value = [
+        types.SimpleNamespace(
+            kind="table", name_or_query="T", src=src, trace_call_id=1
+        ),
+        types.SimpleNamespace(
+            kind="table", name_or_query="T", src=src, trace_call_id=2
+        ),
+    ]
+    assert (
+        debug_utils.get_missing_object_context(
+            plan, "SQL compilation error: Object 'T' does not exist or not authorized"
+        )
+        == "\nMissing object 'T' corresponds to Python source at original.py: lines 42-44.\n"
+    )
+    assert (
+        debug_utils.get_existing_object_context(
+            plan, "SQL compilation error: Object 'T' already exists"
+        )
+        == "\nObject 'T' has an earlier recorded reference at original.py: lines 42-44.\n"
+        "Recorded calls may be lazy or unsuccessful.\n"
+    )
 
 
 def test_get_own_trace_nodes_leaves_out_child_nodes():
@@ -1924,7 +2089,7 @@ def test_get_python_source_from_sql_error_own_operations(executed_sql, expected_
             executed_sql,
         )
     assert [
-        int(line) for line in re.findall(r"f\.py: line (\d+)", message)
+        int(line) for line in re.findall(r'File "f\.py", line (\d+)', message)
     ] == expected_lines
     if expected_lines:
         get_plan.assert_called_once_with(top_plan, 1)
@@ -2354,7 +2519,7 @@ def test_get_clause_trace_node_uses_commented_cache_with_compiled_with(clause):
     assert _get_clause_trace_node(plan, 1, executed_line) is nodes[index]
     error = f"SQL compilation error: error line {line_number + 1} at position 1\ninvalid identifier"
     assert get_python_source_from_sql_error(plan, error, compiled) == (
-        f"\nSQL compilation error corresponds to Python source at f.py: line {index + 1}.\n"
+        f'\nDataFrame operation that produced the failing SQL:\n  File "f.py", line {index + 1}\n'
     )
     assert statement._sql_query is None
     assert statement.__dict__ == before
@@ -2392,7 +2557,7 @@ def test_commented_cache_ambiguous_layout_keeps_broader_mapping(layout):
     )
     # Exact executed-query coordinates disambiguate the plan layout; unrelated
     # cache layouts are only consulted when those coordinates are unavailable.
-    assert re.findall(r"f\.py: line (\d+)", message) == ["1"]
+    assert re.findall(r'File "f\.py", line (\d+)', message) == ["1"]
     assert statement.__dict__ == before
 
 
@@ -2412,7 +2577,7 @@ def test_get_python_source_from_sql_error_reports_inherited_lifted_sort():
         sql,
     )
     assert message == (
-        "\nSQL compilation error corresponds to Python source at f.py: line 2.\n"
+        '\nDataFrame operation that produced the failing SQL:\n  File "f.py", line 2\n'
     )
 
 
@@ -2479,13 +2644,12 @@ def test_get_python_source_from_sql_error_flattened_statement(statement_cached):
         side_effect=lambda *args: (plan, plan.df_trace_nodes),
     ):
         assert get_python_source_from_sql_error(plan, message, _FLATTENED_SQL) == (
-            "\nSQL compilation error corresponds to Python source at f.py: line 2.\n"
+            '\nDataFrame operation that produced the failing SQL:\n  File "f.py", line 2\n'
         )
         # the operation is not one of the plan's: all of them are reported
         plan.df_trace_nodes = [nodes[0], nodes[2]]
-        assert "line 2" not in get_python_source_from_sql_error(
-            plan, message, _FLATTENED_SQL
-        )
+        broader = get_python_source_from_sql_error(plan, message, _FLATTENED_SQL)
+        assert re.findall(r'File "f\.py", line (\d+)', broader) == ["1", "3"]
         # A schema coordinate outside its query must not use execution intervals.
         plan.df_trace_nodes = list(nodes)
         plan.schema_query = "SELECT 0"
@@ -2603,8 +2767,8 @@ def test_pre_query_selectable_conversion_preserves_effective_nodes(
     assert get_python_source_from_sql_error(
         top, "SQL compilation error: error line 1 at position 0", query.sql
     ) == (
-        "\nSQL compilation error corresponds to Python source at "
-        f"f.py: line {expected[0].src.start_line}.\n"
+        "\nDataFrame operation that produced the failing SQL:\n"
+        f'  File "f.py", line {expected[0].src.start_line}\n'
     )
     assert _pre_query_trace_snapshot([top, selectable, converted]) == before
 
@@ -2653,7 +2817,7 @@ def test_pre_query_inherited_nodes_survive_own_only_fallback():
         get_python_source_from_sql_error(
             top, "SQL compilation error: error line 1 at position 0", query.sql
         )
-        == "\nSQL compilation error corresponds to Python source at f.py: line 11.\n"
+        == '\nDataFrame operation that produced the failing SQL:\n  File "f.py", line 11\n'
     )
     assert _pre_query_trace_snapshot([top, owner, child]) == before
 
@@ -2779,10 +2943,10 @@ def test_pre_query_error_source_preserves_shared_provenance(
     for parent, message in results:
         expected = expected_lines[id(parent)]
         assert message == (
-            f"\nSQL compilation error corresponds to Python source at f.py: line {expected}.\n"
+            f'\nDataFrame operation that produced the failing SQL:\n  File "f.py", line {expected}\n'
         )
         for other in {11, 22, 33, 111, 122} - {expected}:
-            assert f"f.py: line {other}." not in message
+            assert f'File "f.py", line {other}\n' not in message
     assert _pre_query_trace_snapshot(plans) == before
 
 
@@ -2835,7 +2999,7 @@ def test_line_less_error_reports_the_failing_child():
     context, describes = _line_less_context(top, {"join", "top"})
     assert (
         context
-        == "\nSQL compilation error corresponds to Python source at f.py: line 2.\n"
+        == '\nDataFrame operation that produced the failing SQL:\n  File "f.py", line 2\n'
     )
     assert describes == ["join", "source"]
 
@@ -2846,7 +3010,7 @@ def test_line_less_error_reports_the_top_plan():
     context, _ = _line_less_context(top, {"top"})
     assert (
         context
-        == "\nSQL compilation error corresponds to Python source at f.py: line 3.\n"
+        == '\nDataFrame operation that produced the failing SQL:\n  File "f.py", line 3\n'
     )
 
 
@@ -2855,8 +3019,8 @@ def test_line_less_error_reports_every_failing_branch():
     right = _fake_plan(2, [_fake_plan(None, sql="r0")], sql="right")
     top = _fake_plan(3, [left, right], sql="top")
     context, _ = _line_less_context(top, {"left", "right", "top"})
-    assert "f.py: line 1" in context and "f.py: line 2" in context
-    assert "f.py: line 3" not in context
+    assert 'File "f.py", line 1' in context and 'File "f.py", line 2' in context
+    assert 'File "f.py", line 3' not in context
 
 
 @pytest.mark.parametrize("call_id", [None, 122, 123])
@@ -2869,7 +3033,7 @@ def test_line_less_error_wrapper_without_operation_uses_its_parent(call_id):
     wrapper._df_trace_call_id = call_id
     context, _ = _line_less_context(top, {"wrapper", "top"})
     assert context == (
-        "\nSQL compilation error corresponds to Python source at f.py: line 2.\n"
+        '\nDataFrame operation that produced the failing SQL:\n  File "f.py", line 2\n'
         if call_id == 123
         else ""
     )
@@ -3083,6 +3247,80 @@ def line_less_session(mock_server_connection):
     return session
 
 
+@pytest.mark.parametrize("with_line_number", [False, True])
+@pytest.mark.parametrize("invalid_identifier", [False, True])
+def test_sql_source_wrapper_preserves_error_and_real_traceback(
+    line_less_session, tmp_path, with_line_number, invalid_identifier
+):
+    from snowflake.connector.errors import ProgrammingError
+    from snowflake.snowpark.exceptions import SnowparkSQLException
+
+    source = tmp_path / "related_source.py"
+    source.write_text(
+        "# source\n" * 41 + '    result = frame.select("missing")\n', encoding="utf-8"
+    )
+    sql = "SELECT missing"
+    plan = SnowflakePlan([Query(sql)], sql, session=line_less_session, expr_to_alias={})
+    plan.queries[0].query_line_intervals = [QueryLineInterval(0, 0, plan.uuid)]
+    plan.df_trace_nodes = [TraceNode(SrcPosition(str(source), 42, 13, 42, 30))]
+    # No children means there are no quoted identifiers to suggest. This exercises
+    # the invalid-identifier fallback that previously discarded debug_context.
+    assert plan.children_plan_nodes == []
+    message = "SQL compilation error:\n"
+    if with_line_number:
+        message += "error line 1 at position 7\n"
+    message += (
+        "invalid identifier 'MISSING'" if invalid_identifier else "too many arguments"
+    )
+    original = ProgrammingError(
+        msg=message, errno=904, sqlstate="42000", sfqid="original-id"
+    )
+    original.query = sql
+    metadata = {
+        name: getattr(original, name)
+        for name in ("query", "msg", "raw_msg", "errno", "sqlstate", "sfqid", "args")
+    }
+
+    @SnowflakePlan.Decorator.wrap_exception
+    def execute_plan(plan):
+        raise original
+
+    with pytest.raises(SnowparkSQLException) as exc:
+        execute_plan(plan)
+
+    error = exc.value
+    assert error.conn_error is original
+    assert error.message == original.msg
+    assert error.raw_message == original.raw_msg
+    assert error.query == sql
+    assert error.sql_error_code == 904
+    assert error.error_code == "1304"
+    assert error.sfqid == "original-id"
+    assert {name: getattr(original, name) for name in metadata} == metadata
+    expected_block = (
+        f'\nDataFrame operation that produced the failing SQL:\n  File "{source}", line 42\n'
+        '    result = frame.select("missing")\n'
+    )
+    assert error.debug_context == "\n" + expected_block
+    assert str(error).endswith(error.debug_context)
+    frames = list(traceback.walk_tb(error.__traceback__))
+    original_frames = list(traceback.walk_tb(original.__traceback__))
+    # The wrapper retains the exact connector traceback frames after its raise site.
+    assert frames[-len(original_frames) :] == original_frames
+    assert frames[-1][0].f_code.co_name == "execute_plan"
+    assert all(frame.f_code.co_filename != str(source) for frame, _ in frames)
+    assert error.__cause__ is None and error.__suppress_context__
+    rendered = "".join(
+        traceback.format_exception(type(error), error, error.__traceback__)
+    )
+    assert rendered.count("Traceback (most recent call last):") == 1
+    assert rendered.count("DataFrame operation that produced the failing SQL:") == 1
+    assert rendered.index("in execute_plan") < rendered.index("SnowparkSQLException:")
+    assert "--- Additional Debug Information ---" not in rendered
+    assert rendered.index(original.msg) < rendered.index(expected_block)
+    assert rendered.endswith(expected_block + "\n")
+
+
 @pytest.mark.parametrize("child_fails", [False, True])
 def test_line_less_error_describe_preserves_bindings(line_less_session, child_fails):
     child = _fake_plan(10, queries=[Query("select ? as ID", params=[7])])
@@ -3099,7 +3337,7 @@ def test_line_less_error_describe_preserves_bindings(line_less_session, child_fa
 
     cursor._describe_internal.side_effect = describe
     context = get_line_less_error_context(top, _line_less_error(), "top")
-    assert f"f.py: line {10 if child_fails else 20}" in context
+    assert f'File "f.py", line {10 if child_fails else 20}' in context
     cursor._describe_internal.assert_called_once_with("select ? as ID", params=[7])
 
 
@@ -3199,7 +3437,7 @@ def test_line_less_error_wrapper_checks_failed_query(
     assert exc.value.query == executed_sql
     if layout in ("main", "placeholder"):
         assert (
-            f"f.py: line {10 if matching_child_error else 20}"
+            f'File "f.py", line {10 if matching_child_error else 20}'
             in exc.value.debug_context
         )
         server._cursor._describe_internal.assert_called_once_with(
@@ -3283,7 +3521,7 @@ def test_line_less_error_wrapper_preserves_lineage_on_describe_failure(
     assert (
         "Trace of the most recent dataframe operations" in context
     ) == trace_on_error
-    assert "SQL compilation error corresponds to Python" not in context
+    assert "DataFrame operation that produced the failing SQL:" not in context
     assert str(describe_error) not in str(error)
     if trace_sql_errors:
         line_less_context.assert_called_once_with(top, original, original.query)
@@ -3384,15 +3622,21 @@ def test_line_less_error_real_plan_trace_ownership(
             attribution = context.split(
                 "Trace of the most recent dataframe operations"
             )[0]
-            assert "SQL compilation error corresponds to Python source" in attribution
-            assert _format_source_location(bad._trace_node.src) in attribution
+            assert "DataFrame operation that produced the failing SQL:" in attribution
+            assert (
+                _format_source_location(bad._trace_node.src, traceback_style=True)
+                in attribution
+            )
             if operation != "union" or not simplifier:
                 assert (
-                    _format_source_location(result._trace_node.src) not in attribution
+                    _format_source_location(
+                        result._trace_node.src, traceback_style=True
+                    )
+                    not in attribution
                 )
         else:
             assert bad._trace_node is None
-            assert "SQL compilation error corresponds to Python" not in context
+            assert "DataFrame operation that produced the failing SQL:" not in context
         configure_development_features()
 
 
@@ -3496,8 +3740,8 @@ def test_line_less_schema_error_verifies_main_query(
     with pytest.raises(SnowparkSQLException) as exc:
         fail_schema(top)
     if main_result == "same_error" and budget == 2:
-        assert "f.py: line 20" in exc.value.debug_context
-        assert "f.py: line 10" not in exc.value.debug_context
+        assert 'File "f.py", line 20' in exc.value.debug_context
+        assert 'File "f.py", line 10' not in exc.value.debug_context
     else:
         assert not exc.value.debug_context
     expected_describes = min(budget, 2 if main_result == "same_error" else 1)
@@ -3526,7 +3770,7 @@ def test_line_less_error_describe_budget_and_listeners(line_less_session, child_
     server._cursor._describe_internal.side_effect = _line_less_error()
     top = _fake_plan(20, [_fake_plan(10)])
     top.session = session
-    assert "f.py: line 10" in get_line_less_error_context(
+    assert 'File "f.py", line 10' in get_line_less_error_context(
         top, _line_less_error(), top.queries[0].sql
     )
     # Failed describes do not notify listeners, even with include_error=True.
