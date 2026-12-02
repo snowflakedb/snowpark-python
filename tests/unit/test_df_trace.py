@@ -229,6 +229,43 @@ def test_node_ids_are_unique_across_threads():
     assert len(set(ids)) == len(ids) == 4000
 
 
+@pytest.mark.parametrize("name", [["DB", '"s"', '"a.b"'], ("DB", '"s"', '"a.b"')])
+def test_object_registry_preserves_qualifiers_and_invocation(name):
+    from snowflake.snowpark._internal import df_trace
+
+    session = mock.Mock(_df_trace_registry=ObjectCreationRegistry())
+    with mock.patch.object(
+        df_trace, "is_tracing_enabled", return_value=True
+    ), mock.patch.object(df_trace, "current_trace_call", return_value=42):
+        df_trace.record_object_creation(session, "table", name)
+    entry = session._df_trace_registry.items()[0]
+    assert entry.name_or_query == 'DB."s"."a.b"'
+    assert entry.trace_call_id == 42
+
+
+def test_object_registry_does_not_consume_name_iterator():
+    from snowflake.snowpark._internal import df_trace
+
+    session = mock.Mock(_df_trace_registry=ObjectCreationRegistry())
+    name = iter(["DB", "SCHEMA", "T"])
+    with mock.patch.object(df_trace, "is_tracing_enabled", return_value=True):
+        df_trace.record_object_creation(session, "table", name)
+    assert list(name) == ["DB", "SCHEMA", "T"]
+    assert session._df_trace_registry.items() == []
+
+
+def test_object_registry_disabled_does_not_capture():
+    from snowflake.snowpark._internal import df_trace
+
+    session = mock.Mock(_df_trace_registry=ObjectCreationRegistry())
+    with mock.patch.object(
+        df_trace, "is_tracing_enabled", return_value=False
+    ), mock.patch.object(df_trace, "capture_user_src_position") as capture:
+        df_trace.record_object_creation(session, "table", "T")
+    capture.assert_not_called()
+    assert session._df_trace_registry.items() == []
+
+
 # ------------------------------------------------------------------ no AST in the debug path
 def _imports(path):
     tree = ast.parse(path.read_text())
