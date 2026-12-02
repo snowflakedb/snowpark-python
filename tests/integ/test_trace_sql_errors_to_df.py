@@ -70,6 +70,81 @@ def setup(request, session, monkeypatch):
         set_ast_state(AstFlagSource.TEST, original)
 
 
+@pytest.mark.parametrize("cte", [False, True])
+@pytest.mark.parametrize("ast", [False, True])
+def test_in_subquery_upstream_error(session, simplifier, cte, ast):
+    from snowflake.snowpark.functions import array_construct
+
+    original_cte = session.cte_optimization_enabled
+    original_ast = session.ast_enabled
+    try:
+        session.cte_optimization_enabled = cte
+        set_ast_state(AstFlagSource.TEST, ast)
+        data = session.create_dataframe([[1, 2]], schema=["a", "b"])
+        culprit = data.filter((array_construct(col("b")) + lit(5)) > 0)
+        line = Utils.get_current_line_number_sys() - 1
+        # Keep schema inference for the IN operand valid with either simplifier setting.
+        subquery = data.select(col("a").alias("c"))
+        result = culprit.filter(col("a").in_(subquery))
+        with session.query_history() as history:
+            with pytest.raises(SnowparkSQLException) as ex:
+                result.collect()
+        assert _mapped_lines(ex) == [line]
+        assert ex.value.sfqid == history.queries[-1].query_id
+        assert ex.value.query.strip() == history.queries[-1].sql_text.strip()
+        assert not re.search(r"(?m)^-- [0-9a-f-]{36}$", ex.value.query)
+    finally:
+        set_ast_state(AstFlagSource.TEST, original_ast)
+        session.cte_optimization_enabled = original_cte
+
+
+@pytest.mark.parametrize("cte", [False, True])
+@pytest.mark.parametrize("ast", [False, True])
+@pytest.mark.parametrize(
+    "operation", ["group_by", "agg", "distinct", "pivot", "select", "union"]
+)
+def test_in_subquery_no_marker_leaks(session, simplifier, cte, ast, operation):
+    original_cte = session.cte_optimization_enabled
+    original_ast = session.ast_enabled
+    try:
+        session.cte_optimization_enabled = cte
+        set_ast_state(AstFlagSource.TEST, ast)
+        results = []
+        for tracing in (False, True):
+            context.configure_development_features(
+                enable_trace_sql_errors_to_dataframe=tracing
+            )
+            data = session.create_dataframe(
+                [[1, 2, "x,y"], [3, -4, "z"]], schema=["a", "b", "s"]
+            )
+            filtered = data.filter(col("a").in_(data.select("a")))
+            if operation == "group_by":
+                result = filtered.group_by("a").agg(sum("b"))
+            elif operation == "agg":
+                result = filtered.agg(sum("b"))
+            elif operation == "distinct":
+                result = filtered.distinct()
+            elif operation == "pivot":
+                result = filtered.pivot("s", ["x,y", "z"]).agg(sum("b"))
+            elif operation == "select":
+                result = filtered.select("a")
+            else:
+                result = filtered.union_all(filtered)
+            sqls = [result._plan.schema_query, *result.queries["queries"]]
+            with session.query_history() as history:
+                rows = result.collect()
+            sqls.extend(query.sql_text for query in history.queries)
+            assert all(not re.search(r"(?m)^-- [0-9a-f-]{36}$", sql) for sql in sqls)
+            results.append(sorted(map(repr, rows)))
+        assert results[0] == results[1]
+    finally:
+        context.configure_development_features(
+            enable_trace_sql_errors_to_dataframe=True
+        )
+        set_ast_state(AstFlagSource.TEST, original_ast)
+        session.cte_optimization_enabled = original_cte
+
+
 def test_python_source_location_in_sql_error(session):
     df = session.create_dataframe([[1, 2], [3, 4]], schema=["a", "b"])
     df1 = df.select(col("a").alias("x"), col("b").alias("y"))
