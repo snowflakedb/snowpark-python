@@ -1222,3 +1222,28 @@ def test_local_ingestion_raises_when_upload_fails_while_fetch_threads_wait():
 
     assert not hung, "local_ingestion did not return after the upload failed"
     assert len(errors) == 1 and "upload failed" in str(errors[0])
+
+
+@pytest.mark.parametrize("emit_ast", [True, False])
+def test_udtf_ingestion_emits_ast_for_result_dataframe_only(emit_ast):
+    session = Mock()
+    driver = BaseDriver(Mock(), DBMS_TYPE.UNKNOWN)
+    schema = StructType([StructField("A", StringType())])
+
+    with patch.object(
+        BaseDriver, "to_result_snowpark_df_udtf", return_value=Mock()
+    ) as to_result, patch.object(BaseDriver, "keep_nullable_attributes"):
+        driver.udtf_ingestion(
+            session,
+            schema,
+            "PARTITIONS",
+            "EAI",
+            packages=["pkg"],
+            _emit_ast=emit_ast,
+        )
+
+    assert session.udtf.register.call_args.kwargs["_emit_ast"] is False
+    assert session.sql.call_args.kwargs["_emit_ast"] is emit_ast
+    to_result.assert_called_once_with(
+        session.sql.return_value, schema, _emit_ast=emit_ast
+    )
