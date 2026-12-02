@@ -7,6 +7,8 @@ from logging import getLogger
 from typing import TYPE_CHECKING, Iterator, List, Literal, Optional, Union
 
 import snowflake.snowpark
+from snowflake.connector.constants import QueryStatus
+from snowflake.connector.cursor import ASYNC_NO_DATA_MAX_RETRY
 from snowflake.connector.errors import DatabaseError, ProgrammingError
 from snowflake.snowpark._internal.options import pandas
 from snowflake.snowpark._internal.analyzer.analyzer_utils import result_scan_statement
@@ -464,6 +466,7 @@ class AsyncJob:
             return convert(self._error_context if identified else None, error)
 
     def _wait_for_completion(self) -> None:
+        no_data_counter = 0
         retry_pattern_pos = 0
         while True:
             status = self._session.connection.get_query_status_throw_if_error(
@@ -471,6 +474,15 @@ class AsyncJob:
             )
             if not self._session.connection.is_still_running(status):
                 return
+            # Match the connector's deferred-fetch budget, including NO_DATA
+            # responses separated by running statuses (the counter is not reset).
+            if status == QueryStatus.NO_DATA:
+                no_data_counter += 1
+                if no_data_counter > ASYNC_NO_DATA_MAX_RETRY:
+                    raise DatabaseError(
+                        "Cannot retrieve data on the status of this query. No information returned "
+                        "from server for query '{}'"
+                    )
             time.sleep(0.5 * ASYNC_RETRY_PATTERN[retry_pattern_pos])
             if retry_pattern_pos < len(ASYNC_RETRY_PATTERN) - 1:
                 retry_pattern_pos += 1
@@ -499,6 +511,9 @@ class AsyncJob:
                 )
 
         if async_result_type == _AsyncResultType.NO_RESULT:
+            if self._error_context is not None:
+                # The bounded status wait above already checked for failure.
+                return None
             # The following section is copied from python connector.
             # Later we should expose it from python connector and reuse it.
             retry_pattern_pos = 0
