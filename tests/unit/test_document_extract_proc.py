@@ -2796,6 +2796,22 @@ class TestEncodeJpeg:
         decoded = self._decode(proc.encode_jpeg(Image.new("RGB", (300, 150))))
         assert decoded.size == (100, 50)
 
+    def test_heic_to_jpeg_registers_the_heif_opener_and_encodes(self, monkeypatch):
+        # pi-heif is only in the procedure's packages, so a stand-in records the
+        # registration and PIL decodes a PNG in place of the HEIC bytes.
+        Image = pytest.importorskip("PIL.Image")
+        registered = []
+        monkeypatch.setitem(
+            sys.modules,
+            "pi_heif",
+            types.SimpleNamespace(register_heif_opener=lambda: registered.append(1)),
+        )
+        source = io.BytesIO()
+        Image.new("RGB", (40, 30)).save(source, format="PNG")
+        decoded = self._decode(proc.heic_to_jpeg(source.getvalue()))
+        assert registered == [1]
+        assert decoded.format == "JPEG" and decoded.size == (40, 30)
+
     def test_shrinks_until_the_jpeg_fits_the_byte_limit(self, monkeypatch):
         Image = pytest.importorskip("PIL.Image")
         monkeypatch.setattr(proc, "MAX_IMAGE_BYTES", 20_000)
