@@ -55,9 +55,6 @@ TABLE_NAME = "ALL_TYPE_TABLE_JDBC"
 
 
 pytestmark = [
-    pytest.mark.skip(
-        reason="Temporarily skipping all data source tests until the fix lands"
-    ),
     pytest.mark.skipif(
         "config.getoption('local_testing_mode', default=False)",
         reason="feature not available in local testing",
