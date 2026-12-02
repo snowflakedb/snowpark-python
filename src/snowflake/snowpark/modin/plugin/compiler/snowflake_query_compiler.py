@@ -163,6 +163,7 @@ from snowflake.snowpark.functions import (
     substring,
     sum as sum_,
     sum_distinct,
+    time_slice,
     timestamp_ntz_from_parts,
     to_date,
     to_time,
@@ -22824,12 +22825,8 @@ class SnowflakeQueryCompiler(BaseQueryCompiler):
             return_type = None
 
             def ceil_func(column: SnowparkColumn) -> SnowparkColumn:
-                floor_column = builtin("time_slice")(
-                    column, slice_length, slice_unit, "START"
-                )
-                ceil_column = builtin("time_slice")(
-                    column, slice_length, slice_unit, "END"
-                )
+                floor_column = time_slice(column, slice_length, slice_unit, "START")
+                ceil_column = time_slice(column, slice_length, slice_unit, "END")
                 return iff(column.equal_null(floor_column), column, ceil_column)
 
         else:  # timedelta type
@@ -22976,12 +22973,8 @@ class SnowflakeQueryCompiler(BaseQueryCompiler):
                 # To do so, we must divide the number of epoch seconds in it over the number
                 # of epoch seconds in one slice. This way, we can get the number of slices.
 
-                floor_column = builtin("time_slice")(
-                    column, slice_length, slice_unit, "START"
-                )
-                ceil_column = builtin("time_slice")(
-                    column, slice_length, slice_unit, "END"
-                )
+                floor_column = time_slice(column, slice_length, slice_unit, "START")
+                ceil_column = time_slice(column, slice_length, slice_unit, "END")
 
                 floor_epoch_seconds_column = builtin("extract")(
                     "epoch_second", floor_column
@@ -23010,7 +23003,7 @@ class SnowflakeQueryCompiler(BaseQueryCompiler):
                 base_plus_half_slice_column = dateadd(
                     slice_unit, pandas_lit(half_slice_length), column
                 )
-                round_column_if_not_half_point = builtin("time_slice")(
+                round_column_if_not_half_point = time_slice(
                     base_plus_half_slice_column, slice_length, slice_unit, "START"
                 )
 
@@ -23120,7 +23113,7 @@ class SnowflakeQueryCompiler(BaseQueryCompiler):
             return_type = None
 
             def floor_func(column: SnowparkColumn) -> SnowparkColumn:
-                return builtin("time_slice")(column, slice_length, slice_unit)
+                return time_slice(column, slice_length, slice_unit)
 
         else:  # timedelta type
             nanos = timedelta_freq_to_nanos(freq)

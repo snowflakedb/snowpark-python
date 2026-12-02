@@ -196,6 +196,7 @@ Functions
     dayname
     dayofmonth
     dayofweek
+    dayofweekiso
     dayofyear
     decode
     decompress_binary
@@ -323,6 +324,7 @@ Functions
     kurtosis
     lag
     last_day
+    last_successful_scheduled_time
     last_query_id
     last_transaction
     last_value
@@ -406,6 +408,7 @@ Functions
     radians
     randn
     random
+    randstr
     rank
     regexp_count
     regexp_extract
@@ -544,6 +547,7 @@ Functions
     tan
     tanh
     time_from_parts
+    time_slice
     timestamp_from_parts
     timestamp_ltz_from_parts
     timestamp_ntz_from_parts
@@ -602,6 +606,8 @@ Functions
     vector_inner_product
     vector_l2_distance
     weekofyear
+    week
+    weekiso
     width_bucket
     when
     when_matched
@@ -618,4 +624,7 @@ Functions
     xpath_short
     xpath_string
     year
+    yearofweek
+    yearofweekiso
     zeroifnull
+    zipf

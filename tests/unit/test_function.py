@@ -8,6 +8,10 @@ from typing import Union
 import pytest
 
 from snowflake.snowpark import Column
+from snowflake.snowpark._internal.analyzer.expression import FunctionExpression
+from snowflake.snowpark._internal.analyzer.select_statement import (
+    has_data_generator_exp,
+)
 from snowflake.snowpark._internal.analyzer.table_function import (
     NamedArgumentsTableFunction,
     PosArgumentsTableFunction,
@@ -21,13 +25,24 @@ from snowflake.snowpark.functions import (
     corr,
     covar_pop,
     covar_samp,
+    dayofweekiso,
     get_ignore_case,
     get_path,
+    last_successful_scheduled_time,
     lit,
     object_keys,
+    random,
+    randstr,
+    scheduled_time,
     sha2,
+    time_slice,
     typeof,
+    week,
+    weekiso,
     xmlget,
+    yearofweek,
+    yearofweekiso,
+    zipf,
 )
 from snowflake.snowpark.table_function import _create_table_function_expression
 from snowflake.snowpark.functions import (
@@ -473,3 +488,74 @@ def test_ai_extract_scores_and_config_named_arg_sql():
     assert "scale_factor" in sql
     assert sql.index("<input>") < sql.index("scores =>")
     assert sql.index("<input>") < sql.index("config =>")
+
+
+@pytest.mark.parametrize(
+    "func, sql_name",
+    [
+        (dayofweekiso, "dayofweekiso"),
+        (week, "week"),
+        (weekiso, "weekiso"),
+        (yearofweek, "yearofweek"),
+        (yearofweekiso, "yearofweekiso"),
+    ],
+)
+def test_week_part_functions(func, sql_name):
+    expr = func("a")._expression
+    assert isinstance(expr, FunctionExpression)
+    assert expr.name == sql_name
+    assert len(expr.children) == 1
+
+
+@pytest.mark.parametrize("start_or_end", ["START", "END", "start", "end"])
+def test_time_slice_args(start_or_end):
+    expr = time_slice("a", 2, "HOUR", start_or_end)._expression
+    assert isinstance(expr, FunctionExpression)
+    assert expr.name == "time_slice"
+    assert [c.value for c in expr.children[1:]] == [2, "HOUR", start_or_end]
+
+
+def test_time_slice_defaults():
+    expr = time_slice("a", 1)._expression
+    assert [c.value for c in expr.children[1:]] == [1, "DAY", "START"]
+
+
+def test_time_slice_negative():
+    with pytest.raises(ValueError, match="date_or_time_part must be a string"):
+        time_slice("a", 1, 1)
+    with pytest.raises(ValueError, match="start_or_end must be either"):
+        time_slice("a", 1, "DAY", "MIDDLE")
+
+
+@pytest.mark.parametrize(
+    "column, sql_name",
+    [
+        (scheduled_time(), "snowflake.alert.scheduled_time"),
+        (
+            last_successful_scheduled_time(),
+            "snowflake.alert.last_successful_scheduled_time",
+        ),
+    ],
+)
+def test_alert_scheduled_time_functions(column, sql_name):
+    expr = column._expression
+    assert expr.name == sql_name
+    assert expr.children == []
+
+
+@pytest.mark.parametrize(
+    "column, sql_name",
+    [
+        (randstr(5, 1234), "randstr"),
+        (randstr("len", random()), "randstr"),
+        (zipf(1, 10, 1234), "zipf"),
+        (zipf(1.5, 10, random()), "zipf"),
+    ],
+)
+def test_randstr_zipf_are_data_generators(column, sql_name):
+    expr = column._expression
+    assert expr.name == sql_name
+    assert expr.is_data_generator
+    # The SQL simplifier must not flatten projections that contain these functions.
+    assert has_data_generator_exp([expr])
+    assert has_data_generator_exp([(column + lit(1))._expression])

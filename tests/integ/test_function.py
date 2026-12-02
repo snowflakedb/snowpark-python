@@ -182,6 +182,19 @@ from snowflake.snowpark.functions import (
 )
 import functools
 from snowflake.snowpark.functions import udf, vectorized
+from snowflake.snowpark.functions import (
+    date_part,
+    dayofweekiso,
+    last_successful_scheduled_time,
+    randstr,
+    scheduled_time,
+    time_slice,
+    week,
+    weekiso,
+    yearofweek,
+    yearofweekiso,
+    zipf,
+)
 from snowflake.snowpark.udf import UserDefinedFunction
 from snowflake.snowpark.types import (
     ArrayType,
@@ -3055,3 +3068,181 @@ def test_try_to_double_decfloat(session, local_testing_mode):
                 df.select(f("a", "9.99")).collect()
             with pytest.raises(NotImplementedError):
                 df.select(f("a", col("fmt"))).collect()
+
+
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="FEAT: week part functions not supported",
+)
+def test_week_part_functions(session):
+    # 2020-12-31 is a Thursday, 2021-01-01 is a Friday and 2021-01-03 is a Sunday.
+    df = session.create_dataframe(
+        [
+            [datetime.date(2020, 12, 31)],
+            [datetime.date(2021, 1, 1)],
+            [datetime.date(2021, 1, 3)],
+        ],
+        schema=["a"],
+    )
+    Utils.check_answer(
+        df.select(
+            weekiso("a"),
+            yearofweekiso("a"),
+            dayofweekiso("a"),
+        ),
+        [Row(53, 2020, 4), Row(53, 2020, 5), Row(53, 2020, 7)],
+    )
+    # week and yearofweek depend on WEEK_START / WEEK_OF_YEAR_POLICY, so compare them
+    # with the equivalent date_part calls instead of hard-coding values.
+    Utils.check_answer(
+        df.select(week("a"), yearofweek("a")),
+        df.select(date_part("week", "a"), date_part("yearofweek", "a")),
+    )
+
+
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="FEAT: time_slice function not supported",
+)
+@pytest.mark.parametrize(
+    "part, start, end",
+    [
+        (
+            "YEAR",
+            datetime.datetime(2020, 1, 1),
+            datetime.datetime(2022, 1, 1),
+        ),
+        (
+            "QUARTER",
+            datetime.datetime(2020, 1, 1),
+            datetime.datetime(2020, 7, 1),
+        ),
+        (
+            "MONTH",
+            datetime.datetime(2020, 5, 1),
+            datetime.datetime(2020, 7, 1),
+        ),
+        (
+            "WEEK",
+            None,
+            None,
+        ),
+        (
+            "DAY",
+            datetime.datetime(2020, 4, 30),
+            datetime.datetime(2020, 5, 2),
+        ),
+        (
+            "HOUR",
+            datetime.datetime(2020, 5, 1, 12),
+            datetime.datetime(2020, 5, 1, 14),
+        ),
+        (
+            "MINUTE",
+            datetime.datetime(2020, 5, 1, 13, 10),
+            datetime.datetime(2020, 5, 1, 13, 12),
+        ),
+        (
+            "SECOND",
+            datetime.datetime(2020, 5, 1, 13, 11, 20),
+            datetime.datetime(2020, 5, 1, 13, 11, 22),
+        ),
+    ],
+)
+def test_time_slice(session, part, start, end):
+    df = session.create_dataframe(
+        [[datetime.datetime(2020, 5, 1, 13, 11, 21)]], schema=["a"]
+    )
+    result = df.select(
+        time_slice("a", 2, part).alias("start"),
+        time_slice("a", 2, part, "END").alias("end"),
+        time_slice(col("a"), 2, part.lower(), "start").alias("start_lower"),
+    ).collect()[0]
+    if start is None:
+        # WEEK slices depend on the WEEK_START session parameter; just check the invariants.
+        assert result["START"] <= datetime.datetime(2020, 5, 1, 13, 11, 21)
+        assert result["END"] - result["START"] == datetime.timedelta(weeks=2)
+    else:
+        assert result["START"] == start
+        assert result["END"] == end
+    assert result["START_LOWER"] == result["START"]
+
+
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="FEAT: time_slice function not supported",
+)
+def test_time_slice_date(session):
+    df = session.create_dataframe([[datetime.date(2020, 5, 17)]], schema=["a"])
+    Utils.check_answer(
+        df.select(
+            time_slice("a", 1, "MONTH"),
+            time_slice("a", 1, "MONTH", "END"),
+            time_slice("a", 3),
+        ),
+        [
+            Row(
+                datetime.date(2020, 5, 1),
+                datetime.date(2020, 6, 1),
+                datetime.date(2020, 5, 17),
+            )
+        ],
+    )
+
+
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="FEAT: randstr and zipf functions not supported",
+)
+def test_randstr_zipf(session):
+    df = session.range(5)
+
+    # A constant generator returns the same value for every row.
+    rows = df.select(
+        randstr(5, 1234).alias("s"), zipf(1, 10, 1234).alias("z")
+    ).collect()
+    assert rows == [Row(S="E5tav", Z=4)] * 5
+
+    rows = df.select(
+        randstr(8, random()).alias("s"), zipf(1.5, 10, random()).alias("z")
+    ).collect()
+    for row in rows:
+        assert len(row["S"]) == 8
+        assert row["S"].isalnum()
+        assert 1 <= row["Z"] <= 10
+
+    # length can be a column
+    rows = df.select(randstr(col("id"), 1).alias("s")).sort("id").collect()
+    assert [len(row["S"]) for row in rows] == [0, 1, 2, 3, 4]
+
+
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="FEAT: randstr and zipf functions not supported",
+)
+@pytest.mark.parametrize(
+    "gen_func",
+    [
+        lambda: randstr(10, builtin("random")()),
+        lambda: zipf(1, 1000000, builtin("random")()),
+    ],
+)
+def test_randstr_zipf_not_flattened(session, gen_func):
+    # Selecting the generated column twice from a subquery must yield the same value,
+    # i.e. the simplifier must not inline the data generator into the outer projection.
+    # A true zero-arg random() is used, so that two inlined copies would differ.
+    df = session.range(10).select(gen_func().alias("g"))
+    df2 = df.select(col("g").alias("g1"), col("g").alias("g2"))
+    for row in df2.collect():
+        assert row["G1"] == row["G2"]
+
+
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="alert functions are not supported in local testing mode",
+)
+@pytest.mark.parametrize("func", [scheduled_time, last_successful_scheduled_time])
+def test_alert_scheduled_time_outside_alert(session, func):
+    # These functions can only be called from within an alert.
+    with pytest.raises(SnowparkSQLException):
+        session.range(1).select(func()).collect()
