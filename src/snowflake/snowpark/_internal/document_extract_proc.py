@@ -255,8 +255,46 @@ SUPPORTED_FILE_EXTENSIONS = frozenset(
         ".png",
         ".gif",
         ".webp",
+        ".heic",
+        ".heif",
     }
 )
+
+# AI_COMPLETE and AI_PARSE_DOCUMENT reject HEIC/HEIF images ("unsupported file format"),
+# which phones save photos as by default, so each is converted to a JPEG on the work
+# stage and the JPEG is sent instead (see ``heic_to_jpeg``). The JPEG stays under Claude's
+# image limits (3.75 MB and 8000x8000 pixels), with headroom.
+HEIC_EXTENSIONS = frozenset({".heic", ".heif"})
+MAX_IMAGE_BYTES = 3_500_000
+MAX_IMAGE_SIDE = 8000
+
+
+def encode_jpeg(image: Any) -> bytes:
+    """``image`` (a PIL image) as JPEG bytes: turned upright by its EXIF orientation,
+    shrunk to at most ``MAX_IMAGE_SIDE`` pixels on its longer side, then shrunk further
+    until the JPEG is at most ``MAX_IMAGE_BYTES``."""
+    from PIL import ImageOps
+
+    image = ImageOps.exif_transpose(image).convert("RGB")
+    if max(image.size) > MAX_IMAGE_SIDE:
+        image.thumbnail((MAX_IMAGE_SIDE, MAX_IMAGE_SIDE))
+    while True:
+        buffer = io.BytesIO()
+        image.save(buffer, format="JPEG", quality=90)
+        if buffer.tell() <= MAX_IMAGE_BYTES or min(image.size) <= 1:
+            return buffer.getvalue()
+        width, height = image.size
+        image = image.resize((max(width * 4 // 5, 1), max(height * 4 // 5, 1)))
+
+
+def heic_to_jpeg(content: bytes) -> bytes:
+    """The HEIC/HEIF image ``content`` converted to JPEG bytes (see ``encode_jpeg``)."""
+    import pi_heif
+    from PIL import Image
+
+    pi_heif.register_heif_opener()
+    return encode_jpeg(Image.open(io.BytesIO(content)))
+
 
 # Every file is read whole into the procedure's memory before it is cut into parts, so a
 # file larger than this (by the size LIST reports) is not read: it gets its own error
@@ -1314,7 +1352,9 @@ class FileState:
     free its bytes; ``splittable`` still says whether it was a PDF. ``failed`` marks a
     file whose bytes could not be read at all: it has its error, no tasks, and still
     gets an output row. ``usage`` sums the token counts of every call made for the file,
-    planning calls and calls sent again included (``add_usage``)."""
+    planning calls and calls sent again included (``add_usage``). ``send_path`` is the
+    staged copy sent to the model in place of ``path``, for a HEIC image converted to
+    JPEG; the output row still names ``path``."""
 
     path: str
     reader: Any
@@ -1326,6 +1366,7 @@ class FileState:
     errors: List[str] = field(default_factory=list)
     failed: bool = False
     usage: Dict[str, int] = field(default_factory=dict)
+    send_path: Optional[str] = None
     splittable: bool = field(init=False)
 
     def __post_init__(self) -> None:
@@ -1490,10 +1531,12 @@ class DocumentExtraction:
         self, name: str, max_calls_per_file: int, listed_size: Optional[int] = None
     ) -> FileState:
         """Read one staged file and parse it as a PDF when possible; a file that is not a
-        readable PDF becomes a one-page, unsplittable ``FileState``. A file that cannot
-        be read at all, whose ``listed_size`` is over ``MAX_FILE_READ_BYTES`` (it is then
-        not read), or that is a PDF with no pages becomes a ``failed`` one carrying the
-        error, so it affects only its own output row."""
+        readable PDF becomes a one-page, unsplittable ``FileState``, and a HEIC image is
+        converted to a staged JPEG that is sent in its place (``send_path``). A file that
+        cannot be read at all, whose ``listed_size`` is over ``MAX_FILE_READ_BYTES`` (it
+        is then not read), a HEIC image that cannot be converted, or a PDF with no pages
+        becomes a ``failed`` one carrying the error, so it affects only its own output
+        row."""
         from pypdf import PdfReader
 
         if listed_size is not None and listed_size > MAX_FILE_READ_BYTES:
@@ -1519,6 +1562,8 @@ class DocumentExtraction:
             return FileState.failed_with(
                 name, 0, max_calls_per_file, f"could not read file: {exc}"
             )
+        if extension in HEIC_EXTENSIONS:
+            return self.load_heic(name, content, max_calls_per_file)
         try:
             reader = PdfReader(io.BytesIO(content))
             pages = len(reader.pages)
@@ -1529,6 +1574,42 @@ class DocumentExtraction:
                 name, len(content), max_calls_per_file, "the PDF has no pages"
             )
         return FileState(name, reader, pages, len(content), max_calls_per_file)
+
+    def load_heic(
+        self, name: str, content: bytes, max_calls_per_file: int
+    ) -> FileState:
+        """The HEIC image ``name`` (its bytes ``content``) as a one-page ``FileState``
+        whose JPEG conversion is staged on the work stage, next to the page-range parts,
+        and sent in its place; a ``failed`` one when it cannot be converted or staged."""
+        try:
+            jpeg = heic_to_jpeg(content)
+        except Exception as exc:
+            return FileState.failed_with(
+                name,
+                len(content),
+                max_calls_per_file,
+                f"could not convert the HEIC image to JPEG: {exc}",
+            )
+        target = self.work_path(name, os.path.splitext(name)[1].lstrip(".") + ".jpg")
+        try:
+            self.session.file.put_stream(
+                io.BytesIO(jpeg), target, auto_compress=False, overwrite=True
+            )
+        except Exception as exc:
+            return FileState.failed_with(
+                name,
+                len(content),
+                max_calls_per_file,
+                f"could not stage the converted JPEG: {exc}",
+            )
+        return FileState(name, None, 1, len(jpeg), max_calls_per_file, send_path=target)
+
+    def work_path(self, name: str, suffix: str) -> str:
+        """Where a staged copy of the file ``name`` goes on the work stage:
+        ``document_parts/<md5 of name>/<stem>_<suffix>``."""
+        stem = os.path.splitext(os.path.basename(name))[0]
+        digest = hashlib.md5(name.encode()).hexdigest()[:12]
+        return f"{self.work_stage}/document_parts/{digest}/{stem}_{suffix}"
 
     def list_files(self, path: str) -> List[Tuple[str, Optional[int]]]:
         """Every file under ``path`` as ``(stage reference, listed size)``. Listing the
@@ -1592,7 +1673,7 @@ class DocumentExtraction:
             start == 1 and end == file.pages and file.size <= MAX_FILE_BYTES
         ):
             self.sent_bytes[(id(file), start, end)] = file.size
-            return file.path
+            return file.send_path or file.path
         writer = PdfWriter()
         for index in range(max(start - 2, 0), end):
             writer.add_page(file.reader.pages[index])
@@ -1602,9 +1683,7 @@ class DocumentExtraction:
             return None
         self.sent_bytes[(id(file), start, end)] = buffer.tell()
         buffer.seek(0)
-        stem = os.path.splitext(os.path.basename(file.path))[0]
-        digest = hashlib.md5(file.path.encode()).hexdigest()[:12]
-        target = f"{self.work_stage}/document_parts/{digest}/{stem}_p{start}_{end}.pdf"
+        target = self.work_path(file.path, f"p{start}_{end}.pdf")
         self.session.file.put_stream(
             buffer, target, auto_compress=False, overwrite=True
         )

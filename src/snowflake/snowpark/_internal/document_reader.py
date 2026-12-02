@@ -865,7 +865,8 @@ def register_extract_proc(session: "Session") -> str:
             BooleanType(),  # external_stages: name an external stage's files by its URL
         ],
         name=name,
-        packages=["snowflake-snowpark-python", "pypdf"],
+        # pillow and pi-heif convert HEIC images, which AI_COMPLETE rejects, to JPEG.
+        packages=["snowflake-snowpark-python", "pypdf", "pillow", "pi-heif"],
         if_not_exists=True,
         # Caller's rights: the proc reads the caller's stages and writes page parts to
         # the caller's session stage.
