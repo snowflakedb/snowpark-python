@@ -85,7 +85,12 @@ DF_GEN2_WITH_LOC_PATTERN = (
 
 
 def check_df_debug_lineage(expected_lineage, exc_info, total_length):
-    assert str(exc_info.value).count("--- Additional Debug Information ---") == 1
+    assert (
+        str(exc_info.value).count(
+            "Trace of the most recent dataframe operations associated with the error"
+        )
+        == 1
+    )
 
     assert (
         re.search(
@@ -328,7 +333,12 @@ def test_lineage_trace_for_missing_table_error_raised_during_construction(sessio
     with pytest.raises(SnowparkSQLException) as exc_info:
         session.table("NON_EXISTENT_TABLE_FOR_TRACE").select("A")
 
-    assert str(exc_info.value).count("--- Additional Debug Information ---") == 1
+    assert (
+        str(exc_info.value).count(
+            "Trace of the most recent dataframe operations associated with the error"
+        )
+        == 1
+    )
     assert (
         "Trace of the most recent dataframe operations associated with the error"
         in str(exc_info.value)
