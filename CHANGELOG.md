@@ -20,6 +20,7 @@
 - Fixed schema-inference SQL error attribution to use schema-query coordinates and preserve independent diagnostic context when a context builder fails.
 - Fixed a bug where SQL error tracing, enabled with `snowflake.snowpark.context.configure_development_features(enable_trace_sql_errors_to_dataframe=True)` (Experimental), changed shared plan provenance during final-query and pre-query lookups, causing later lookups to inherit another parent's source locations.
 - Fixed SQL error tracing, enabled with `context.configure_development_features(enable_trace_sql_errors_to_dataframe=True)` (Experimental), attributing a missing-object error to the final DataFrame operation instead of the `Session.table` call that referenced the missing object.
+- Fixed DataFrame tracing, enabled with `context.configure_development_features(enable_dataframe_trace_on_error=True)` (Experimental), reporting internal Modin locations instead of user code as the source of DataFrames converted from Snowpark pandas.
 
 ## 1.60.0 (2026-12-09)
 
