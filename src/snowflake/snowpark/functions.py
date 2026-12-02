@@ -2996,6 +2996,151 @@ def strtok_to_array(
 
 
 @publicapi
+def strtok_split_to_table(
+    string: ColumnOrName,
+    delimiters: Optional[ColumnOrName] = None,
+    _emit_ast: bool = True,
+) -> "snowflake.snowpark.table_function.TableFunctionCall":
+    """
+    Table function that tokenizes the given string using the given set of single-character
+    delimiters and returns one row per token. The output columns are ``SEQ`` (the input row
+    number), ``INDEX`` (the 1-based position of the token) and ``VALUE`` (the token).
+
+    Unlike ``split_to_table``, no rows are returned for an empty string, a NULL string or a
+    string that contains only delimiters. If ``delimiters`` is omitted, a single space is used.
+
+    Args:
+        string: The column (or column name) holding the string to tokenize.
+        delimiters: The column (or column name) holding the set of delimiter characters.
+            Use :func:`lit` to pass a constant.
+
+    Example::
+        >>> df = session.create_dataframe([[1, "a,b;c"], [2, "d"]], schema=["id", "text"])
+        >>> df.select("id", strtok_split_to_table("text", lit(",;"))).select("id", "index", "value").sort("id", "index").collect()
+        [Row(ID=1, INDEX=1, VALUE='a'), Row(ID=1, INDEX=2, VALUE='b'), Row(ID=1, INDEX=3, VALUE='c'), Row(ID=2, INDEX=1, VALUE='d')]
+    """
+    ast = None
+    if _emit_ast:
+        ast = build_function_expr(
+            "strtok_split_to_table",
+            [string] + ([delimiters] if delimiters is not None else []),
+        )
+
+    args = [_to_col_if_str(string, "strtok_split_to_table")]
+    if delimiters is not None:
+        args.append(_to_col_if_str(delimiters, "strtok_split_to_table"))
+    func_call = snowflake.snowpark.table_function.TableFunctionCall(
+        "strtok_split_to_table", *args, _ast=ast, _emit_ast=_emit_ast
+    )
+    func_call._set_api_call_source("functions.strtok_split_to_table")
+    return func_call
+
+
+@publicapi
+def format_string_template(
+    template: ColumnOrLiteralStr,
+    *values: ColumnOrLiteral,
+    _emit_ast: bool = True,
+) -> Column:
+    """
+    Formats a string by substituting each ``{}`` placeholder in the template with the corresponding
+    value, in order. A placeholder may carry a format specification, for example ``{:.2f}``.
+    The locale flag ``{:L}`` is not supported. An error is raised if the number of placeholders
+    does not match the number of values.
+
+    Args:
+        template: The template string. A ``str`` is interpreted as a literal value, not a column name.
+        values: The values to substitute. A ``str`` is interpreted as a literal value; pass a
+            :class:`~snowflake.snowpark.Column` (e.g. ``col("name")``) to refer to a column.
+
+    Example::
+        >>> df = session.create_dataframe([["Widget", 19.99, 100], ["Gadget", 49.95, 50]], schema=["name", "price", "qty"])
+        >>> df.select(format_string_template("{} costs ${:.2f} ({} in stock)", col("name"), col("price"), col("qty")).alias("info")).collect()
+        [Row(INFO='Widget costs $19.99 (100 in stock)'), Row(INFO='Gadget costs $49.95 (50 in stock)')]
+    """
+    t = _to_col_if_lit(template, "format_string_template")
+    return _call_function("format_string_template", t, *values, _emit_ast=_emit_ast)
+
+
+@publicapi
+def search(
+    search_data: Union[ColumnOrName, List[ColumnOrName]],
+    search_string: str,
+    analyzer: Optional[str] = None,
+    search_mode: Optional[str] = None,
+    _emit_ast: bool = True,
+) -> Column:
+    """
+    Performs a full-text search of the given string columns (and the string values inside
+    VARIANT, ARRAY and OBJECT columns). Returns a boolean column that is true if the search
+    string matches. Matching is case-insensitive unless the ``NO_OP_ANALYZER`` is used.
+
+    Args:
+        search_data: A column (or column name), a list of columns / column names to search,
+            or ``"*"`` to search all supported columns.
+        search_string: The literal text to search for. It is tokenized by the analyzer.
+        analyzer: The analyzer used to tokenize: ``"DEFAULT_ANALYZER"`` (default),
+            ``"UNICODE_ANALYZER"`` or ``"NO_OP_ANALYZER"``.
+        search_mode: How the tokens must match: ``"OR"`` (default; any token),
+            ``"AND"`` (all tokens), ``"PHRASE"`` (all tokens, adjacent and in order) or
+            ``"EXACT"`` (like ``"PHRASE"``, with delimiters matching exactly).
+
+    Examples::
+        >>> df = session.create_dataframe(
+        ...     [[1, "the king and queen", "castle"], [2, "the king", "queen of hearts"], [3, "a knight", "horse"]],
+        ...     schema=["id", "a", "b"],
+        ... )
+        >>> df.filter(search("a", "KING")).sort("id").select("id").collect()
+        [Row(ID=1), Row(ID=2)]
+        >>> df.filter(search("a", "king queen", search_mode="AND")).select("id").collect()
+        [Row(ID=1)]
+        >>> df.filter(search(["a", "b"], "queen", search_mode="OR")).sort("id").select("id").collect()
+        [Row(ID=1), Row(ID=2)]
+        >>> df.filter(search("a", "the king", search_mode="PHRASE")).sort("id").select("id").collect()
+        [Row(ID=1), Row(ID=2)]
+        >>> df.filter(search("b", "horse", analyzer="NO_OP_ANALYZER")).select("id").collect()
+        [Row(ID=3)]
+    """
+    ast = None
+    if _emit_ast:
+        ast_args = [search_data, search_string]
+        if analyzer is not None or search_mode is not None:
+            ast_args.append(analyzer)
+        if search_mode is not None:
+            ast_args.append(search_mode)
+        ast = build_function_expr("search", ast_args)
+
+    if isinstance(search_data, (list, tuple)):
+        if not search_data:
+            raise ValueError("search_data must contain at least one column.")
+        cols = [_to_col_if_str(c, "search") for c in search_data]
+        data = (
+            cols[0]
+            if len(cols) == 1
+            else Column(
+                MultipleExpression([c._expression for c in cols]), _emit_ast=False
+            )
+        )
+    else:
+        data = _to_col_if_str(search_data, "search")
+    args = [data, lit(search_string, _emit_ast=False)]
+    if analyzer is not None:
+        args.append(
+            sql_expr(
+                f"ANALYZER => {_python_obj_to_sql_literal(analyzer)}", _emit_ast=False
+            )
+        )
+    if search_mode is not None:
+        args.append(
+            sql_expr(
+                f"SEARCH_MODE => {_python_obj_to_sql_literal(search_mode)}",
+                _emit_ast=False,
+            )
+        )
+    return _call_function("search", *args, _ast=ast, _emit_ast=_emit_ast)
+
+
+@publicapi
 def struct(*cols: ColumnOrName, _emit_ast: bool = True) -> Column:
     """
     Returns an OBJECT constructed with the given columns.

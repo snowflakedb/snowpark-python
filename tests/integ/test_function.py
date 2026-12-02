@@ -18,6 +18,7 @@ from snowflake.snowpark.functions import (
     _concat_ws_ignore_nulls,
     abs,
     array_agg,
+    format_string_template,
     array_append,
     array_cat,
     array_compact,
@@ -128,6 +129,7 @@ from snowflake.snowpark.functions import (
     regexp_extract,
     regexp_replace,
     reverse,
+    search,
     sequence,
     size,
     snowflake_cortex_sentiment,
@@ -136,6 +138,7 @@ from snowflake.snowpark.functions import (
     sqrt,
     startswith,
     strip_null_value,
+    strtok_split_to_table,
     strtok_to_array,
     struct,
     substring,
@@ -774,6 +777,154 @@ def test_strtok_to_array(session):
     df = session.createDataFrame(data, ["value"])
     res = json.loads(df.select(strtok_to_array("VALUE", lit("."))).collect()[0][0])
     assert res[0] == "a" and res[1] == "b" and res[2] == "c"
+
+
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="FEAT: ilike / like any / like all not supported in local testing",
+)
+def test_column_ilike_like_any_all(session):
+    df = session.create_dataframe(
+        [["Jane Doe"], ["JANE SMITH"], ["John Doe"], ["50% off"], [None]],
+        schema=["name"],
+    )
+
+    def names(c):
+        return sorted(r[0] for r in df.filter(c).collect())
+
+    assert names(col("name").ilike("jane%")) == ["JANE SMITH", "Jane Doe"]
+    assert names(~col("name").ilike("jane%")) == ["50% off", "John Doe"]
+    # escape characters
+    assert names(col("name").ilike("50!% OFF", escape="!")) == ["50% off"]
+    assert names(col("name").ilike("50_% OFF")) == ["50% off"]
+    assert names(col("name").ilike("50!_% OFF", escape="!")) == []
+    # pattern as a column
+    df_pat = session.create_dataframe([["abc", "A%"], ["abc", "B%"]], schema=["s", "p"])
+    assert [r[0] for r in df_pat.filter(col("s").ilike(col("p"))).collect()] == ["abc"]
+
+    assert names(col("name").like_any("Jane%", "%Smith")) == ["Jane Doe"]
+    assert names(col("name").ilike_any("jane%", "%SMITH")) == ["JANE SMITH", "Jane Doe"]
+    assert names(~col("name").ilike_any("jane%", "%SMITH")) == ["50% off", "John Doe"]
+    assert names(col("name").like_all("%Doe", "J%")) == ["Jane Doe", "John Doe"]
+    assert names(col("name").like_all("%Doe", "Jane%")) == ["Jane Doe"]
+    assert names(~col("name").like_all("%Doe", "Jane%")) == [
+        "50% off",
+        "JANE SMITH",
+        "John Doe",
+    ]
+    assert names(col("name").like_any("50!%%", escape="!")) == ["50% off"]
+    assert names(col("name").like_any(["Jane%", "John%"])) == [
+        "Jane Doe",
+        "John Doe",
+    ]
+
+
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="FEAT: search function not supported in local testing",
+)
+def test_search(session):
+    df = session.create_dataframe(
+        [
+            [1, "the king and queen", "castle"],
+            [2, "the king", "queen of hearts"],
+            [3, "a knight", "Horse"],
+        ],
+        schema=["id", "a", "b"],
+    )
+
+    def ids(c):
+        return [r[0] for r in df.filter(c).sort("id").select("id").collect()]
+
+    assert ids(search("a", "KING")) == [1, 2]
+    assert ids(search("a", "king queen")) == [1, 2]
+    assert ids(search("a", "king queen", search_mode="AND")) == [1]
+    assert ids(search("a", "king the", search_mode="PHRASE")) == []
+    assert ids(search("a", "the king", search_mode="PHRASE")) == [1, 2]
+    assert ids(search("a", "the king", search_mode="EXACT")) == [1, 2]
+    # column list
+    assert ids(search(["a", "b"], "queen")) == [1, 2]
+    assert ids(search([col("a"), "b"], "queen castle", search_mode="AND")) == [1]
+    assert ids(search([col("a"), "b"], "king hearts", search_mode="AND")) == [2]
+    # wildcard
+    assert ids(search("*", "knight")) == [3]
+    # analyzers
+    assert ids(search("b", "horse")) == [3]
+    assert ids(search("b", "horse", analyzer="NO_OP_ANALYZER")) == []
+    assert ids(search("b", "Horse", analyzer="NO_OP_ANALYZER")) == [3]
+    assert ids(search("b", "horse", analyzer="UNICODE_ANALYZER")) == [3]
+    # negation
+    assert ids(~search("a", "king")) == [3]
+
+
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="FEAT: format_string_template function not supported in local testing",
+)
+def test_format_string_template(session):
+    df = session.create_dataframe(
+        [["Widget", 19.99, 100], ["Gadget", 49.95, 50]],
+        schema=["name", "price", "qty"],
+    )
+    res = df.select(
+        format_string_template(
+            "{} costs ${:.2f} ({} in stock)", col("name"), col("price"), col("qty")
+        )
+    ).collect()
+    assert [r[0] for r in res] == [
+        "Widget costs $19.99 (100 in stock)",
+        "Gadget costs $49.95 (50 in stock)",
+    ]
+    # literal values
+    assert (
+        session.range(1)
+        .select(format_string_template("Hello, {}!", "World"))
+        .collect()[0][0]
+        == "Hello, World!"
+    )
+    # placeholder / value count mismatch
+    with pytest.raises(SnowparkSQLException):
+        session.range(1).select(format_string_template("{} {}", "a")).collect()
+
+
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="FEAT: strtok_split_to_table function not supported in local testing",
+)
+def test_strtok_split_to_table(session):
+    df = session.create_dataframe(
+        [[1, "a,b;c", ",;"], [2, "x y", " "], [3, "", ","], [4, None, ","]],
+        schema=["id", "text", "delim"],
+    )
+    res = (
+        df.select("id", strtok_split_to_table("text", "delim"))
+        .select("id", "index", "value")
+        .sort("id", "index")
+        .collect()
+    )
+    assert [tuple(r) for r in res] == [
+        (1, 1, "a"),
+        (1, 2, "b"),
+        (1, 3, "c"),
+        (2, 1, "x"),
+        (2, 2, "y"),
+    ]
+    # default delimiter (a single space) and constant delimiters
+    assert [
+        r[0]
+        for r in session.create_dataframe([["a b"]], schema=["t"])
+        .select(strtok_split_to_table("t"))
+        .sort("index")
+        .select("value")
+        .collect()
+    ] == ["a", "b"]
+    assert [
+        r[0]
+        for r in session.table_function(strtok_split_to_table(lit("p-q.r"), lit("-.")))
+        .sort("index")
+        .select("value")
+        .collect()
+    ] == ["p", "q", "r"]
 
 
 @pytest.mark.parametrize("use_col", [True, False])
