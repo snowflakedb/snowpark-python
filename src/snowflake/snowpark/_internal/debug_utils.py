@@ -641,6 +641,22 @@ def _get_clause_trace_node(
     return owner
 
 
+def get_sql_error_coordinates(error_msg: str) -> Optional[Tuple[int, int]]:
+    """Return the first compilation-error location as (zero-based line, position).
+
+    Both semantic and syntax errors report a one-based line and zero-based position.
+    Share this grammar with the dispatcher so errors with coordinates are not sent
+    through line-less diagnostics.
+    """
+    match = re.search(
+        r"SQL compilation error:\s*(?:syntax )?error line (\d+) at position (\d+)\b",
+        error_msg,
+    )
+    if match is None or int(match.group(1)) < 1:
+        return None
+    return int(match.group(1)) - 1, int(match.group(2))
+
+
 def get_python_source_from_sql_error(
     top_plan: "SnowflakePlan", error_msg: str, executed_sql: Optional[str] = None
 ) -> str:
@@ -662,17 +678,12 @@ def get_python_source_from_sql_error(
     Returns:
         Error message with the affected Python lines numbers if found, otherwise an empty string.
     """
-    sql_compilation_error_regex = re.compile(
-        r""".*SQL compilation error:\s*error line (\d+) at position (\d+).*""",
-    )
-    match = sql_compilation_error_regex.match(error_msg)
-    if not match:
+    coordinates = get_sql_error_coordinates(error_msg)
+    if coordinates is None:
         return ""
 
-    sql_line_number = int(match.group(1)) - 1
-    resolved = _resolve_error_line(
-        top_plan, sql_line_number, int(match.group(2)), executed_sql
-    )
+    sql_line_number, position = coordinates
+    resolved = _resolve_error_line(top_plan, sql_line_number, position, executed_sql)
     if resolved is None:
         return ""
     plan_root, line_number = resolved
@@ -699,7 +710,7 @@ def get_python_source_from_sql_error(
         if sql_line_number < len(executed_lines):
             clause_node = _get_clause_trace_node(
                 plan,
-                int(match.group(2)),
+                position,
                 executed_lines[sql_line_number],
                 sql_line_number
                 if _same_query(executed_sql.strip(), plan.queries[-1].sql)

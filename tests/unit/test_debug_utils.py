@@ -824,6 +824,109 @@ def _plan(trace_nodes, children=(), sql="SELECT 1", schema_query=None):
     )
 
 
+@pytest.mark.parametrize(
+    "message, expected",
+    [
+        ("SQL compilation error: error line 2 at position 0", (1, 0)),
+        (
+            "001003 (42000): SQL compilation error:\n"
+            "syntax error line 11 at position 8 unexpected '('.",
+            (10, 8),
+        ),
+        (
+            "SQL compilation error: syntax error line 1 at position 10 "
+            "unexpected '<EOF>'.\nsyntax error line 2 at position 0 unexpected ')'.",
+            (0, 10),
+        ),
+        ("SQL compilation error: invalid argument types", None),
+        ("syntax error line 1 at position 0", None),
+        ("SQL execution error: error line 1 at position 0", None),
+        ("SQL compilation error: error line x at position 0", None),
+        ("SQL compilation error: error line 0 at position 0", None),
+        ("SQL compilation error: error line 1 at position -1", None),
+    ],
+)
+def test_get_sql_error_coordinates(message, expected):
+    assert debug_utils.get_sql_error_coordinates(message) == expected
+
+
+@pytest.mark.parametrize("error_kind", ["error", "syntax error"])
+@pytest.mark.parametrize("position", [0, 8, 10])
+def test_sql_error_coordinates_map_source(error_kind, position):
+    sql = "SELECT 1 +"
+    plan = _plan([_trace_node(42)], sql=sql)
+    message = (
+        f"001003 (42000): SQL compilation error:\n"
+        f"{error_kind} line 1 at position {position} unexpected '<EOF>'."
+    )
+    with mock.patch(
+        "snowflake.snowpark._internal.utils.get_plan_from_line_numbers",
+        return_value=plan,
+    ) as lookup:
+        assert get_python_source_from_sql_error(plan, message, sql) == (
+            "\nSQL compilation error corresponds to Python source at f.py: line 42.\n"
+        )
+    lookup.assert_called_once_with(plan, 0)
+
+
+@pytest.mark.parametrize("tracing", [False, True])
+@pytest.mark.parametrize(
+    "detail, expected_code",
+    [
+        ("error line 1 at position 0\ninvalid argument types", "1304"),
+        ("syntax error line 1 at position 8 unexpected ')'.", "1304"),
+        ("syntax error line 1 at position 9 unexpected '<EOF>'.", "1304"),
+        ("syntax error line 1 at position 8 unexpected 'AS'.", "1301"),
+    ],
+)
+def test_sql_coordinate_dispatch_preserves_exception(
+    line_less_session, tracing, detail, expected_code
+):
+    from snowflake.connector.errors import ProgrammingError
+    from snowflake.snowpark._internal.analyzer import snowflake_plan
+    from snowflake.snowpark.exceptions import (
+        SnowparkSQLException,
+        SnowparkSQLUnexpectedAliasException,
+    )
+
+    session = line_less_session
+    session._debug.set(trace_sql_errors_to_dataframe=tracing)
+    sql = "SELECT 1 +"
+    plan = SnowflakePlan([Query(sql)], sql, session=session)
+    plan.df_trace_nodes = [_trace_node(42)]
+    original = ProgrammingError(
+        msg=f"SQL compilation error:\n{detail}",
+        errno=1003,
+        sqlstate="42000",
+        sfqid="syntax-query-id",
+    )
+    original.query = sql
+
+    @SnowflakePlan.Decorator.wrap_exception
+    def fail(plan):
+        raise original
+
+    with (
+        mock.patch.object(snowflake_plan, "get_line_less_error_context") as line_less,
+        pytest.raises(SnowparkSQLException) as exc,
+    ):
+        fail(plan)
+    line_less.assert_not_called()
+    assert exc.value.query == sql
+    assert exc.value.error_code == expected_code
+    assert ("f.py: line 42" in (exc.value.debug_context or "")) == tracing
+    if expected_code == "1301":
+        assert isinstance(exc.value, SnowparkSQLUnexpectedAliasException)
+        assert "You can only define aliases for the root Columns" in exc.value.message
+    else:
+        assert exc.value.conn_error is original
+        assert exc.value.message == original.msg
+        assert exc.value.raw_message == original.raw_msg
+        assert exc.value.sfqid == original.sfqid
+        assert exc.value.sql_error_code == original.errno
+    session._conn._cursor._describe_internal.assert_not_called()
+
+
 def test_get_own_trace_nodes_leaves_out_child_nodes():
     source, child_op, own_op = _trace_node(1), _trace_node(2), _trace_node(3)
     child = _plan([source, child_op])

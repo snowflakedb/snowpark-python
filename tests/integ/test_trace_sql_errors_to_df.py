@@ -70,6 +70,55 @@ def setup(request, session, monkeypatch):
         set_ast_state(AstFlagSource.TEST, original)
 
 
+@pytest.mark.parametrize("simplifier", [False, True])
+@pytest.mark.parametrize("cte", [False, True])
+@pytest.mark.parametrize("emit_ast", [False, True])
+@pytest.mark.parametrize("tracing", [False, True])
+@pytest.mark.parametrize("case", ["raw", "raw_multiline", "eof", "pivot"])
+def test_syntax_error_source_location(
+    session, multiline, simplifier, cte, emit_ast, tracing, case
+):
+    original_simplifier = session.sql_simplifier_enabled
+    original_cte = session._cte_optimization_enabled
+    session.sql_simplifier_enabled = simplifier
+    session._cte_optimization_enabled = cte
+    set_ast_state(AstFlagSource.TEST, emit_ast)
+    context.configure_development_features(enable_trace_sql_errors_to_dataframe=tracing)
+    try:
+        if case == "pivot":
+            source = session.create_dataframe([(1, "x")], schema=["b", "s"])
+            df = source.pivot("s", ["x", "z"]).agg(sum(col("b") + lit(5)))
+            line = Utils.get_current_line_number_sys() - 1
+        else:
+            sql = {
+                "raw": "select )",
+                "raw_multiline": "select 1\nfrom (\nselect )",
+                "eof": "select 1 +",
+            }[case]
+            df = session.sql(sql)
+            line = Utils.get_current_line_number_sys() - 1
+        with session.query_history(include_error=True) as history:
+            with pytest.raises(SnowparkSQLException) as ex:
+                df.collect()
+        assert "syntax error line" in ex.value.message
+        if case == "eof":
+            assert "<EOF>" in ex.value.message
+        assert ex.value.sfqid
+        assert any(
+            query.query_id == ex.value.sfqid and query.sql_text == ex.value.query
+            for query in history.queries
+        )
+        assert _mapped_lines(ex) == ([line] if tracing else [])
+        assert is_ast_enabled() == emit_ast
+    finally:
+        session.sql_simplifier_enabled = original_simplifier
+        session._cte_optimization_enabled = original_cte
+        set_ast_state(AstFlagSource.TEST, False)
+        context.configure_development_features(
+            enable_trace_sql_errors_to_dataframe=True
+        )
+
+
 def test_python_source_location_in_sql_error(session):
     df = session.create_dataframe([[1, 2], [3, 4]], schema=["a", "b"])
     df1 = df.select(col("a").alias("x"), col("b").alias("y"))

@@ -37,6 +37,7 @@ from snowflake.snowpark._internal.analyzer.table_function import (
 from snowflake.snowpark._internal.debug_utils import (
     get_df_transform_trace_message,
     get_python_source_from_sql_error,
+    get_sql_error_coordinates,
     get_existing_object_context,
     get_line_less_error_context,
     get_missing_object_context,
@@ -192,9 +193,8 @@ class SnowflakePlan(LogicalPlan):
                                 context._enable_trace_sql_errors_to_dataframe
                             )
                             if (
-                                "SQL compilation error:" in e.msg
-                                and "error line" in e.msg
-                                and trace_sql_errors
+                                trace_sql_errors
+                                and get_sql_error_coordinates(e.msg) is not None
                             ):
                                 if error_source_context := get_python_source_from_sql_error(
                                     top_plan, e.msg, query
