@@ -16,7 +16,11 @@ from ast import literal_eval
 
 if TYPE_CHECKING:
     from snowflake.snowpark._internal.analyzer.select_statement import SelectStatement
-    from snowflake.snowpark._internal.analyzer.snowflake_plan import SnowflakePlan
+    from snowflake.snowpark._internal.analyzer.snowflake_plan import (
+        PlanQueryType,
+        Query,
+        SnowflakePlan,
+    )
 
 UNKNOWN_FILE = "__UNKNOWN_FILE__"
 SNOWPARK_PYTHON_DATAFRAME_TRANSFORM_TRACE_LENGTH = (
@@ -256,6 +260,59 @@ def _extract_source_locations_from_plan(
 _PLACEHOLDER = re.compile(
     r'(?:"[^"]*"\.){0,2}temp_name_placeholder_[A-Za-z0-9]+|query_id_place_holder_[A-Za-z0-9]+'
 )
+
+
+def snapshot_async_plan(
+    top_plan: "SnowflakePlan",
+    execution_queries: Dict["PlanQueryType", List["Query"]],
+) -> "SnowflakePlan":
+    """Keep diagnostic plan metadata for one submission, without recompiling it.
+
+    Plan copy hooks rebuild SQL and its intervals. Copy their stored state instead,
+    preserving UUIDs, cached SQL, and clause provenance. Session/expressions/data
+    remain shared; the plan graph, queries, and diagnostic containers do not.
+    """
+    from snowflake.snowpark._internal.analyzer.snowflake_plan import (
+        CteSegment,
+        Query,
+        QueryLineInterval,
+        SnowflakePlan,
+    )
+    from snowflake.snowpark._internal.analyzer.snowflake_plan_node import LogicalPlan
+
+    memo = {}
+
+    def snapshot(value):
+        if id(value) in memo:
+            return memo[id(value)]
+        if isinstance(value, (LogicalPlan, Query, QueryLineInterval, CteSegment)):
+            result = object.__new__(type(value))
+            memo[id(value)] = result
+            result.__dict__ = {
+                key: item if key in ("rows", "data", "params") else snapshot(item)
+                for key, item in value.__dict__.items()
+                if key != "_last_execution_queries"
+            }
+            if isinstance(value, SnowflakePlan):
+                result._last_execution_queries = None
+            return result
+        if isinstance(value, list):
+            result = []
+            memo[id(value)] = result
+            result.extend(snapshot(item) for item in value)
+            return result
+        if isinstance(value, dict):
+            result = value.copy()
+            memo[id(value)] = result
+            result.update((key, snapshot(item)) for key, item in value.items())
+            return result
+        if isinstance(value, tuple):
+            return tuple(snapshot(item) for item in value)
+        return value
+
+    result = snapshot(top_plan)
+    result._last_execution_queries = snapshot(execution_queries)
+    return result
 
 
 def _same_query(executed: str, sql: str) -> bool:
