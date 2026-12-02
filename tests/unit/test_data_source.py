@@ -20,7 +20,13 @@ from snowflake.snowpark.context import (
     _PYPI_SHARED_REPOSITORY,
 )
 from snowflake.snowpark.exceptions import SnowparkClientException
-from snowflake.snowpark.types import StructType, StructField, StringType
+from snowflake.snowpark.types import (
+    DecimalType,
+    DoubleType,
+    StringType,
+    StructField,
+    StructType,
+)
 
 
 @pytest.mark.parametrize(
@@ -1222,3 +1228,32 @@ def test_local_ingestion_raises_when_upload_fails_while_fetch_threads_wait():
 
     assert not hung, "local_ingestion did not return after the upload failed"
     assert len(errors) == 1 and "upload failed" in str(errors[0])
+
+
+@pytest.mark.parametrize(
+    "precision, scale, expected",
+    [
+        (0, -127, DecimalType(38, 18)),  # Oracle unconstrained NUMBER
+        (126, -127, DoubleType()),  # Oracle FLOAT
+        (0, 0, DecimalType(38, 18)),  # Postgres numeric without precision
+        (10, 2, DecimalType(10, 2)),
+        (50, 10, DecimalType(38, 10)),  # precision above 38 keeps the scale
+        (5, -2, DecimalType(38, 0)),  # Oracle NUMBER(5, -2) is an integer
+        (None, None, DecimalType(38, 0)),
+    ],
+)
+def test_jdbc_numeric_type_mapping(precision, scale, expected):
+    """SNOW-4537763: unconstrained numerics used to be truncated to DECIMAL(38, 0)."""
+    client = JDBC(
+        session=Mock(),
+        url="jdbc:oracle:thin:@host:1521/db",
+        table_or_query="T",
+        external_access_integration="EAI",
+        imports=[],
+        is_query=False,
+        secret="cred",
+    )
+    client.raw_schema = [
+        ("N", "NUMERIC", "java.math.BigDecimal", precision, scale, True)
+    ]
+    assert client.to_snow_type().fields[0].datatype == expected
