@@ -21,7 +21,7 @@ from snowflake.snowpark.context import (
     _PYPI_SHARED_REPOSITORY,
 )
 from snowflake.snowpark.exceptions import SnowparkClientException
-from snowflake.snowpark.types import StructType, StructField, StringType
+from snowflake.snowpark.types import StructType, StructField, StringType, IntegerType
 
 
 @pytest.mark.parametrize(
@@ -1393,20 +1393,133 @@ def test_jdbc_requires_num_partitions_with_column():
         )
 
 
-@pytest.mark.parametrize("column", ["ID", None])
-@pytest.mark.parametrize("num_partitions", [0, -1, 2.5, "3", True])
-def test_jdbc_rejects_invalid_num_partitions(num_partitions, column):
-    configs = {"external_access_integration": "E", "secret": "S", "imports": ["@s/j"]}
-    with pytest.raises(ValueError, match="num_partitions must be a positive integer"):
-        _jdbc_reader().jdbc(
-            url="jdbc:x://h/d",
-            udtf_configs=configs,
-            query="q",
-            column=column,
-            lower_bound=0,
-            upper_bound=10,
-            num_partitions=num_partitions,
-        )
+@pytest.mark.parametrize("predicates", [None, ["ID < 5"]])
+@pytest.mark.parametrize("provided", range(1, 15))
+def test_jdbc_incomplete_partition_options_fail_before_registration(
+    provided, predicates
+):
+    names = ("column", "lower_bound", "upper_bound", "num_partitions")
+    values = ("ID", 0, 10, 2)
+    options = {
+        name: value
+        for index, (name, value) in enumerate(zip(names, values))
+        if provided & (1 << index)
+    }
+    reader = _jdbc_reader()
+    configs = {"external_access_integration": "E", "secret": "S", "imports": []}
+    with patch("snowflake.snowpark.dataframe_reader.JDBC") as client:
+        with pytest.raises(ValueError, match="must be specified together"):
+            reader.jdbc(
+                url="jdbc:postgresql://host/db",
+                udtf_configs=configs,
+                table="T",
+                predicates=predicates,
+                **options,
+            )
+    client.assert_not_called()
+    reader._session.sql.assert_not_called()
+    reader._session.create_dataframe.assert_not_called()
+
+
+@pytest.mark.parametrize("num_partitions", [-10, -1, 0, 1, False, True, 2])
+def test_jdbc_partition_counts_match_dbapi(num_partitions):
+    from snowflake.snowpark._internal.data_source.datasource_partitioner import (
+        DataSourcePartitioner,
+    )
+
+    reader = _jdbc_reader()
+    configs = {"external_access_integration": "E", "secret": "S", "imports": []}
+    schema = StructType([StructField("ID", IntegerType())])
+    partitions = []
+
+    class StopAfterPartitions(Exception):
+        pass
+
+    def check_partitions(**kwargs):
+        client = JDBC(**kwargs)
+        client.schema = schema
+        client.raw_schema = [("ID", "INTEGER", "java.lang.Integer", 10, 0, True)]
+        partitions.extend(client.partitions)
+        raise StopAfterPartitions
+
+    with patch(
+        "snowflake.snowpark.dataframe_reader.JDBC", side_effect=check_partitions
+    ):
+        with pytest.raises(StopAfterPartitions):
+            reader.jdbc(
+                url="jdbc:postgresql://host/db",
+                udtf_configs=configs,
+                table="T",
+                column="ID",
+                lower_bound=0,
+                upper_bound=10,
+                num_partitions=num_partitions,
+                predicates=["ID < 5"],
+            )
+    expected = DataSourcePartitioner.generate_partitions(
+        "SELECT * FROM T", schema, ["ID < 5"], "ID", 0, 10, num_partitions
+    )
+    assert partitions == expected
+    if num_partitions <= 1:
+        assert partitions == ["SELECT * FROM T"]
+
+
+@pytest.mark.parametrize("query_timeout", [True, False, -1, 2**31, 1.5, "3", "1 + 2"])
+def test_jdbc_invalid_timeout_fails_before_registration(query_timeout):
+    reader = _jdbc_reader()
+    configs = {"external_access_integration": "E", "secret": "S", "imports": []}
+    with patch("snowflake.snowpark.dataframe_reader.JDBC") as client:
+        with pytest.raises(ValueError, match="query_timeout must be an integer"):
+            reader.jdbc(
+                url="jdbc:postgresql://host/db",
+                udtf_configs=configs,
+                table="T",
+                query_timeout=query_timeout,
+            )
+    client.assert_not_called()
+    reader._session.sql.assert_not_called()
+    reader._session.create_dataframe.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "query_timeout, expected", [(None, 0), (0, 0), (1, 1), (2**31 - 1, 2**31 - 1)]
+)
+def test_jdbc_valid_timeout_reaches_java(query_timeout, expected):
+    configs = {"external_access_integration": "E", "secret": "S", "imports": []}
+
+    class StopAtClient(Exception):
+        pass
+
+    with patch(
+        "snowflake.snowpark.dataframe_reader.JDBC", side_effect=StopAtClient
+    ) as client:
+        with pytest.raises(StopAtClient):
+            _jdbc_reader().jdbc(
+                url="jdbc:postgresql://host/db",
+                udtf_configs=configs,
+                table="T",
+                query_timeout=query_timeout,
+            )
+    value = client.call_args.kwargs["query_timeout"]
+    assert type(value) is int
+    assert value == expected
+    assert f"stmt.setQueryTimeout({expected});" in _render_jdbc_ddls(
+        query_timeout=value
+    )
+
+
+def test_jdbc_timeout_normalizes_integer_subclasses():
+    from enum import IntEnum
+
+    class Timeout(IntEnum):
+        SHORT = 3
+
+    class CustomInteger(int):
+        def __str__(self):
+            return "1 + 2"
+
+    for value in (Timeout.SHORT, CustomInteger(3)):
+        test_jdbc_valid_timeout_reaches_java(value, 3)
 
 
 @pytest.mark.parametrize(
@@ -1436,7 +1549,10 @@ def test_jdbc_packages_not_mutated_and_pin_respected(packages, expected):
     assert client.packages == expected
 
 
-def test_jdbc_custom_schema_unknown_column_raises():
+@pytest.mark.parametrize(
+    "custom_schema", ["ID STRING, NOPE STRING", "NOPE STRING", '"id" STRING']
+)
+def test_jdbc_custom_schema_matches_dbapi(custom_schema):
     session = Mock()
     client = JDBC(
         session=session,
@@ -1446,13 +1562,26 @@ def test_jdbc_custom_schema_unknown_column_raises():
         imports=[],
         is_query=True,
         secret="cred",
-        custom_schema="ID INTEGER, NOPE STRING",
+        custom_schema=custom_schema,
     )
     session.sql.return_value.collect.return_value = [
         ("ID", "INTEGER", "java.lang.Integer", 10, 0, True)
     ]
-    with pytest.raises(ValueError, match="NOPE"):
-        client.schema
+    from snowflake.snowpark._internal.data_source.datasource_partitioner import (
+        DataSourcePartitioner,
+    )
+
+    partitioner = DataSourcePartitioner.__new__(DataSourcePartitioner)
+    partitioner.custom_schema = custom_schema
+    partitioner.table_or_query = "SELECT 1"
+    partitioner.is_query = True
+    partitioner._query_input_alias = None
+    partitioner.driver = Mock()
+    partitioner.driver.infer_schema_from_description_with_error_control.return_value = (
+        StructType([StructField("ID", IntegerType())])
+    )
+    assert client.schema == partitioner.schema
+    assert len(client.schema.fields) == 1
 
 
 @pytest.mark.parametrize("packages", [None, [], ["com.snowflake:snowpark:1.15.0"]])
