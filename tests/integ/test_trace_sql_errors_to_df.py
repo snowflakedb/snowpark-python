@@ -51,7 +51,10 @@ pytestmark = [
 
 @pytest.fixture(autouse=True)
 def setup(request, session, monkeypatch):
+    from snowflake.snowpark._internal.df_trace import ObjectCreationRegistry
+
     original = session.ast_enabled
+    monkeypatch.setattr(session, "_df_trace_registry", ObjectCreationRegistry())
     for flag in (
         "_debug_eager_schema_validation",
         "_enable_dataframe_trace_on_error",

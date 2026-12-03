@@ -16,6 +16,7 @@
 
 #### Bug Fixes
 
+- Fixed a bug where `trace_sql_errors_to_dataframe` matched existing object names by substring or cited the failing call as a prior reference. Hints now preserve quoted names and explicit qualifiers, exclude the failing invocation, and distinguish recorded references from successful creation.
 - Fixed schema-inference SQL error attribution to use schema-query coordinates and preserve independent diagnostic context when a context builder fails.
 - Fixed a bug where SQL error tracing, enabled with `snowflake.snowpark.context.configure_development_features(enable_trace_sql_errors_to_dataframe=True)` (Experimental), changed shared plan provenance during final-query and pre-query lookups, causing later lookups to inherit another parent's source locations.
 - Fixed input validation in `DataFrameReader.jdbc` for incomplete partition options, invalid query timeouts and missing required UDTF configuration. Package lists and pinned Snowpark versions are now preserved.
@@ -71,7 +72,6 @@
 
 #### Bug Fixes
 
-- Fixed a bug where `trace_sql_errors_to_dataframe` matched existing object names by substring or cited the failing call as a prior reference. Hints now preserve quoted names and explicit qualifiers, exclude the failing invocation, and distinguish recorded references from successful creation.
 - Fixed a bug where `DataFrameReader.dbapi` with `fetch_with_process=False` could hang instead of raising when uploading the fetched data failed while fetch threads were still running.
 - Fixed a bug where `Table.sample` and seeded `DataFrame.stat.sample_by` ignored time travel and Iceberg incremental reads and sampled the current table. For Iceberg incremental reads, `seed` and `SYSTEM`/`BLOCK` sampling are now ignored with a warning.
 - Fixed a bug where `Table.sample` and seeded `DataFrame.stat.sample_by` on a table embedded `seed` into the SQL without validating it. A `seed` that is not an integer between 0 and 2147483647 now raises `ValueError`.
