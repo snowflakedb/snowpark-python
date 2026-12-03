@@ -2,6 +2,7 @@
 # Copyright (c) 2012-2025 Snowflake Computing Inc. All rights reserved.
 #
 
+import copy
 import os
 import re
 import sys
@@ -1157,6 +1158,94 @@ def test_invalid_identifier_select_of_dropped_column(session):
     assert _mapped_lines(ex) == [select_line]
 
 
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "chain",
+        "leaf",
+        "alias",
+        "self_join",
+        "two_references",
+        "qualified",
+        "quoted",
+        "raw",
+        "view",
+        "eager",
+        "off",
+    ],
+)
+def test_missing_object_reference_after_drop(session, multiline, scenario):
+    """Build successfully before dropping the source; diagnose only the failed action."""
+    name = Utils.random_name_for_temp_object(TempObjectType.TABLE)
+    if scenario == "quoted":
+        name = f'"{name}.mixed"'
+    if scenario == "qualified":
+        name = f"{session.get_current_database()}.{session.get_current_schema()}.{name}"
+    view_name = Utils.random_name_for_temp_object(TempObjectType.VIEW)
+    session.sql(f"create temporary table {name} (A int)").collect()
+    try:
+        if scenario == "view":
+            session.sql(
+                f"create temporary view {view_name} as select * from {name}"
+            ).collect()
+        reference_line = Utils.get_current_line_number_sys() + 1
+        table = session.table(view_name if scenario == "view" else name)
+        if scenario == "raw":
+            table = session.sql(f"select * from {name}")
+        if scenario == "alias":
+            table = table.alias("source")
+        if scenario in ("self_join", "two_references"):
+            right = copy.copy(table) if scenario == "self_join" else session.table(name)
+            table = table.join(right, "A")
+        chain = (
+            table
+            if scenario in ("leaf", "eager")
+            else table.filter(col("A") > 0).select("A").sort("A")
+        )
+        if scenario != "eager":
+            assert chain.collect() == []
+        session.sql(f"drop table {name}").collect()
+        if scenario == "off":
+            context.configure_development_features(
+                enable_trace_sql_errors_to_dataframe=False
+            )
+        with session.query_history(
+            include_describe=True, include_error=True
+        ) as history, mock.patch.object(
+            session._conn, "_run_new_describe", wraps=session._conn._run_new_describe
+        ) as describe:
+            with pytest.raises(
+                SnowparkSQLException,
+                match="does not exist",
+            ) as ex:
+                if scenario == "eager":
+                    chain.select("A").collect()
+                else:
+                    chain.collect()
+        # No diagnostic describe, catalog lookup, or speculative query is allowed.
+        # Failed describes are not recorded by query_history.
+        eager_describe = scenario == "eager" and session.sql_simplifier_enabled
+        assert describe.call_count == int(eager_describe)
+        assert len(history.queries) == int(not eager_describe), history.queries
+        if eager_describe:
+            assert name in describe.call_args.args[1]
+        else:
+            assert history.queries[0].query_id == ex.value.sfqid
+            assert (view_name if scenario == "view" else name) in history.queries[
+                0
+            ].sql_text
+        if scenario in ("raw", "view", "two_references", "off"):
+            assert "Missing object '" not in str(ex.value.debug_context)
+        else:
+            assert _mapped_lines(ex) == [reference_line], str(ex.value.debug_context)
+    finally:
+        context.configure_development_features(
+            enable_trace_sql_errors_to_dataframe=True
+        )
+        session.sql(f"drop view if exists {view_name}").collect()
+        session.sql(f"drop table if exists {name}").collect()
+
+
 def test_missing_table_with_session_table(session):
     with pytest.raises(SnowparkSQLException) as ex:
         session.table("NON_EXISTENT_TABLE").collect()
@@ -1172,11 +1261,7 @@ def test_missing_table_context_with_session_sql(session):
     with pytest.raises(SnowparkSQLException) as ex:
         session.sql("SELECT * FROM NON_EXISTENT_TABLE").collect()
 
-    assert "Missing object 'NON_EXISTENT_TABLE' corresponds to Python source" in str(
-        ex.value.debug_context
-    )
-    line_number = Utils.get_current_line_number_sys()
-    assert f"line {line_number - 5}" in str(ex.value.debug_context)
+    assert "Missing object '" not in str(ex.value.debug_context)
 
 
 @pytest.mark.parametrize(
@@ -1287,9 +1372,13 @@ def test_missing_table_context_when_error_is_raised_during_construction(
     with pytest.raises(SnowparkSQLException) as ex:
         operation_func(session.table("NON_EXISTENT_TABLE"), session)
 
-    assert "Missing object 'NON_EXISTENT_TABLE' corresponds to Python source" in str(
-        ex.value.debug_context
-    ), f"Missing object context not found for operation: {operation_name}"
+    if operation_name.startswith("sql_"):
+        assert "Missing object '" not in str(ex.value.debug_context)
+    else:
+        assert (
+            "Missing object 'NON_EXISTENT_TABLE' corresponds to Python source"
+            in str(ex.value.debug_context)
+        ), (f"Missing object context not found for operation: {operation_name}")
 
 
 def test_missing_table_context_points_to_table_line_when_error_is_raised_during_construction(

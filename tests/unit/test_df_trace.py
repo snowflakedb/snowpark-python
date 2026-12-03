@@ -502,6 +502,62 @@ def test_flatten_has_own_provenance_before_schema_resolution(
         assert df._plan.df_trace_nodes == original_contents
 
 
+@pytest.mark.parametrize("simplifier", [False, True])
+@pytest.mark.parametrize("copy_kind", ["copy", "without_ast", "alias"])
+@pytest.mark.parametrize("ast_enabled", [False, True])
+@pytest.mark.parametrize(
+    "feature",
+    [None, "enable_dataframe_trace_on_error", "enable_trace_sql_errors_to_dataframe"],
+)
+def test_table_copy_preserves_reference_without_mutating_original(
+    simplifier, copy_kind, feature, ast_enabled, mock_server_connection, monkeypatch
+):
+    from snowflake.snowpark import Session
+    from snowflake.snowpark._internal import utils
+    from snowflake.snowpark._internal.debug_utils import get_missing_object_context
+
+    monkeypatch.setattr(utils, "_ast_state", utils._AstState())
+    utils.set_ast_state(utils.AstFlagSource.TEST, ast_enabled)
+    if feature is not None:
+        context.configure_development_features(**{feature: True})
+    with Session(mock_server_connection) as session:
+        session._conn._telemetry_client = mock.Mock()
+        session.sql_simplifier_enabled = simplifier
+        table = session.table("T")
+        original_trace = table._trace_node
+        original_nodes = list(table._plan.df_trace_nodes or [])
+        original_sql = table._plan.queries[-1].sql
+        # Aliasing needs existing attributes; do not resolve schema in this test.
+        monkeypatch.setattr(
+            session._conn, "get_result_attributes", mock.Mock(return_value=[])
+        )
+        if copy_kind == "alias":
+            copied = table.alias("a")
+        elif copy_kind == "without_ast":
+            copied = table._copy_without_ast()
+        else:
+            copied = copy.copy(table)
+        copied_again = copy.copy(copied)
+        assert table._plan.df_trace_nodes == (original_nodes or None)
+        assert table._plan.queries[-1].sql == original_sql
+        assert copied._plan.queries[-1].sql == original_sql
+        assert table._trace_node is original_trace
+        session._conn._cursor.execute.reset_mock()
+        session._conn._cursor.describe.reset_mock()
+        for candidate in (copied, copied_again):
+            result = get_missing_object_context(
+                candidate._plan,
+                "SQL compilation error: Object 'T' does not exist or not authorized.",
+            )
+            if feature is not None:
+                assert f"line {original_trace.src.start_line}" in result
+            else:
+                assert result == ""
+        session._conn._cursor.execute.assert_not_called()
+        session._conn._cursor.describe.assert_not_called()
+        assert session.ast_enabled is ast_enabled
+
+
 @pytest.fixture()
 def tracing_flags():
     context.configure_development_features(enable_dataframe_trace_on_error=True)

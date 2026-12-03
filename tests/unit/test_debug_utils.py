@@ -326,6 +326,219 @@ test_write_file_path = os.path.join(
 )
 
 
+def _missing_object_plan(name, call_id, line):
+    from snowflake.snowpark._internal.analyzer.snowflake_plan_node import SnowflakeTable
+
+    plan = object.__new__(SnowflakePlan)
+    plan.source_plan = object.__new__(SnowflakeTable)
+    plan.source_plan.name = name
+    plan.source_plan.children = []
+    plan._df_trace_call_id = call_id
+    plan.df_trace_nodes = [
+        TraceNode(SrcPosition("reference.py", line), trace_call_id=call_id)
+    ]
+    return plan
+
+
+def _missing_object_root(children):
+    from snowflake.snowpark._internal.analyzer.snowflake_plan_node import LogicalPlan
+
+    plan = object.__new__(SnowflakePlan)
+    plan.source_plan = LogicalPlan()
+    plan.source_plan.children = children
+    plan._df_trace_call_id = 100
+    plan.df_trace_nodes = [TraceNode(SrcPosition("final.py", 90), trace_call_id=100)]
+    return plan
+
+
+def _missing_object_context(plan, name="T"):
+    return debug_utils.get_missing_object_context(
+        plan,
+        f"SQL compilation error: Object '{name}' does not exist or not authorized.",
+    )
+
+
+@pytest.mark.parametrize(
+    "name,target",
+    [
+        ("T", "T"),
+        ("db.s.t", "DB.S.T"),
+        ('"a.b"', '"a.b"'),
+        ('"a""b"', 'DB.S."a""b"'),
+        ("T", "DB.S.T"),
+        ("DB.S.T", "T"),
+        ("DB..T", "DB..T"),
+    ],
+)
+def test_missing_object_uses_matching_reference_without_mutation(name, target):
+    reference = _missing_object_plan(name, 1, 10)
+    unrelated = _missing_object_plan("OTHER", 2, 20)
+    root = _missing_object_root([reference, unrelated, reference])
+    snapshots = [list(plan.df_trace_nodes) for plan in (root, reference, unrelated)]
+    for _ in range(2):
+        assert _missing_object_context(root, target) == (
+            f"\nMissing object '{target}' corresponds to Python source at reference.py: line 10.\n"
+        )
+        for plan, snapshot in zip((root, reference, unrelated), snapshots):
+            assert plan.df_trace_nodes == snapshot
+
+
+@pytest.mark.parametrize(
+    "names,target",
+    [
+        (["T", "T"], "T"),
+        (["S1.T", "S2.T"], "T"),
+        (["T_ORDERS"], "T"),
+        (['"t"'], "T"),
+        (["VIEW"], "HIDDEN_TABLE"),
+        (["S1.T"], "S2.T"),
+        (["DB.S.T"], "S.T"),
+        (["DB..T"], "DB.S.T"),
+        (["T"], "invalid-name"),
+        (["invalid-name"], "T"),
+    ],
+)
+def test_missing_object_abstains_on_ambiguous_or_unmatched_references(names, target):
+    root = _missing_object_root(
+        [_missing_object_plan(name, index, 10) for index, name in enumerate(names)]
+    )
+    assert _missing_object_context(root, target) == ""
+
+
+def test_missing_object_alias_uses_reference_invocation_not_alias():
+    reference = _missing_object_plan("T", 1, 10)
+    reference.df_trace_nodes.append(
+        TraceNode(SrcPosition("alias.py", 20), trace_call_id=2)
+    )
+    assert "reference.py: line 10" in _missing_object_context(reference)
+    assert "alias.py" not in _missing_object_context(reference)
+
+
+def test_missing_object_reads_unresolved_selectable_without_resolving():
+    from snowflake.snowpark._internal.analyzer.select_statement import (
+        Selectable,
+        SelectableEntity,
+    )
+
+    reference = _missing_object_plan("T", 1, 10)
+    selectable = object.__new__(SelectableEntity)
+    selectable.entity = reference.source_plan
+    selectable._df_trace_call_id = 1
+    selectable.df_trace_nodes = reference.df_trace_nodes
+    selectable._snowflake_plan = None
+    root = _missing_object_root([selectable])
+    with mock.patch.object(
+        Selectable,
+        "snowflake_plan",
+        new_callable=mock.PropertyMock,
+        side_effect=AssertionError("resolved"),
+    ):
+        assert "reference.py: line 10" in _missing_object_context(root)
+    assert selectable._snowflake_plan is None
+
+
+def test_missing_object_recovers_reference_trace_from_parents():
+    reference = _missing_object_plan("T", 1, 10)
+    root = _missing_object_root([reference])
+    root.df_trace_nodes[0].parents = reference.df_trace_nodes
+    reference.df_trace_nodes = None
+    assert "reference.py: line 10" in _missing_object_context(root)
+
+
+@pytest.mark.parametrize("missing", ["call", "trace", "source"])
+def test_missing_object_requires_reference_provenance(missing):
+    reference = _missing_object_plan("T", 1, 10)
+    if missing == "call":
+        reference._df_trace_call_id = None
+    elif missing == "trace":
+        reference.df_trace_nodes = None
+    else:
+        reference.df_trace_nodes[0].src = None
+    assert _missing_object_context(reference) == ""
+
+
+def test_missing_object_abstains_for_raw_sql_even_beside_matching_table():
+    from snowflake.snowpark._internal.analyzer.select_statement import SelectSQL
+
+    raw = object.__new__(SelectSQL)
+    raw.df_trace_nodes = []
+    assert (
+        _missing_object_context(
+            _missing_object_root([_missing_object_plan("T", 1, 10), raw])
+        )
+        == ""
+    )
+    root = _missing_object_root([])
+    root.source_plan = None
+    assert _missing_object_context(root) == ""
+
+
+def test_missing_object_traversal_budget_and_cycles(monkeypatch):
+    reference = _missing_object_plan("T", 1, 10)
+    root = _missing_object_root([reference])
+    root.source_plan.children.append(root)
+    assert "reference.py: line 10" in _missing_object_context(root)
+    monkeypatch.setattr(debug_utils, "_MAX_MISSING_OBJECT_NODES", 2)
+    assert _missing_object_context(root) == ""
+    root.source_plan.children = [reference] * 3
+    assert _missing_object_context(root) == ""
+
+
+def test_missing_object_does_not_access_session_or_resolve_plans():
+    reference = _missing_object_plan("T", 1, 10)
+    root = _missing_object_root([reference])
+    root.session = mock.Mock()
+    root.session._get_result_attributes.side_effect = AssertionError("describe")
+    root.session._analyzer.resolve.side_effect = AssertionError("resolve")
+    root.session._df_trace_registry.items.side_effect = AssertionError("registry")
+    assert "reference.py: line 10" in _missing_object_context(root)
+    assert root.session.mock_calls == []
+
+
+def test_missing_object_rejects_unknown_plan_and_conflicting_trace():
+    assert _missing_object_context(_missing_object_root([object()])) == ""
+    reference = _missing_object_plan("T", 1, 10)
+    reference.df_trace_nodes.append(
+        TraceNode(SrcPosition("conflict.py", 20), trace_call_id=1)
+    )
+    assert _missing_object_context(reference) == ""
+
+
+def test_missing_object_rejects_unrecognized_error():
+    assert debug_utils.get_missing_object_context(None, "unrelated error") == ""
+
+
+def test_missing_object_concurrent_mixed_graph_is_read_only():
+    from concurrent.futures import ThreadPoolExecutor
+
+    from snowflake.snowpark._internal.analyzer.select_statement import SelectableEntity
+
+    reference = _missing_object_plan('"a""b"', 1, 10)
+    selectable = object.__new__(SelectableEntity)
+    selectable.entity = reference.source_plan
+    selectable._df_trace_call_id = 1
+    selectable.df_trace_nodes = reference.df_trace_nodes
+    selectable._snowflake_plan = reference
+    root = _missing_object_root([selectable, reference])
+    root.df_trace_nodes[0].parents = reference.df_trace_nodes
+    root.source_plan.children.append(root)
+    children = list(root.source_plan.children)
+    traces = list(reference.df_trace_nodes)
+
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        results = list(
+            executor.map(
+                lambda _: _missing_object_context(root, 'DB.S."a""b"'), range(128)
+            )
+        )
+
+    assert all("reference.py: line 10." in result for result in results)
+    assert root.source_plan.children == children
+    assert reference.df_trace_nodes == traces
+    assert root.df_trace_nodes[0].parents == traces
+    assert selectable._snowflake_plan is reference
+
+
 @pytest.mark.parametrize(
     "start_line, end_line, start_column, end_column, expected, minor_py_version",
     [
