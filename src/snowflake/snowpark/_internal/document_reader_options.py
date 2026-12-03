@@ -18,9 +18,6 @@ _PARSE_MODES = frozenset({"layout", "ocr", "text", "none"})
 _ROW_BOUNDARIES = frozenset({"document", "page"})
 _MODES = frozenset({"PERMISSIVE", "FAILFAST"})
 _EXTRACTION_ENGINES = frozenset({"ai_extract", "ai_complete"})
-# parse_mode values a user can choose; "none" (do not parse) is set by the reader itself
-# whenever a schema or prompt is given.
-_USER_PARSE_MODES = _PARSE_MODES - {"none"}
 
 # JSON Schema scalar types mapped to Snowpark equivalents; "array"/"object" are omitted since AI_EXTRACT/AI_COMPLETE already return them as structured VARIANT.
 _JSON_SCHEMA_SCALAR_TYPES: Dict[str, DataType] = {
@@ -294,37 +291,6 @@ class DocumentReaderOptions:
                 "prompt", value, "a non-empty string"
             )
         return value
-
-    @staticmethod
-    def user_choice(
-        cur_options: Dict[str, Any], key: str, default: str, valid_values: Iterable[str]
-    ) -> str:
-        """The lower-cased value the user set for ``key``, or ``default`` when it is not
-        set; a value outside ``valid_values`` raises."""
-        if key not in cur_options:
-            return default
-        value = str(cur_options[key]).lower()
-        if value not in valid_values:
-            raise SnowparkClientExceptionMessages.DF_DOCUMENTS_INVALID_OPTION_VALUE(
-                key.lower(), cur_options[key], valid_values
-            )
-        return value
-
-    @staticmethod
-    def user_bool(cur_options: Dict[str, Any], key: str) -> bool:
-        """The boolean the user set for ``key`` (a bool, or "true"/"false" in any case),
-        or False when it is not set; any other value raises."""
-        if key not in cur_options:
-            return False
-        value = cur_options[key]
-        if isinstance(value, bool):
-            return value
-        text = str(value).lower()
-        if text not in ("true", "false"):
-            raise SnowparkClientExceptionMessages.DF_DOCUMENTS_INVALID_OPTION_VALUE(
-                key.lower(), value, ("true", "false")
-            )
-        return text == "true"
 
     def validate(self) -> None:
         # parse_mode/row_boundary/mode/extraction_engine drive our own Python routing
