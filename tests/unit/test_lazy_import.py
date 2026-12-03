@@ -83,3 +83,88 @@ def test_mock_server_connection_stand_in():
     conn = Real.__new__(Real)
     assert isinstance(conn, MockServerConnection)
     assert not isinstance(object(), MockServerConnection)
+
+
+def _connector_imports_pandas() -> bool:
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys, snowflake.connector; sys.exit('pandas' in sys.modules)",
+        ],
+        capture_output=True,
+        timeout=300,
+    )
+    return result.returncode != 0
+
+
+requires_lazy_connector = pytest.mark.skipif(
+    _connector_imports_pandas(),
+    reason="The installed snowflake-connector-python imports pandas itself",
+)
+
+
+@requires_lazy_connector
+def test_import_snowpark_does_not_import_pandas():
+    _run_in_fresh_interpreter(
+        """
+        import sys
+
+        import snowflake.snowpark
+        import snowflake.snowpark.session
+        import snowflake.snowpark.types
+        import snowflake.snowpark.functions
+        from snowflake.snowpark.functions import lit
+
+        lit(1)
+        assert "pandas" not in sys.modules, "importing snowflake.snowpark imported pandas"
+        """
+    )
+
+
+def test_pandas_types_and_literals_still_work():
+    _run_in_fresh_interpreter(
+        """
+        import numpy as np
+        import pandas as pd
+
+        from snowflake.snowpark import types as T
+        from snowflake.snowpark._internal import type_utils as tu
+        from snowflake.snowpark.types import PandasDataFrame, PandasSeries
+
+        assert issubclass(PandasSeries, pd.Series)
+        assert issubclass(PandasDataFrame, pd.DataFrame)
+        assert tu.python_type_to_snow_type(PandasSeries[int])[0] == T.PandasSeriesType(T.LongType())
+        assert tu.python_type_to_snow_type(pd.Series)[0] == T.PandasSeriesType(None)
+        assert tu.PYTHON_TO_SNOW_TYPE_MAPPINGS.get(np.float64) is T.DecimalType
+        assert tu.PYTHON_TO_SNOW_TYPE_MAPPINGS.get(type(pd.NaT)) is T.TimestampType
+        assert isinstance(pd.NaT, tu.VALID_PYTHON_TYPES_FOR_LITERAL_VALUE)
+        """
+    )
+
+
+def test_pandas_types_defined_once_across_threads():
+    _run_in_fresh_interpreter(
+        """
+        import threading
+
+        import snowflake.snowpark.types as T
+
+        results = []
+        barrier = threading.Barrier(8)
+
+        def worker():
+            barrier.wait()
+            results.append((T.PandasSeries, T.PandasDataFrame))
+
+        threads = [threading.Thread(target=worker) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        assert len(results) == 8
+        assert len({id(series) for series, _ in results}) == 1
+        assert len({id(frame) for _, frame in results}) == 1
+        """
+    )

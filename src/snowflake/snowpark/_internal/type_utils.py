@@ -87,9 +87,7 @@ from collections.abc import Iterable  # noqa: F401
 
 if installed_pandas:
     from snowflake.snowpark.types import (
-        PandasDataFrame,
         PandasDataFrameType,
-        PandasSeries,
         PandasSeriesType,
     )
 
@@ -424,20 +422,59 @@ PYTHON_TO_SNOW_TYPE_MAPPINGS = {
     datetime.time: TimeType,
     bytes: BinaryType,
 }
-if installed_pandas:
-    import numpy
 
-    PYTHON_TO_SNOW_TYPE_MAPPINGS.update(
-        {
-            type(pandas.NaT): TimestampType,
-            numpy.float64: DecimalType,
-        }
-    )
+
+class _PythonToSnowTypeMappings(dict):
+    """The mapping of Python types to Snowpark types.
+
+    The pandas and numpy entries are added on first lookup after those modules are
+    imported, so that importing this module does not import pandas.
+    A value whose type is one of these can only exist once the module has been imported.
+    """
+
+    _numpy_added = False
+    _pandas_added = False
+
+    def _add_lazy_entries(self) -> None:
+        if not installed_pandas:
+            return
+        if not self._numpy_added and "numpy" in sys.modules:
+            self.update({sys.modules["numpy"].float64: DecimalType})
+            self._numpy_added = True
+        if not self._pandas_added and "pandas" in sys.modules:
+            self.update({type(sys.modules["pandas"].NaT): TimestampType})
+            self._pandas_added = True
+
+    def get(self, key, default=None):
+        self._add_lazy_entries()
+        return super().get(key, default)
+
+    def __contains__(self, key) -> bool:
+        self._add_lazy_entries()
+        return super().__contains__(key)
+
+    def __getitem__(self, key):
+        self._add_lazy_entries()
+        return super().__getitem__(key)
+
+
+class _PandasNaTMeta(type):
+    def __instancecheck__(cls, obj) -> bool:
+        pd = sys.modules.get("pandas")
+        return pd is not None and isinstance(obj, type(pd.NaT))
+
+
+class _PandasNaT(metaclass=_PandasNaTMeta):
+    """Stands in for ``type(pandas.NaT)`` in ``isinstance`` checks without importing pandas."""
+
+
+PYTHON_TO_SNOW_TYPE_MAPPINGS = _PythonToSnowTypeMappings(PYTHON_TO_SNOW_TYPE_MAPPINGS)
 
 
 # TODO: these tuples of types can be used with isinstance, but not as a type-hints
 VALID_PYTHON_TYPES_FOR_LITERAL_VALUE = (
-    *PYTHON_TO_SNOW_TYPE_MAPPINGS.keys(),
+    *dict.keys(PYTHON_TO_SNOW_TYPE_MAPPINGS),
+    *((_PandasNaT,) if installed_pandas else ()),
     list,
     tuple,
     dict,
@@ -838,7 +875,13 @@ def python_type_str_to_object(
     elif tp_str in ["DataFrame", "pd.DataFrame"] and installed_pandas:
         return pandas.DataFrame
     else:
-        return eval(tp_str)
+        # PandasSeries and PandasDataFrame are only defined on access, so they are not module globals.
+        lazy_names = {}
+        if installed_pandas:
+            for name in ("PandasSeries", "PandasDataFrame"):
+                if name in tp_str:
+                    lazy_names[name] = getattr(snowflake.snowpark.types, name)
+        return eval(tp_str, globals(), lazy_names)
 
 
 def python_type_to_snow_type(
@@ -902,8 +945,9 @@ def python_type_to_snow_type(
             return StructType(), False
         return MapType(key_type, value_type), False
 
-    if installed_pandas:
-        pandas_series_tps = [PandasSeries, pandas.Series]
+    if installed_pandas and "pandas" in sys.modules:
+        # A pandas type hint implies pandas is already imported.
+        pandas_series_tps = [snowflake.snowpark.types.PandasSeries, pandas.Series]
         if tp in pandas_series_tps or (tp_origin and tp_origin in pandas_series_tps):
             return (
                 PandasSeriesType(
@@ -914,7 +958,10 @@ def python_type_to_snow_type(
                 False,
             )
 
-        pandas_dataframe_tps = [PandasDataFrame, pandas.DataFrame]
+        pandas_dataframe_tps = [
+            snowflake.snowpark.types.PandasDataFrame,
+            pandas.DataFrame,
+        ]
         if tp in pandas_dataframe_tps or (
             tp_origin and tp_origin in pandas_dataframe_tps
         ):
