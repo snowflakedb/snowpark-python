@@ -8,14 +8,14 @@
 
 #### Improvements
 
-- Removed `Session.debug` (Experimental, added in 1.57.0). The debug features are configured for every session with `snowflake.snowpark.context.configure_development_features` (Experimental).
+- Removed the experimental `Session.debug` API.
 
 #### Bug Fixes
 
-- Updated `DataFrameReader.jdbc` to remove recognized credential options from URL/properties before registration and reject unsupported or ambiguous connection syntax. Supported forms include simple PostgreSQL/MySQL network URLs, SQL Server braced properties, and unquoted Oracle thin URLs and credential-free descriptors. Credentials must come from the Snowflake secret; arbitrary query and session-initialization SQL is not sanitized. Generated Java literals now preserve special characters, and JDBC failures report static stage messages without driver messages or exception causes.
+- Fixed input validation in `DataFrameReader.jdbc` for incomplete partition options, invalid query timeouts and missing required UDTF configuration. Package lists and pinned Snowpark versions are now preserved.
+- Hardened credential handling in `DataFrameReader.jdbc`: credentials come from Snowflake secrets, unsupported connection syntax is rejected, and driver error details are suppressed. Fixed special-character escaping in generated Java.
 - Fixed a bug in `DataFrameReader.jdbc` where `session_init_statement` and `query_timeout` were not applied during schema inference.
-- Fixed a bug in `DataFrameReader.jdbc` where column names containing spaces, quotes, non-ASCII characters or SQL keywords, or names that differ only by case, failed with a compilation error.
-- Fixed a bug in `DataFrameReader.jdbc` where reading more than about 240 columns failed with `Function name (including parameter and return type) too long`.
+- Fixed `DataFrameReader.jdbc` compilation errors for special-character, keyword and case-distinct column names, and function-signature length errors for wide tables.
 
 ## 1.59.0 (2026-11-30)
 
