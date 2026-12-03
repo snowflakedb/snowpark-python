@@ -72,7 +72,9 @@ def test_in_subquery_preserves_child_markers(
 
     set_ast_state(AstFlagSource.TEST, ast)
     with Session(mock_server_connection) as real_session:
-        real_session.debug.enable_trace_sql_errors_to_dataframe()
+        context.configure_development_features(
+            enable_trace_sql_errors_to_dataframe=True
+        )
         real_session.sql_simplifier_enabled = simplifier
         real_session.reduce_describe_query_enabled = True
         real_session._cte_optimization_enabled = cte
@@ -132,7 +134,9 @@ def test_in_subquery_preserves_upstream_error_location(
 
     set_ast_state(AstFlagSource.TEST, ast)
     with Session(mock_server_connection) as real_session:
-        real_session.debug.enable_trace_sql_errors_to_dataframe()
+        context.configure_development_features(
+            enable_trace_sql_errors_to_dataframe=True
+        )
         real_session.sql_simplifier_enabled = simplifier
         real_session.reduce_describe_query_enabled = True
         real_session._cte_optimization_enabled = cte
@@ -163,7 +167,9 @@ def test_with_subqueries_preserves_query_and_provenance(
     from snowflake.snowpark._internal.analyzer.snowflake_plan import QueryLineInterval
 
     with Session(mock_server_connection) as real_session:
-        real_session.debug.set(trace_sql_errors_to_dataframe=tracing)
+        context.configure_development_features(
+            enable_trace_sql_errors_to_dataframe=tracing
+        )
         real_session._cte_optimization_enabled = cte
         original = real_session.range(3)._plan
         query = original.queries[-1]

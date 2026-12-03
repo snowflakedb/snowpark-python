@@ -106,6 +106,7 @@ def test_in_subquery_upstream_error(session, simplifier, cte, ast):
 def test_in_subquery_no_marker_leaks(session, simplifier, cte, ast, operation):
     original_cte = session.cte_optimization_enabled
     original_ast = session.ast_enabled
+    original_tracing = context._enable_trace_sql_errors_to_dataframe
     try:
         session.cte_optimization_enabled = cte
         set_ast_state(AstFlagSource.TEST, ast)
@@ -139,7 +140,7 @@ def test_in_subquery_no_marker_leaks(session, simplifier, cte, ast, operation):
         assert results[0] == results[1]
     finally:
         context.configure_development_features(
-            enable_trace_sql_errors_to_dataframe=True
+            enable_trace_sql_errors_to_dataframe=original_tracing
         )
         set_ast_state(AstFlagSource.TEST, original_ast)
         session.cte_optimization_enabled = original_cte
