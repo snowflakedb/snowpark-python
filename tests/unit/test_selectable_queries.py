@@ -28,7 +28,8 @@ from snowflake.snowpark._internal.analyzer.expression import (
 )
 from snowflake.snowpark._internal.analyzer.table_function import TableFunctionExpression
 from snowflake.snowpark._internal.analyzer.snowflake_plan import SnowflakePlan, Query
-from snowflake.snowpark.types import StringType
+from snowflake.snowpark.types import LongType, StringType
+from snowflake.snowpark._internal.analyzer.metadata_utils import PlanMetadata
 from snowflake.snowpark._internal.df_trace import SrcPosition, TraceNode
 from snowflake.snowpark._internal.debug_utils import _select_clause_spans
 from tests.utils import Utils
@@ -53,6 +54,154 @@ def setup(request, session, monkeypatch):
         yield
     finally:
         set_ast_state(AstFlagSource.TEST, original)
+
+
+@pytest.mark.parametrize("simplifier", [False, True])
+@pytest.mark.parametrize("cte", [False, True])
+@pytest.mark.parametrize("ast", [False, True])
+@pytest.mark.parametrize(
+    "operation", ["group_by", "agg", "distinct", "pivot", "select", "union"]
+)
+@pytest.mark.parametrize("multiline", [False, True])
+def test_in_subquery_preserves_child_markers(
+    mock_server_connection, simplifier, cte, ast, operation, multiline
+):
+    import re
+    from snowflake.snowpark import Session
+    from snowflake.snowpark.functions import col, sum as sum_
+
+    set_ast_state(AstFlagSource.TEST, ast)
+    with Session(mock_server_connection) as real_session:
+        context.configure_development_features(
+            enable_trace_sql_errors_to_dataframe=True
+        )
+        real_session.sql_simplifier_enabled = simplifier
+        real_session.reduce_describe_query_enabled = True
+        real_session._cte_optimization_enabled = cte
+        if multiline:
+            real_session._enable_multiline_queries()
+        else:
+            real_session._disable_multiline_queries()
+        assert real_session.ast_enabled == ast
+        data = real_session.create_dataframe(
+            [[1, 2, "x,y"], [3, -4, "z"]], schema=["a", "b", "s"]
+        )
+        subquery = data.select("a")
+        # Supply the describe result; plan generation and lineage are not mocked.
+        subquery._plan._metadata = PlanMetadata(
+            attributes=[Attribute('"A"', LongType())], quoted_identifiers=None
+        )
+        filtered = data.filter(col("a").in_(subquery))
+        filtered._plan._metadata = PlanMetadata(
+            attributes=[
+                Attribute('"A"', LongType()),
+                Attribute('"B"', LongType()),
+                Attribute('"S"', StringType()),
+            ],
+            quoted_identifiers=None,
+        )
+        if operation == "group_by":
+            result = filtered.group_by("a").agg(sum_("b"))
+        elif operation == "agg":
+            result = filtered.agg(sum_("b"))
+        elif operation == "distinct":
+            result = filtered.distinct()
+        elif operation == "pivot":
+            result = filtered.pivot("s", ["x,y", "z"]).agg(sum_("b"))
+        elif operation == "select":
+            result = filtered.select("a")
+        else:
+            result = filtered.union_all(filtered)
+        for sql in [result._plan.schema_query, *result.queries["queries"]]:
+            assert '"A"' in sql
+            assert not re.search(r"(?m)^-- [0-9a-f-]{36}$", sql)
+        if simplifier:
+            assert filtered._plan.uuid == filtered._select_statement.uuid
+
+
+@pytest.mark.parametrize("simplifier", [False, True])
+@pytest.mark.parametrize("cte", [False, True])
+@pytest.mark.parametrize("ast", [False, True])
+def test_in_subquery_preserves_upstream_error_location(
+    mock_server_connection, simplifier, cte, ast
+):
+    from snowflake.snowpark import Session
+    from snowflake.snowpark.functions import array_construct, col, lit
+    from snowflake.snowpark._internal.debug_utils import (
+        _format_source_location,
+        get_python_source_from_sql_error,
+    )
+
+    set_ast_state(AstFlagSource.TEST, ast)
+    with Session(mock_server_connection) as real_session:
+        context.configure_development_features(
+            enable_trace_sql_errors_to_dataframe=True
+        )
+        real_session.sql_simplifier_enabled = simplifier
+        real_session.reduce_describe_query_enabled = True
+        real_session._cte_optimization_enabled = cte
+        data = real_session.create_dataframe([[1, 2]], schema=["a", "b"])
+        culprit = data.filter((array_construct(col("b")) + lit(5)) > 0)
+        subquery = culprit.select(col("a").alias("c"))
+        subquery._plan._metadata = PlanMetadata(
+            attributes=[Attribute('"C"', LongType())], quoted_identifiers=None
+        )
+        result = culprit.filter(col("a").in_(subquery))
+        sql = result._plan.queries[-1].sql
+        offset = sql.lower().index("array_construct")
+        line = sql.count("\n", 0, offset) + 1
+        position = offset - sql.rfind("\n", 0, offset) - 1
+        message = f"SQL compilation error: error line {line} at position {position} invalid argument types"
+        attribution = get_python_source_from_sql_error(result._plan, message, sql)
+        assert _format_source_location(culprit._trace_node.src) in attribution
+        assert _format_source_location(result._trace_node.src) not in attribution
+
+
+@pytest.mark.parametrize("tracing", [False, True])
+@pytest.mark.parametrize("cte", [False, True])
+def test_with_subqueries_preserves_query_and_provenance(
+    mock_server_connection, tracing, cte
+):
+    from concurrent.futures import ThreadPoolExecutor
+    from snowflake.snowpark import Session
+    from snowflake.snowpark._internal.analyzer.snowflake_plan import QueryLineInterval
+
+    with Session(mock_server_connection) as real_session:
+        context.configure_development_features(
+            enable_trace_sql_errors_to_dataframe=tracing
+        )
+        real_session._cte_optimization_enabled = cte
+        original = real_session.range(3)._plan
+        query = original.queries[-1]
+        query.query_line_intervals = [QueryLineInterval(0, 1, "child-uuid")]
+        intervals = list(query.query_line_intervals)
+        original.schema_query = query.sql
+        original_query = copy(query)
+        subquery = SnowflakePlan(
+            [Query("pre"), Query(query.sql)],
+            "subquery schema",
+            post_actions=[Query("post")],
+            session=real_session,
+        )
+
+        def add_subqueries(_):
+            return original.with_subqueries([subquery, subquery])
+
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            plans = list(executor.map(add_subqueries, range(16)))
+        assert query == original_query
+        assert query.query_line_intervals == intervals
+        for plan in plans:
+            assert plan.uuid == original.uuid
+            assert plan.queries[-1] == original_query
+            assert plan.queries[-1] is not query
+            assert plan.queries[-1].query_line_intervals == intervals
+            assert plan.schema_query == "subquery schema"
+            assert plan.queries[:-1] == subquery.queries[:-1]
+            assert plan.post_actions == subquery.post_actions
+            assert plan.df_ast_ids == original.df_ast_ids
+            assert plan.df_trace_nodes == original.df_trace_nodes
+            assert plan._df_trace_call_id == original._df_trace_call_id
 
 
 @pytest.fixture

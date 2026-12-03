@@ -595,8 +595,10 @@ class SnowflakePlan(LogicalPlan):
                     new_post_actions.append(action)
             api_calls.extend(plan.api_calls)
 
-        return SnowflakePlan(
-            pre_queries + [self.queries[-1]],
+        # Subquery actions do not change the final SQL or its owner. Its markers
+        # have already been consumed, so rebuilding intervals would lose children.
+        plan = SnowflakePlan(
+            pre_queries + [copy.copy(self.queries[-1])],
             new_schema_query,
             post_actions=new_post_actions,
             expr_to_alias=self.expr_to_alias,
@@ -605,7 +607,13 @@ class SnowflakePlan(LogicalPlan):
             api_calls=api_calls,
             df_aliased_col_name_to_real_col_name=self.df_aliased_col_name_to_real_col_name,
             referenced_ctes=self.referenced_ctes,
+            from_selectable_uuid=self.uuid,
         )
+        plan.queries[-1] = copy.copy(self.queries[-1])
+        plan.df_ast_ids = self.df_ast_ids
+        plan.df_trace_nodes = self.df_trace_nodes
+        plan._df_trace_call_id = self._df_trace_call_id
+        return plan
 
     @property
     def quoted_identifiers(self) -> List[str]:
