@@ -1914,9 +1914,15 @@ def test_line_less_error_describe_limit(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def reset_development_features():
-    yield
-    configure_development_features()
+def reset_development_features(monkeypatch):
+    from snowflake.snowpark import context
+
+    for flag in (
+        "_debug_eager_schema_validation",
+        "_enable_dataframe_trace_on_error",
+        "_enable_trace_sql_errors_to_dataframe",
+    ):
+        monkeypatch.setattr(context, flag, False)
 
 
 @pytest.fixture
