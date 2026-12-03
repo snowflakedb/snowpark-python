@@ -277,11 +277,11 @@ def _resolve_error_line(
     sql_line_number: int,
     position: int,
     executed_sql: Optional[str],
-) -> Optional[Tuple["SnowflakePlan", Optional[int]]]:
+) -> Optional[Tuple["SnowflakePlan", Optional[int], bool]]:
     """Returns the plan whose line intervals describe the line of the executed sql that has the
     error, and the line number relative to the sql of that plan, or None if the line cannot be
     mapped reliably. The line number is None when the returned plan is the one responsible for
-    the line.
+    the line. The third value records whether the error was resolved against schema SQL.
 
     The line intervals of ``top_plan`` describe the sql it generated itself. When the executed sql
     is different, because the plan compiler rewrote it (a WITH clause for CTE optimization, or the
@@ -291,14 +291,52 @@ def _resolve_error_line(
     line intervals, and an error of a query whose parts are unknown is not mapped.
     """
     if executed_sql is None:
-        return top_plan, sql_line_number
+        return top_plan, sql_line_number, False
     # The sql is stripped before it is sent.
     executed = executed_sql.strip()
-    if _same_query(executed, top_plan.queries[-1].sql) or (
-        top_plan.schema_query is not None
-        and _same_query(executed, top_plan.schema_query)
+    if _same_query(executed, top_plan.queries[-1].sql):
+        return top_plan, sql_line_number, False
+    if top_plan.schema_query is not None and _same_query(
+        executed, top_plan.schema_query
     ):
-        return top_plan, sql_line_number
+        from snowflake.snowpark._internal.analyzer.select_statement import Selectable
+
+        # Schema builders can replace child queries with metadata values. Follow
+        # only verbatim cached schema SQL, never execution coordinates or queries.
+        plan, line_number = top_plan, sql_line_number
+        while True:
+            sql = plan.schema_query
+            if sql is None or not 0 <= line_number < len(sql.split("\n")):
+                return None
+            interval = next(
+                (
+                    interval
+                    for interval in plan._schema_query_line_intervals
+                    if interval.start <= line_number <= interval.end
+                ),
+                None,
+            )
+            if interval is None:
+                return None
+            if interval.uuid == plan.uuid:
+                return plan, None, True
+            child = next(
+                (
+                    child
+                    for child in plan.children_plan_nodes
+                    if child.uuid == interval.uuid
+                ),
+                None,
+            )
+            if isinstance(child, Selectable):
+                child = child._snowflake_plan
+            if child is None or child.schema_query is None:
+                return None
+            if sql.split("\n")[
+                interval.start : interval.end + 1
+            ] != child.schema_query.split("\n"):
+                return None
+            plan, line_number = child, line_number - interval.start
 
     compiled = top_plan._last_execution_queries or {}
     compiled_query = None
@@ -327,7 +365,7 @@ def _resolve_error_line(
         owner = get_plan_from_pre_query_line_number(
             top_plan, compiled_query, sql_line_number
         )
-        return None if owner is None else (owner, None)
+        return None if owner is None else (owner, None, False)
 
     # The lines of the compiled sql: filling in query ids does not change the line breaks.
     lines = compiled_sql.strip().split("\n")
@@ -338,7 +376,7 @@ def _resolve_error_line(
     for segment in segments:
         if segment.start <= offset < segment.end:
             local_line = compiled_sql.count("\n", segment.start, offset)
-            return segment.plan, local_line
+            return segment.plan, local_line, False
     return None
 
 
@@ -675,11 +713,12 @@ def get_python_source_from_sql_error(
     )
     if resolved is None:
         return ""
-    plan_root, line_number = resolved
-    # The line intervals describe the sql of the plan. A line of another query of the plan
-    # (its schema query) only identifies the plan, so all of its operations are reported.
+    # Keep the routing decision with the resolved owner: another thread can
+    # replace the schema cache before this diagnostic is formatted.
+    plan_root, line_number, schema_error = resolved
     own_only = executed_sql is not None and (
-        plan_root is not top_plan
+        schema_error
+        or plan_root is not top_plan
         or _same_query(executed_sql.strip(), top_plan.queries[-1].sql)
     )
 
@@ -692,9 +731,19 @@ def get_python_source_from_sql_error(
         if line_number is None
         else get_plan_from_line_numbers(plan_root, line_number)
     )
+    if schema_error:
+        from snowflake.snowpark._internal.analyzer.select_statement import (
+            SelectStatement,
+        )
+
+        # SelectStatement schema SQL can reuse or embed unmarked child SQL. An
+        # interval assigned to this plan therefore does not prove exclusive
+        # ownership; retain inherited context until schema provenance can narrow it.
+        if isinstance(plan.source_plan, SelectStatement):
+            own_only = False
     # An error in a SELECT statement that flattens several operations is mapped to the one
     # that wrote the part of the statement with the error, found from the executed line.
-    if own_only and executed_sql is not None:
+    if own_only and executed_sql is not None and not schema_error:
         executed_lines = executed_sql.strip().split("\n")
         if sql_line_number < len(executed_lines):
             clause_node = _get_clause_trace_node(
