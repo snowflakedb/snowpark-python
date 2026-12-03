@@ -201,7 +201,11 @@ class SnowflakePlan(LogicalPlan):
                             )
 
                     if top_plan is not None:
-                        trace_sql_errors = context._enable_trace_sql_errors_to_dataframe
+                        if top_plan._async_trace_flags is None:
+                            trace_sql_errors = context._enable_trace_sql_errors_to_dataframe
+                            dataframe_trace = context._enable_dataframe_trace_on_error
+                        else:
+                            trace_sql_errors, dataframe_trace = top_plan._async_trace_flags
                         if (
                             "SQL compilation error:" in e.msg
                             and "error line" in e.msg
@@ -220,10 +224,7 @@ class SnowflakePlan(LogicalPlan):
                             add_debug_context(
                                 get_line_less_error_context, top_plan, e, query
                             )
-                        if (
-                            trace_node is not None
-                            and context._enable_dataframe_trace_on_error
-                        ):
+                        if trace_node is not None and dataframe_trace:
                             add_debug_context(
                                 get_df_transform_trace_message, trace_node
                             )
@@ -510,6 +511,8 @@ class SnowflakePlan(LogicalPlan):
         self._last_execution_queries: Optional[
             Dict["PlanQueryType", List["Query"]]
         ] = None
+        # Only async diagnostic snapshots pin the flags at submission time.
+        self._async_trace_flags: Optional[Tuple[bool, bool]] = None
 
     @property
     def schema_query(self) -> Optional[str]:
