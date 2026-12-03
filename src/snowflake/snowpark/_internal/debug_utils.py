@@ -5,7 +5,7 @@
 from functools import cached_property
 import os
 import sys
-from typing import Dict, List, NamedTuple, Optional, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 import itertools
 import re
 from typing import TYPE_CHECKING
@@ -272,22 +272,16 @@ def _same_query(executed: str, sql: str) -> bool:
     return re.fullmatch(pattern, executed) is not None
 
 
-class _ResolvedErrorLine(NamedTuple):
-    plan: "SnowflakePlan"
-    line_number: Optional[int]
-    schema_error: bool = False
-
-
 def _resolve_error_line(
     top_plan: "SnowflakePlan",
     sql_line_number: int,
     position: int,
     executed_sql: Optional[str],
-) -> Optional[_ResolvedErrorLine]:
+) -> Optional[Tuple["SnowflakePlan", Optional[int], bool]]:
     """Returns the plan whose line intervals describe the line of the executed sql that has the
     error, and the line number relative to the sql of that plan, or None if the line cannot be
     mapped reliably. The line number is None when the returned plan is the one responsible for
-    the line.
+    the line. The third value records whether the error was resolved against schema SQL.
 
     The line intervals of ``top_plan`` describe the sql it generated itself. When the executed sql
     is different, because the plan compiler rewrote it (a WITH clause for CTE optimization, or the
@@ -297,11 +291,11 @@ def _resolve_error_line(
     line intervals, and an error of a query whose parts are unknown is not mapped.
     """
     if executed_sql is None:
-        return _ResolvedErrorLine(top_plan, sql_line_number)
+        return top_plan, sql_line_number, False
     # The sql is stripped before it is sent.
     executed = executed_sql.strip()
     if _same_query(executed, top_plan.queries[-1].sql):
-        return _ResolvedErrorLine(top_plan, sql_line_number)
+        return top_plan, sql_line_number, False
     if top_plan.schema_query is not None and _same_query(
         executed, top_plan.schema_query
     ):
@@ -325,7 +319,7 @@ def _resolve_error_line(
             if interval is None:
                 return None
             if interval.uuid == plan.uuid:
-                return _ResolvedErrorLine(plan, None, schema_error=True)
+                return plan, None, True
             child = next(
                 (
                     child
@@ -371,7 +365,7 @@ def _resolve_error_line(
         owner = get_plan_from_pre_query_line_number(
             top_plan, compiled_query, sql_line_number
         )
-        return None if owner is None else _ResolvedErrorLine(owner, None)
+        return None if owner is None else (owner, None, False)
 
     # The lines of the compiled sql: filling in query ids does not change the line breaks.
     lines = compiled_sql.strip().split("\n")
@@ -382,7 +376,7 @@ def _resolve_error_line(
     for segment in segments:
         if segment.start <= offset < segment.end:
             local_line = compiled_sql.count("\n", segment.start, offset)
-            return _ResolvedErrorLine(segment.plan, local_line)
+            return segment.plan, local_line, False
     return None
 
 
