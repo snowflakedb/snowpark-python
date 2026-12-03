@@ -2143,9 +2143,12 @@ def ttl_cache(ttl_seconds: float):
 def _split_uuid_comments(
     sql_query: str, uuids: List[str]
 ) -> List[Tuple[str, Optional[str]]]:
-    """Splits a query at the comments associated with uuids. Returns (text, uuid)
-    pairs where text is the query before the comment, with the comment removed,
-    and uuid is the uuid of the comment, or None for the text after the last one."""
+    """Split at exact ``format_uuid`` envelopes for known child IDs outside SQL
+    literals and block comments. Concatenating the text pieces removes only the
+    inserted ``\n-- <id>\n`` bytes, never adding or normalizing whitespace.
+    That envelope is reserved for instrumentation in unquoted SQL; bare or
+    truncated comment lines and unknown IDs are ordinary user text.
+    """
     from snowflake.snowpark._internal.analyzer import analyzer_utils
 
     comment_placeholders = {
@@ -2157,28 +2160,33 @@ def _split_uuid_comments(
         return [(sql_query, None)]
     pieces = []
     last_end = 0
-    prev_char = ""
-    # Scan candidate comment lines once instead of trying every child UUID.
-    # Leave the trailing newline for the next candidate: an unknown comment must
-    # not consume the leading newline of an adjacent known marker.
-    pattern = re.compile(r"(?:^|\n)(-- [^\n]*)(?=\n|$)")
-    for match in pattern.finditer(sql_query):
-        child_uuid = comment_placeholders.get(match.group(1))
-        if child_uuid is None or match.start() < last_end:
+    offset = 0
+    # Quoted SQL and ordinary comments are opaque, even when they contain the
+    # exact marker text. Only remove the full envelope emitted by format_uuid.
+    token = re.compile(
+        r"'(?:''|\\[\s\S]|[^'\\])*(?:'|$)|\"(?:\"\"|[^\"])*(?:\"|$)|"
+        r"[A-Za-z_][A-Za-z_0-9$]*|\$\$[\s\S]*?(?:\$\$|$)|/\*|(?:--|//)[^\n]*"
+    )
+    block_token = re.compile(r"/\*|\*/")
+    while match := token.search(sql_query, offset):
+        offset = match.end()
+        if match.group() == "/*":
+            depth = 1
+            while depth and (block := block_token.search(sql_query, offset)):
+                depth += 1 if block.group() == "/*" else -1
+                offset = block.end()
+            if depth:
+                break
             continue
-        # Consume the same newline envelope that format_uuid adds, but only for
-        # known markers. Adjacent generated envelopes have two newlines.
-        end = match.end() + (match.end() < len(sql_query))
-        text = sql_query[last_end : match.start()]
-        prev_char = text[-1:] or prev_char
-        next_char = sql_query[end : end + 1]
-        # Remove the comment with the new lines that format_uuid added; keep a new
-        # line only if the comment separates two parts of the query on one line.
-        if prev_char not in ("", "\n") and next_char not in ("", "\n"):
-            text += "\n"
-            prev_char = "\n"
-        pieces.append((text, child_uuid))
-        last_end = end
+        child_uuid = comment_placeholders.get(match.group())
+        if (
+            child_uuid is not None
+            and match.start() > last_end
+            and sql_query[match.start() - 1] == "\n"
+            and sql_query[offset : offset + 1] == "\n"
+        ):
+            pieces.append((sql_query[last_end : match.start() - 1], child_uuid))
+            last_end = offset + 1
     pieces.append((sql_query[last_end:], None))
     return pieces
 
@@ -2648,76 +2656,48 @@ def get_line_numbers(
     child_uuids: List[str],
     parent_uuid: str,
 ) -> List["QueryLineInterval"]:
-    """
-        Helper function to get line numbers associated with child uuids in a query
-        The commented_sql_query is a sql query with comments associated with child uuids. For example, it may look like:
-        ```
-        SELECT col1
-        FROM
-    -- child-uuid-1:
-    table1
-    -- child-uuid-1:
-    WHERE col1 > 0
-    -- child-uuid-2:
-    ORDER BY col1
-    -- child-uuid-2:
-        ```
-        For this query, we want to return a list of QueryLineInterval objects with the following intervals:
-        - (0, 1, "parent-uuid")
-        - (2, 2, "child-uuid-1")
-        - (3, 3, "parent-uuid")
-        - (4, 4, "child-uuid-2")
+    """Return ownership intervals in the SQL with exact UUID envelopes removed.
 
-        To do so, we locate the comments associated with child uuids and count lines on the sql with them removed. We find all
-        intervals associated with child uuids and associate the remaining lines with the parent uuid.
+    The start/end lines are inclusive. Half-open character offsets distinguish
+    inline children and parent text on the same line. ``child_offset`` records
+    the offset of a piece within its owning child's SQL, including pieces after
+    a nested marker. Newlines inside literals count just like all other newlines.
     """
     from snowflake.snowpark._internal.analyzer.snowflake_plan import QueryLineInterval
 
-    # Line numbers are counted on the sql with the comments removed, the same way
-    # the server counts them (every new line, including those inside literals).
-    idx = 0
-    ends_with_new_line = False
-    child_intervals = []
-    child_start = -1
-    found_start = False
-    current_child_uuid = None
-
+    # Offset ranges are half-open and refer to the byte-preserved SQL (Python
+    # string offsets). Lines remain available for callers without a position.
+    intervals = []
+    offset = line = 0
+    owners = [(parent_uuid, 0)]
     for text, child_uuid in _split_uuid_comments(commented_sql_query, child_uuids):
-        idx += text.count("\n")
+        end_line = line + text.count("\n")
         if text:
-            ends_with_new_line = text.endswith("\n")
-        if child_uuid is None:
-            break
-        if found_start and current_child_uuid:
-            child_end = idx - 1 if ends_with_new_line else idx
-            child_intervals.append(
+            owner, origin = owners[-1]
+            intervals.append(
                 QueryLineInterval(
-                    child_start, max(child_start, child_end), current_child_uuid
+                    line,
+                    max(line, end_line - text.endswith("\n")),
+                    owner,
+                    start_offset=offset,
+                    end_offset=offset + len(text),
+                    child_offset=offset - origin,
                 )
             )
-            found_start = False
-            current_child_uuid = None
-        elif not found_start:
-            found_start = True
-            child_start = idx
-            current_child_uuid = child_uuid
-    idx += 1
-
-    current_pos = 0
-    new_intervals = []
-
-    for interval in child_intervals:
-        if current_pos < interval.start:
-            new_intervals.append(
-                QueryLineInterval(current_pos, interval.start - 1, parent_uuid)
-            )
-        new_intervals.append(interval)
-        current_pos = interval.end + 1
-
-    if current_pos < idx:
-        new_intervals.append(QueryLineInterval(current_pos, idx - 1, parent_uuid))
-
-    return new_intervals
+        offset += len(text)
+        line = end_line
+        if child_uuid is not None:
+            if owners[-1][0] == child_uuid:
+                owners.pop()
+            else:
+                owners.append((child_uuid, offset))
+    # The final empty line / EOF belongs to the enclosing query, not a child
+    # whose closing marker precedes it.
+    if not intervals or intervals[-1].end < line:
+        intervals.append(
+            QueryLineInterval(line, line, parent_uuid, offset, offset, offset)
+        )
+    return intervals
 
 
 def create_prompt_column_from_template(
@@ -2814,16 +2794,21 @@ def create_prompt_column_from_template(
 def get_plan_from_line_numbers(
     plan_node: Union["SnowflakePlan", "Selectable"],
     line_number: int,
+    position: Optional[int] = None,
 ) -> "SnowflakePlan":
-    """
-    Given a parent plan node and a line number, return the plan node that contains the line number.
-    Each parent node has a list of disjoint query line intervals, which are sorted by start line number,
-    and each interval is associated with a plan node uuid. Each node either knows it is responsible for
-    the lines in the interval if its uuid is the same as the interval's uuid, or that one of its descendants
-    is responsible otherwise. If we find that the descendant is responsible, then we subtract the offset created
-    by the parent before recursively searching the child. For example, if the parent is responsible for lines 0-10 and
-    its descendants are responsible for lines 11-20 and we are searching for line 15, we will search the child for line 4.
-    We raise ValueError if the line number does not fall within any interval.
+    """Return the owner of a SQL location, using columns when available."""
+    return _get_plan_from_sql_coordinates(plan_node, line_number, position)[0]
+
+
+def _get_plan_from_sql_coordinates(
+    plan_node: Union["SnowflakePlan", "Selectable"],
+    line_number: int,
+    position: Optional[int],
+) -> Tuple["SnowflakePlan", int, Optional[int]]:
+    """Return the owning plan and coordinates relative to its unstripped SQL.
+
+    Exact offsets distinguish inline children; older line-only metadata retains
+    the line-based lookup. Source-trace inheritance follows the existing lookup.
     """
     from snowflake.snowpark._internal.analyzer.select_statement import Selectable
 
@@ -2851,7 +2836,36 @@ def get_plan_from_line_numbers(
         if node.df_trace_nodes:
             df_trace_nodes = node.df_trace_nodes
         query_line_intervals = node.queries[-1].query_line_intervals
-        idx = find_interval_containing_line(query_line_intervals, line_number)
+        offset = None
+        if (
+            position is not None
+            and query_line_intervals
+            and all(
+                interval.start_offset is not None for interval in query_line_intervals
+            )
+        ):
+            sql = node.queries[-1].sql
+            lines = sql.split("\n")
+            if not 0 <= line_number < len(lines) or not 0 <= position <= len(
+                lines[line_number]
+            ):
+                raise ValueError("SQL error coordinates are outside the query")
+            offset = sum(len(line) + 1 for line in lines[:line_number]) + position
+            left, right = 0, len(query_line_intervals)
+            while left < right:
+                mid = (left + right) // 2
+                if query_line_intervals[mid].start_offset <= offset:
+                    left = mid + 1
+                else:
+                    right = mid
+            idx = left - 1
+            if idx < 0 or offset >= query_line_intervals[idx].end_offset:
+                # EOF is owned by the query, rather than a child ending there.
+                if offset == len(sql):
+                    return node, line_number, position
+                raise ValueError("SQL error coordinates are outside the intervals")
+        else:
+            idx = find_interval_containing_line(query_line_intervals, line_number)
         if idx >= 0:
             uuid = query_line_intervals[idx].uuid
             # When the plan compiler regenerates a plan from its source selectable, the plan
@@ -2861,17 +2875,28 @@ def get_plan_from_line_numbers(
                 isinstance(source_plan, Selectable) and source_plan.uuid == uuid
             ):
                 node.df_trace_nodes = df_trace_nodes
-                return node
+                return node, line_number, position
             else:
                 for child in node.children_plan_nodes:
                     if child.uuid == uuid:
-                        stack.append(
-                            (
-                                child,
-                                line_number - query_line_intervals[idx].start,
-                                df_trace_nodes,
+                        child_line = line_number - query_line_intervals[idx].start
+                        if offset is not None:
+                            interval = query_line_intervals[idx]
+                            child_sql = (
+                                child.sql_query
+                                if isinstance(child, Selectable)
+                                else child.queries[-1].sql
                             )
-                        )
+                            child_offset = (
+                                offset - interval.start_offset + interval.child_offset
+                            )
+                            child_line = child_sql.count("\n", 0, child_offset)
+                            position = (
+                                child_offset
+                                - child_sql.rfind("\n", 0, child_offset)
+                                - 1
+                            )
+                        stack.append((child, child_line, df_trace_nodes))
                         break
         else:
             raise ValueError(
