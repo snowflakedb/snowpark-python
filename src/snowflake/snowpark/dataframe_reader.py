@@ -1541,20 +1541,27 @@ class DataFrameReader:
               how the fields are extracted. Without one, the answer to the prompt is
               returned as text.
 
-        The returned DataFrame has one row per document, with these columns:
+        The returned DataFrame has one row per document. Its columns, in order, depend on
+        whether the read parses or extracts:
 
-            - no ``schema`` or ``prompt``: ``SOURCE_FILE``, ``TOTAL_PAGES`` and
-              ``CONTENT`` (the text of the whole document).
-            - ``schema``: ``SOURCE_FILE``, one column per schema field, and
-              ``EXTRACTION_SCORES``. ``EXTRACTION_SCORES`` is an object that maps each
-              top-level schema field to a confidence score between 0 and 1 for its
-              extracted value (one score for a whole array or object field). The
-              scores are not calibrated probabilities, and a field without a score is
-              left out.
-            - ``prompt`` only: ``SOURCE_FILE`` and ``RESPONSE``.
+            - Parsing (no ``schema`` or ``prompt``): ``SOURCE_FILE`` (``FileType``),
+              ``TOTAL_PAGES`` (``LongType``), ``CONTENT`` (``StringType``, the text of
+              the whole document) and ``"_document_error"``.
+            - Extraction (``schema``): ``SOURCE_FILE`` (``FileType``), one column per
+              top-level schema field, ``EXTRACTION_SCORES`` (``VariantType``),
+              ``INPUT_TOKENS`` and ``OUTPUT_TOKENS`` (``LongType``) and
+              ``"_document_error"``. A field's column is typed by its ``type``:
+              ``"string"`` is ``StringType``, ``"number"`` is ``DoubleType``,
+              ``"integer"`` is ``LongType`` and ``"boolean"`` is ``BooleanType``;
+              arrays, objects and fields without a type are ``VariantType``.
+              ``EXTRACTION_SCORES`` maps each top-level field to a confidence score
+              between 0 and 1 for its extracted value (one score for a whole array or
+              object field). With a ``prompt`` and no ``schema``, ``RESPONSE``
+              (``StringType``), the model's answer, takes the place of the field
+              columns and ``EXTRACTION_SCORES``.
 
-        A read with a ``schema`` or a ``prompt`` also has ``INPUT_TOKENS`` and
-        ``OUTPUT_TOKENS``: the token usage AI_COMPLETE reports for the document. Input
+        ``INPUT_TOKENS`` and ``OUTPUT_TOKENS`` are the token usage AI_COMPLETE reports
+        for the document. Input
         tokens cover everything sent to the model for it (the document, the prompt and
         the schema). Use them as a cost estimate: billing can be higher, for example when
         Snowflake retries a model call internally, and the billed usage is in
@@ -1563,34 +1570,12 @@ class DataFrameReader:
         type is not supported. Parsing is billed per page, which ``TOTAL_PAGES``
         reports. A schema field cannot be named like one of these columns.
 
-        Every read also has a case-sensitive ``"_document_error"`` column (quote the name
-        when you select it). A document that fails does not fail the read: its row holds
-        an array of ``{stage, message}`` entries describing what went wrong, and
-        ``NULL`` when the document succeeded. A read stops early with an error when most
-        of its documents fail, or when document extraction is not available to the
-        account.
-
-        The output columns, in order, with their types:
-
-            - ``SOURCE_FILE`` (:class:`~snowflake.snowpark.types.FileType`): every
-              read.
-            - no ``schema`` or ``prompt``: ``TOTAL_PAGES``
-              (:class:`~snowflake.snowpark.types.LongType`) and ``CONTENT``
-              (:class:`~snowflake.snowpark.types.StringType`).
-            - ``schema``: one column per top-level schema field, typed by the field's
-              ``type``: ``"string"`` is :class:`~snowflake.snowpark.types.StringType`,
-              ``"number"`` is :class:`~snowflake.snowpark.types.DoubleType`,
-              ``"integer"`` is :class:`~snowflake.snowpark.types.LongType` and
-              ``"boolean"`` is :class:`~snowflake.snowpark.types.BooleanType`. Arrays,
-              objects and fields without a type are
-              :class:`~snowflake.snowpark.types.VariantType`. Then
-              ``EXTRACTION_SCORES`` (:class:`~snowflake.snowpark.types.VariantType`).
-            - ``prompt`` only: ``RESPONSE``
-              (:class:`~snowflake.snowpark.types.StringType`).
-            - ``schema`` or ``prompt``: ``INPUT_TOKENS`` and ``OUTPUT_TOKENS``
-              (:class:`~snowflake.snowpark.types.LongType`).
-            - ``"_document_error"`` (:class:`~snowflake.snowpark.types.ArrayType`):
-              every read.
+        Every read also has a case-sensitive ``"_document_error"`` column
+        (``ArrayType``; quote the name when you select it). A document that fails does
+        not fail the read: its row holds an array of ``{stage, message}`` entries
+        describing what went wrong, and ``NULL`` when the document succeeded. A read
+        stops early with an error when most of its documents fail, or when document
+        extraction is not available to the account.
 
         Note:
             When ``documents()`` is called from inside a stored procedure, that
