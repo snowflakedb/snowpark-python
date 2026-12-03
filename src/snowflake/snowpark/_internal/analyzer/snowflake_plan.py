@@ -248,8 +248,7 @@ class SnowflakePlan(LogicalPlan):
                         pass
 
                     if debug_context_arr:
-                        debug_header = "\n\n--- Additional Debug Information ---\n"
-                        debug_context = debug_header + "\n".join(debug_context_arr)
+                        debug_context = "\n" + "\n".join(debug_context_arr)
                     else:
                         debug_context = ""
 
@@ -335,10 +334,10 @@ class SnowflakePlan(LogicalPlan):
                                             node.quoted_identifiers
                                         )
 
-                            # No context available to enhance error message
+                            # No column identifiers available to enhance error message
                             if not quoted_identifiers:
                                 ne = SnowparkClientExceptionMessages.SQL_EXCEPTION_FROM_PROGRAMMING_ERROR(
-                                    e
+                                    e, debug_context=debug_context
                                 )
                                 raise ne.with_traceback(tb) from None
 

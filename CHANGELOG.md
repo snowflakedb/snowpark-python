@@ -9,6 +9,7 @@
 #### Improvements
 
 - Removed `Session.debug` (Experimental, added in 1.57.0). The debug features are configured for every session with `snowflake.snowpark.context.configure_development_features` (Experimental).
+- `enable_trace_sql_errors_to_dataframe` in `snowflake.snowpark.context.configure_development_features` (Experimental) now reports the mapped Python source under a `DataFrame operation that produced the failing SQL:` heading, as `File "<path>", line N` (or `lines N-M`) followed by the source code of the operation, for both line-numbered and line-less SQL errors. The `--- Additional Debug Information ---` separator is no longer added before the debug information of an error.
 
 #### Bug Fixes
 

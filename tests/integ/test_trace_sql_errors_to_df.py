@@ -3,31 +3,24 @@
 #
 
 import os
-import re
 import sys
 
 import pytest
+
 import snowflake.snowpark.context as context
 from snowflake.snowpark import Row
-
+from snowflake.snowpark._internal.analyzer.snowflake_plan import PlanQueryType
 from snowflake.snowpark._internal.utils import (
     AstFlagSource,
+    TempObjectType,
     is_ast_enabled,
     set_ast_state,
 )
 from snowflake.snowpark.exceptions import SnowparkSQLException
-from snowflake.snowpark.functions import (
-    col,
-    length,
-    lit,
-    sql_expr,
-    sum,
-    when,
-)
+from snowflake.snowpark.functions import col, length, lit, sql_expr, sum, when
 from snowflake.snowpark.types import IntegerType
-from snowflake.snowpark._internal.analyzer.snowflake_plan import PlanQueryType
-from snowflake.snowpark._internal.utils import TempObjectType
 from snowflake.snowpark.window import Window
+from tests.integ.df_trace_utils import mapped_source_locations, src
 from tests.utils import Utils
 
 pytestmark = [
@@ -76,21 +69,15 @@ def test_python_source_location_in_sql_error(session):
     df2 = df1.select(col("x") + col("a"))
     with pytest.raises(SnowparkSQLException) as ex:
         df2.collect()
-    assert "SQL compilation error corresponds to Python source" in str(
-        ex.value.debug_context
-    )
-    line_number = Utils.get_current_line_number_sys()
-    assert f"line {line_number - 6}" in str(ex.value.debug_context)
+    assert _mapped_lines(ex) == [src('df1.select(col("x") + col("a"))').line]
 
 
 def _mapped_lines(ex) -> list:
     """The lines of this file that the debug context maps the SQL error to."""
     return [
-        int(line)
-        for line in re.findall(
-            re.escape(os.path.basename(__file__)) + r": line (\d+)",
-            str(ex.value.debug_context),
-        )
+        start
+        for filename, start, _ in mapped_source_locations(str(ex.value.debug_context))
+        if filename == __file__
     ]
 
 
@@ -420,12 +407,7 @@ def test_lifted_sort_keeps_original_trace_owner(session, multiline, monkeypatch)
         f"SQL compilation error: error line {sql_line + 1} at position {position}\ninvalid identifier 'A'",
         executed_sql,
     )
-    assert [
-        int(line)
-        for line in re.findall(
-            re.escape(os.path.basename(__file__)) + r": line (\d+)", message
-        )
-    ] == [sort_line]
+    assert mapped_source_locations(message) == [(__file__, sort_line, sort_line)]
 
 
 def test_sql_error_of_another_query_reports_all_operations(session, multiline):
@@ -454,11 +436,10 @@ def test_python_source_location_in_session_sql(session):
     )
     with pytest.raises(SnowparkSQLException) as ex:
         df3.show()
-    assert "SQL compilation error corresponds to Python source" in str(
-        ex.value.debug_context
-    )
-    line_number = Utils.get_current_line_number_sys()
-    assert f"lines {line_number - 8}-{line_number - 6}" in str(ex.value.debug_context)
+    call = src("session.sql...")
+    assert mapped_source_locations(str(ex.value.debug_context)) == [
+        (call.path, call.line, call.position[2])
+    ]
 
 
 def test_join_ambiguous_column_error(session):
@@ -468,11 +449,7 @@ def test_join_ambiguous_column_error(session):
     df_error = joined.select(col("id"))
     with pytest.raises(SnowparkSQLException) as ex:
         df_error.collect()
-    assert "SQL compilation error corresponds to Python source" in str(
-        ex.value.debug_context
-    )
-    line_number = Utils.get_current_line_number_sys()
-    assert f"line {line_number - 6}" in str(ex.value.debug_context)
+    assert _mapped_lines(ex) == [src('joined.select(col("id"))').line]
 
 
 def test_window_function_error(session):
@@ -483,11 +460,7 @@ def test_window_function_error(session):
     df_error = df.select(col("value"), sum(col("value")).over(window_spec))
     with pytest.raises(SnowparkSQLException) as ex:
         df_error.collect()
-    assert "SQL compilation error corresponds to Python source" in str(
-        ex.value.debug_context
-    )
-    line_number = Utils.get_current_line_number_sys()
-    assert f"line {line_number - 6}" in str(ex.value.debug_context)
+    assert _mapped_lines(ex) == [src("df.select...").line]
 
 
 def test_invalid_identifier_error_message(session):
@@ -502,9 +475,9 @@ def test_invalid_identifier_error_message(session):
         in str(ex.value)
     )
     assert "Do you mean '\"abc\"'?" in str(ex.value)
-    assert "SQL compilation error corresponds to Python source" in str(ex.value)
+    assert "\nDataFrame operation that produced the failing SQL:\n" in str(ex.value)
     line_number = Utils.get_current_line_number_sys()
-    assert f"line {line_number - 9}" in str(ex.value)
+    assert _mapped_lines(ex) == [line_number - 9]
 
     with pytest.raises(SnowparkSQLException) as ex:
         df.select("_ab").collect()
@@ -514,9 +487,9 @@ def test_invalid_identifier_error_message(session):
         in str(ex.value)
     )
     assert "Do you mean '\"abd\"' or '\"abc\"'?" in str(ex.value)
-    assert "SQL compilation error corresponds to Python source" in str(ex.value)
+    assert "\nDataFrame operation that produced the failing SQL:\n" in str(ex.value)
     line_number = Utils.get_current_line_number_sys()
-    assert f"line {line_number - 8}" in str(ex.value)
+    assert _mapped_lines(ex) == [line_number - 8]
 
     with pytest.raises(SnowparkSQLException) as ex:
         df.select('"abC"').collect()
@@ -526,18 +499,18 @@ def test_invalid_identifier_error_message(session):
         in str(ex.value)
     )
     assert "Do you mean" not in str(ex.value)
-    assert "SQL compilation error corresponds to Python source" in str(ex.value)
+    assert "\nDataFrame operation that produced the failing SQL:\n" in str(ex.value)
     line_number = Utils.get_current_line_number_sys()
-    assert f"line {line_number - 8}" in str(ex.value)
+    assert _mapped_lines(ex) == [line_number - 8]
 
     df = session.create_dataframe([list(range(20))], schema=[str(i) for i in range(20)])
     with pytest.raises(
         SnowparkSQLException, match="There are existing quoted column identifiers:*..."
     ) as ex:
         df.select("20").collect()
-    assert "SQL compilation error corresponds to Python source" in str(ex.value)
+    assert "\nDataFrame operation that produced the failing SQL:\n" in str(ex.value)
     line_number = Utils.get_current_line_number_sys()
-    assert f"line {line_number - 2}" in str(ex.value)
+    assert _mapped_lines(ex) == [line_number - 2]
 
     df = session.create_dataframe([1, 2, 3], schema=["A"])
     with pytest.raises(
@@ -545,9 +518,9 @@ def test_invalid_identifier_error_message(session):
     ) as ex:
         df.select("B").schema
     assert "There are existing quoted column identifiers: ['\"A\"']" in str(ex.value)
-    assert "SQL compilation error corresponds to Python source" in str(ex.value)
+    assert "\nDataFrame operation that produced the failing SQL:\n" in str(ex.value)
     line_number = Utils.get_current_line_number_sys()
-    assert f"line {line_number - 3}" in str(ex.value)
+    assert _mapped_lines(ex) == [line_number - 3]
 
 
 @pytest.fixture(params=[True, False], ids=["simplifier", "no_simplifier"])
@@ -1236,13 +1209,17 @@ def test_sql_error_in_query_before_or_after_pre_actions(
             setattr(session, name, value)
     debug_context = str(ex.value.debug_context)
     if expected_lines is None:
-        assert "SQL compilation error corresponds to Python source" not in debug_context
+        assert (
+            "\nDataFrame operation that produced the failing SQL:\n"
+            not in debug_context
+        )
         return
-    assert "SQL compilation error corresponds to Python source" in debug_context
+    assert "\nDataFrame operation that produced the failing SQL:\n" in debug_context
+    mapped_lines = _mapped_lines(ex)
     for line in expected_lines:
-        assert f"line {line}" in debug_context
+        assert line in mapped_lines
     for line in unexpected_lines:
-        assert f"line {line}" not in debug_context
+        assert line not in mapped_lines
 
 
 def test_pre_action_owner_carries_session_sql_trace_node(session):

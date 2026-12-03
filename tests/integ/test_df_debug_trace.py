@@ -41,19 +41,24 @@ pytestmark = [
 
 
 @pytest.fixture(autouse=True)
-def setup(request, session):
+def setup(request, session, monkeypatch):
     original = session.ast_enabled
-    # The dataframe trace does not use the AST collection; keep it off to make sure.
-    set_ast_state(AstFlagSource.TEST, False)
-    context.configure_development_features(enable_dataframe_trace_on_error=True)
-    if SNOWPARK_PYTHON_DATAFRAME_TRANSFORM_TRACE_LENGTH in os.environ:
-        del os.environ[SNOWPARK_PYTHON_DATAFRAME_TRANSFORM_TRACE_LENGTH]
-    yield
-    assert not is_ast_enabled(), "the debug features must not turn the AST on"
-    context.configure_development_features(enable_dataframe_trace_on_error=False)
-    set_ast_state(AstFlagSource.TEST, original)
-    if SNOWPARK_PYTHON_DATAFRAME_TRANSFORM_TRACE_LENGTH in os.environ:
-        del os.environ[SNOWPARK_PYTHON_DATAFRAME_TRANSFORM_TRACE_LENGTH]
+    for flag in (
+        "_debug_eager_schema_validation",
+        "_enable_dataframe_trace_on_error",
+        "_enable_trace_sql_errors_to_dataframe",
+    ):
+        monkeypatch.setattr(context, flag, False)
+    monkeypatch.delenv(SNOWPARK_PYTHON_DATAFRAME_TRANSFORM_TRACE_LENGTH, raising=False)
+    try:
+        # The dataframe trace does not use the AST collection; keep it off to make sure.
+        set_ast_state(AstFlagSource.TEST, False)
+        context.configure_development_features(enable_dataframe_trace_on_error=True)
+        yield
+        assert not is_ast_enabled(), "the debug features must not turn the AST on"
+    finally:
+        set_ast_state(AstFlagSource.TEST, original)
+        os.environ.pop(SNOWPARK_PYTHON_DATAFRAME_TRANSFORM_TRACE_LENGTH, None)
 
 
 if sys.version_info >= (3, 11):
@@ -85,7 +90,12 @@ DF_GEN2_WITH_LOC_PATTERN = (
 
 
 def check_df_debug_lineage(expected_lineage, exc_info, total_length):
-    assert str(exc_info.value).count("--- Additional Debug Information ---") == 1
+    assert (
+        str(exc_info.value).count(
+            "Trace of the most recent dataframe operations associated with the error"
+        )
+        == 1
+    )
 
     assert (
         re.search(
@@ -328,7 +338,12 @@ def test_lineage_trace_for_missing_table_error_raised_during_construction(sessio
     with pytest.raises(SnowparkSQLException) as exc_info:
         session.table("NON_EXISTENT_TABLE_FOR_TRACE").select("A")
 
-    assert str(exc_info.value).count("--- Additional Debug Information ---") == 1
+    assert (
+        str(exc_info.value).count(
+            "Trace of the most recent dataframe operations associated with the error"
+        )
+        == 1
+    )
     assert (
         "Trace of the most recent dataframe operations associated with the error"
         in str(exc_info.value)
