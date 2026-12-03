@@ -70,6 +70,168 @@ def setup(request, session, monkeypatch):
         set_ast_state(AstFlagSource.TEST, original)
 
 
+@pytest.mark.parametrize("action", ["schema", "with_column", "collect"])
+@pytest.mark.parametrize("simplifier", [False, True])
+@pytest.mark.parametrize("cte", [False, True])
+@pytest.mark.parametrize("trace_on_error", [False, True])
+def test_join_schema_coordinates(
+    session, action, simplifier, cte, trace_on_error, multiline
+):
+    from unittest import mock
+    from snowflake.snowpark.functions import array_construct
+    from snowflake.snowpark._internal.analyzer import snowflake_plan
+
+    from contextlib import ExitStack
+
+    original = session.sql_simplifier_enabled, session.cte_optimization_enabled
+    original_debug = {
+        "enable_trace_sql_errors_to_dataframe": context._enable_trace_sql_errors_to_dataframe,
+        "enable_dataframe_trace_on_error": context._enable_dataframe_trace_on_error,
+        "enable_eager_schema_validation": context._debug_eager_schema_validation,
+    }
+    session.sql_simplifier_enabled = simplifier
+    session.cte_optimization_enabled = cte
+    try:
+        with ExitStack() as cleanup:
+            cleanup.callback(context.configure_development_features, **original_debug)
+            context.configure_development_features(
+                enable_trace_sql_errors_to_dataframe=True,
+                enable_dataframe_trace_on_error=trace_on_error,
+                enable_eager_schema_validation=False,
+            )
+            left = (
+                session.create_dataframe([[1, 2]], schema=["a", "b"])
+                .filter(col("a") > 0)
+                .select("a", "b")
+            )
+            right = (
+                session.create_dataframe([[3, 4]], schema=["c", "d"])
+                .filter(col("c") > 0)
+                .select("c", "d")
+            )
+            culprit = Utils.get_current_line_number_sys() + 1
+            bad = left.join(right, (col("a") + array_construct(col("c"))) > 0)
+            schema_sql = bad._plan.schema_query
+            execution_sql = bad._plan.queries[-1].sql
+            assert schema_sql != execution_sql
+            original_mapper = snowflake_plan.get_python_source_from_sql_error
+
+            def map_without_queries(*args):
+                with mock.patch.object(
+                    session,
+                    "_get_result_attributes",
+                    side_effect=AssertionError("diagnostic describe"),
+                ), mock.patch.object(
+                    session._conn,
+                    "run_query",
+                    side_effect=AssertionError("diagnostic query"),
+                ):
+                    return original_mapper(*args)
+
+            phase = action
+            with mock.patch.object(
+                snowflake_plan,
+                "get_python_source_from_sql_error",
+                side_effect=map_without_queries,
+            ) as mapper:
+                with pytest.raises(SnowparkSQLException) as ex:
+                    if action == "schema":
+                        bad.schema
+                    elif action == "with_column":
+                        extended = bad.with_column("e", lit(1))
+                        phase = "collect"
+                        extended.collect()
+                    else:
+                        bad.collect()
+            assert _mapped_lines(ex) == [culprit]
+            assert mapper.call_count == 1
+            assert (
+                "Trace of the most recent dataframe operations"
+                in (ex.value.debug_context or "")
+            ) == trace_on_error
+            assert phase == (
+                "collect" if action == "with_column" and simplifier else action
+            )
+            if phase != "collect":
+                assert ex.value.query.strip() == schema_sql.strip()
+            elif action == "collect":
+                assert ex.value.query.strip() == execution_sql.strip()
+    finally:
+        session.sql_simplifier_enabled, session.cte_optimization_enabled = original
+
+
+@pytest.mark.parametrize("simplifier", [False, True])
+@pytest.mark.parametrize("cte", [False, True])
+@pytest.mark.parametrize("wrapper", ["sort", "limit", "filter", "nested_project"])
+def test_schema_mapping_preserves_inherited_context(
+    session, simplifier, cte, wrapper, multiline
+):
+    from contextlib import ExitStack
+    from unittest import mock
+
+    from snowflake.snowpark._internal.analyzer import snowflake_plan
+    from snowflake.snowpark._internal.analyzer.select_statement import Selectable
+    from snowflake.snowpark.functions import array_construct
+
+    original = session.sql_simplifier_enabled, session.cte_optimization_enabled
+    original_debug = {
+        "enable_trace_sql_errors_to_dataframe": context._enable_trace_sql_errors_to_dataframe,
+        "enable_dataframe_trace_on_error": context._enable_dataframe_trace_on_error,
+        "enable_eager_schema_validation": context._debug_eager_schema_validation,
+    }
+    mapper = snowflake_plan.get_python_source_from_sql_error
+
+    def guarded_mapper(*args):
+        with ExitStack() as stack:
+            for owner, method in (
+                (session, "_get_result_attributes"),
+                (session._conn, "run_query"),
+                (Selectable, "get_snowflake_plan"),
+            ):
+                stack.enter_context(
+                    mock.patch.object(
+                        owner, method, side_effect=AssertionError("diagnostic SQL")
+                    )
+                )
+            return mapper(*args)
+
+    try:
+        session.sql_simplifier_enabled = simplifier
+        session.cte_optimization_enabled = cte
+        context.configure_development_features(
+            enable_trace_sql_errors_to_dataframe=True,
+            enable_dataframe_trace_on_error=True,
+            enable_eager_schema_validation=False,
+        )
+        source = session.sql("SELECT 1 AS A")
+        culprit = Utils.get_current_line_number_sys() + 1
+        bad = source.select((col("A") + array_construct(col("A"))).alias("B"))
+        with mock.patch.object(
+            snowflake_plan,
+            "get_python_source_from_sql_error",
+            side_effect=guarded_mapper,
+        ) as guarded:
+            with pytest.raises(SnowparkSQLException) as caught:
+                if wrapper == "sort":
+                    result = bad.sort("B")
+                elif wrapper == "limit":
+                    result = bad.limit(1)
+                elif wrapper == "filter":
+                    result = bad.filter(col("B") > 0)
+                else:
+                    result = bad.limit(1).select((col("B") + 1).alias("C"))
+                result.schema
+        mapping = caught.value.debug_context.split("Trace of the most recent")[0]
+        assert f"{__file__}: line {culprit}" in mapping
+        assert "Trace of the most recent" in caught.value.debug_context
+        assert caught.value.conn_error is not None
+        assert caught.value.sfqid == caught.value.conn_error.sfqid
+        assert guarded.call_count == 1
+    finally:
+        context.configure_development_features(**original_debug)
+        session.sql_simplifier_enabled, session.cte_optimization_enabled = original
+
+
 def test_python_source_location_in_sql_error(session):
     df = session.create_dataframe([[1, 2], [3, 4]], schema=["a", "b"])
     df1 = df.select(col("a").alias("x"), col("b").alias("y"))
