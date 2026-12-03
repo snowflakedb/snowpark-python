@@ -699,10 +699,10 @@ def _plan_with_query(sql, intervals, uuid="top", schema_query=None):
 def test_resolve_error_line_uses_the_plan_for_its_own_sql():
     plan = _plan_with_query(" SELECT 1\nFROM t", [QueryLineInterval(0, 1, "top")])
     # no executed sql known, the same sql (it is stripped before it is sent), the schema query
-    assert _resolve_error_line(plan, 1, 0, None) == (plan, 1)
-    assert _resolve_error_line(plan, 1, 0, "SELECT 1\nFROM t") == (plan, 1)
+    assert _resolve_error_line(plan, 1, 0, None) == (plan, 1, 0)
+    assert _resolve_error_line(plan, 1, 0, "SELECT 1\nFROM t") == (plan, 1, 0)
     plan.schema_query = "SELECT 1\nFROM t LIMIT 0"
-    assert _resolve_error_line(plan, 1, 0, "SELECT 1\nFROM t LIMIT 0") == (plan, 1)
+    assert _resolve_error_line(plan, 1, 0, "SELECT 1\nFROM t LIMIT 0") == (plan, 1, 0)
 
 
 def test_resolve_error_line_fills_in_placeholders():
@@ -712,7 +712,7 @@ def test_resolve_error_line_fills_in_placeholders():
         [QueryLineInterval(0, 1, "top")],
     )
     executed = "SELECT *\nFROM (SELECT * FROM TABLE(RESULT_SCAN('01c83c55-0a1c-4195-000c-a91555b7ea9f')))"
-    assert _resolve_error_line(plan, 1, 0, executed) == (plan, 1)
+    assert _resolve_error_line(plan, 1, 0, executed) == (plan, 1, 0)
     # another query is still not mapped with these intervals
     assert _resolve_error_line(plan, 1, 0, "SELECT *\nFROM other") is None
     # e.g. a reader: the name of its temp file format is filled in when it runs
@@ -723,7 +723,7 @@ def test_resolve_error_line_fills_in_placeholders():
     executed = (
         "SELECT $1\nFROM @s/a.csv( FILE_FORMAT  => 'SNOWPARK_TEMP_FILE_FORMAT_J6N7')"
     )
-    assert _resolve_error_line(plan, 1, 0, executed) == (plan, 1)
+    assert _resolve_error_line(plan, 1, 0, executed) == (plan, 1, 0)
 
 
 def test_resolve_error_line_skips_unknown_rewritten_sql():
@@ -759,18 +759,19 @@ def test_resolve_error_line_maps_through_cte_segments():
 
     # "FROM t" is the second line of the definition
     line = next(i for i, text in enumerate(lines) if text.startswith("FROM t"))
-    assert _resolve_error_line(top, line, 0, compiled_sql) == (definition_plan, 1)
+    assert _resolve_error_line(top, line, 0, compiled_sql) == (definition_plan, 1, 0)
     # "WHERE B > 0" is the fourth line of the body
     line = next(i for i, text in enumerate(lines) if text.startswith("WHERE"))
-    assert _resolve_error_line(top, line, 6, compiled_sql) == (body_plan, 3)
+    assert _resolve_error_line(top, line, 6, compiled_sql) == (body_plan, 3, 6)
     # a line with the end of the definition and the start of the body: the position decides
     line = next(i for i, text in enumerate(lines) if text.startswith("FROM t"))
-    assert _resolve_error_line(top, line, 0, compiled_sql) == (definition_plan, 1)
+    assert _resolve_error_line(top, line, 0, compiled_sql) == (definition_plan, 1, 0)
     assert _resolve_error_line(top, line, len(lines[line]) - 1, compiled_sql) == (
         body_plan,
         0,
+        0,
     )
-    assert _resolve_error_line(top, 0, start, compiled_sql) == (definition_plan, 0)
+    assert _resolve_error_line(top, 0, start, compiled_sql) == (definition_plan, 0, 0)
     # a line past the end is not mapped
     assert _resolve_error_line(top, len(lines) + 3, 0, compiled_sql) is None
 
@@ -795,10 +796,12 @@ def test_resolve_error_line_single_line_query():
     assert _resolve_error_line(top, 0, compiled_sql.index("FROM t"), compiled_sql) == (
         definition_plan,
         0,
+        definition.index("FROM t"),
     )
     assert _resolve_error_line(top, 0, compiled_sql.index("WHERE"), compiled_sql) == (
         body_plan,
         0,
+        body.index("WHERE"),
     )
 
 
@@ -877,19 +880,19 @@ def test_get_python_source_from_sql_error_own_operations(executed_sql, expected_
         [source, child_op, own_op], sql="SELECT 1", schema_query="SELECT 0"
     )
     with mock.patch(
-        "snowflake.snowpark._internal.utils.get_plan_from_line_numbers",
-        return_value=matched,
+        "snowflake.snowpark._internal.utils._get_plan_from_sql_coordinates",
+        return_value=(matched, 0, 4),
     ) as get_plan:
         message = get_python_source_from_sql_error(
             top_plan,
-            "SQL compilation error: error line 2 at position 4\ninvalid identifier",
+            "SQL compilation error: error line 1 at position 4\ninvalid identifier",
             executed_sql,
         )
     assert [
         int(line) for line in re.findall(r"f\.py: line (\d+)", message)
     ] == expected_lines
-    if expected_lines:
-        get_plan.assert_called_once_with(top_plan, 1)
+    if expected_lines and executed_sql != "SELECT 0":
+        get_plan.assert_called_once_with(top_plan, 0, 4)
 
 
 _FLATTENED_SQL = 'SELECT\n    "A",\n    UPPER(b, a) AS "C"\nFROM (\n    SELECT 1\n)\nWHERE\n    ("A" > 0)'
@@ -1437,8 +1440,8 @@ def test_get_python_source_from_sql_error_flattened_statement(statement_cached):
         plan.source_plan._sql_query = None
     message = "SQL compilation error: error line 3 at position 10\ntoo many arguments"
     with mock.patch(
-        "snowflake.snowpark._internal.utils.get_plan_from_line_numbers",
-        return_value=plan,
+        "snowflake.snowpark._internal.utils._get_plan_from_sql_coordinates",
+        return_value=(plan, 2, 10),
     ):
         assert get_python_source_from_sql_error(plan, message, _FLATTENED_SQL) == (
             "\nSQL compilation error corresponds to Python source at f.py: line 2.\n"
@@ -1451,10 +1454,8 @@ def test_get_python_source_from_sql_error_flattened_statement(statement_cached):
         # the schema query of the plan: no part of the statement is known
         plan.df_trace_nodes = list(nodes)
         plan.schema_query = "SELECT 0"
-        assert (
-            get_python_source_from_sql_error(plan, message, "SELECT 0").count("f.py")
-            == 3
-        )
+        # These coordinates are outside this schema query.
+        assert get_python_source_from_sql_error(plan, message, "SELECT 0") == ""
 
 
 def test_resolve_error_line_maps_a_query_before_the_last_through_its_own_intervals():
@@ -1469,7 +1470,7 @@ def test_resolve_error_line_maps_a_query_before_the_last_through_its_own_interva
     last = Query("SELECT *\nFROM x")
     top._last_execution_queries = {PlanQueryType.QUERIES: [pre_action, last]}
     # line 2 only exists in the pre-action
-    assert _resolve_error_line(top, 2, 0, pre_action_sql) == (owner, None)
+    assert _resolve_error_line(top, 2, 0, pre_action_sql) == (owner, None, 0)
     # the owner of the line is not part of the plan (e.g. large query breakdown)
     pre_action.query_line_intervals = [QueryLineInterval(0, 2, "not_in_plan")]
     assert _resolve_error_line(top, 2, 0, pre_action_sql) is None

@@ -10,7 +10,7 @@ import sys
 import uuid as uuid_lib
 from collections import defaultdict, deque
 from enum import Enum
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
 from typing import (
     TYPE_CHECKING,
@@ -757,10 +757,12 @@ class SnowflakePlan(LogicalPlan):
         sql errors is enabled, we expect the last query to have an SQL query that is commented with
         the uuids of its children. We use these uuids to construct the query line intervals,
         and then remove the comments to get the final SQL query. When tracing sql errors is not enabled,
-        this function will do nothing.
+        existing markers must still be removed: the setting can change after generation.
         """
-        if not context._enable_trace_sql_errors_to_dataframe:
-            # No action is needed if feature is not enabled
+        tracing = context._enable_trace_sql_errors_to_dataframe
+        if not tracing and not any(
+            "\n-- " in sql for sql in (self.queries[-1].sql, self.schema_query or "")
+        ):
             return
         from snowflake.snowpark._internal.analyzer.select_statement import (
             Selectable,
@@ -2520,6 +2522,10 @@ class QueryLineInterval:
     start: int
     end: int
     uuid: str
+    # Exact ranges distinguish children sharing a line without changing SQL.
+    start_offset: Optional[int] = field(default=None, repr=False, compare=False)
+    end_offset: Optional[int] = field(default=None, repr=False, compare=False)
+    child_offset: int = field(default=0, repr=False, compare=False)
 
 
 @dataclass

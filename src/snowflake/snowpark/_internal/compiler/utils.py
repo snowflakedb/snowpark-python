@@ -351,6 +351,9 @@ def get_snowflake_plan_queries(
         # make a copy of the original query to avoid any update to the
         # original query object
         plan_queries = copy.copy(plan.queries)
+        # Keep the segment owner's SQL in the coordinate system of its intervals.
+        # Copying only the list would prepend WITH to the owner's Query as well.
+        plan_queries[-1] = copy.copy(plan_queries[-1])
         post_action_queries = copy.copy(plan.post_actions)
         table_names = []
         definition_queries = []
