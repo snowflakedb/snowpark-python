@@ -23,8 +23,6 @@ from snowflake.snowpark._internal.analyzer.snowflake_plan import (
     QueryLineInterval,
     SnowflakePlan,
 )
-from snowflake.snowpark import Session
-from snowflake.snowpark.functions import col
 from snowflake.snowpark._internal import debug_utils
 import snowflake.snowpark.context as snowpark_context
 from snowflake.snowpark.context import configure_development_features
@@ -1423,8 +1421,8 @@ def test_reresolved_query_intervals_keep_the_existing_owner(
     mock_session, monkeypatch, trace_enabled
 ):
     monkeypatch.setattr(
-        "snowflake.snowpark._internal.debug_config.enabled",
-        lambda session, name: trace_enabled,
+        "snowflake.snowpark.context._enable_trace_sql_errors_to_dataframe",
+        trace_enabled,
     )
     from snowflake.snowpark._internal.analyzer.unary_plan_node import Project
 
@@ -1475,7 +1473,7 @@ def offline_compiler_session(mock_server_connection, request):
     session._cte_optimization_enabled = False
     session._large_query_breakdown_enabled = True
     session._large_query_breakdown_complexity_bounds = (30, 80)
-    session.debug.set(trace_sql_errors_to_dataframe=True)
+    configure_development_features(enable_trace_sql_errors_to_dataframe=True)
     try:
         with mock.patch(
             "snowflake.snowpark._internal.compiler.large_query_breakdown.is_active_transaction",
@@ -2144,7 +2142,7 @@ def test_lqb_ctas_tracing_preserves_sql_bytes(
     session._use_scoped_temp_objects = scoped
     queries = []
     for trace in (False, True):
-        session.debug.set(trace_sql_errors_to_dataframe=trace)
+        configure_development_features(enable_trace_sql_errors_to_dataframe=trace)
         (
             session._enable_multiline_queries
             if build_multiline
@@ -2176,13 +2174,15 @@ def test_lqb_ctas_tracing_preserves_sql_bytes(
 @pytest.mark.parametrize("multiline", [False, True])
 @pytest.mark.parametrize("trace_enabled", [False, True])
 @pytest.mark.parametrize("plan_count", [1, 2])
+@pytest.mark.parametrize("lineage_enabled", [False, True])
 def test_generate_queries_does_not_annotate_input_plans(
-    mock_session, monkeypatch, trace_enabled, plan_count, multiline
+    mock_session, monkeypatch, trace_enabled, plan_count, multiline, lineage_enabled
 ):
     mock_session._generate_multiline_queries = multiline
+    monkeypatch.setattr(context, "_enable_dataframe_trace_on_error", lineage_enabled)
     monkeypatch.setattr(
-        "snowflake.snowpark._internal.debug_config.enabled",
-        lambda session, name: trace_enabled,
+        "snowflake.snowpark.context._enable_trace_sql_errors_to_dataframe",
+        trace_enabled,
     )
     plans = [
         SnowflakePlan(
@@ -2221,7 +2221,7 @@ def test_generate_queries_keeps_existing_segment_owners(
 ):
     mock_session._generate_multiline_queries = multiline
     monkeypatch.setattr(
-        "snowflake.snowpark._internal.debug_config.enabled", lambda session, name: True
+        "snowflake.snowpark.context._enable_trace_sql_errors_to_dataframe", True
     )
     child = SnowflakePlan([Query("SELECT 1")], None, session=mock_session)
     segments = [CteSegment(0, len(child.queries[-1].sql), child)]
@@ -2252,7 +2252,7 @@ def test_generated_segments_belong_to_cloned_plan(
         "snowflake.snowpark._internal.analyzer.analyzer_utils.NEW_LINE", new_line
     )
     monkeypatch.setattr(
-        "snowflake.snowpark._internal.debug_config.enabled", lambda session, name: True
+        "snowflake.snowpark.context._enable_trace_sql_errors_to_dataframe", True
     )
     # Segments are attached regardless of the global formatter state: the
     # diagnosis checks the layout of the cached SQL.
@@ -2278,8 +2278,8 @@ def test_cte_generation_does_not_mutate_input_plan(
     mock_session, monkeypatch, trace_enabled, clone
 ):
     monkeypatch.setattr(
-        "snowflake.snowpark._internal.debug_config.enabled",
-        lambda session, name: trace_enabled,
+        "snowflake.snowpark.context._enable_trace_sql_errors_to_dataframe",
+        trace_enabled,
     )
     definition = SnowflakePlan(
         [Query("SELECT ? AS A", params=[1])], None, session=mock_session

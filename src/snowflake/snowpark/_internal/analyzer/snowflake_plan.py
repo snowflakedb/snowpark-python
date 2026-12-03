@@ -1488,9 +1488,7 @@ class SnowflakePlanBuilder:
                         if creation_source == TableCreationSource.LARGE_QUERY_BREAKDOWN
                         and source_plan is not None
                         and analyzer_utils.NEW_LINE == "\n"
-                        and debug_config.enabled(
-                            self.session, "trace_sql_errors_to_dataframe"
-                        )
+                        and context._enable_trace_sql_errors_to_dataframe
                         else None
                     ),
                 ),
