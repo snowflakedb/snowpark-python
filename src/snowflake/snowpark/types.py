@@ -8,8 +8,19 @@ import datetime
 import json
 import re
 import sys
+import threading
 from enum import Enum
-from typing import Generic, List, Optional, Type, TypeVar, Union, Dict, Any
+from typing import (
+    TYPE_CHECKING,
+    Generic,
+    List,
+    Optional,
+    Type,
+    TypeVar,
+    Union,
+    Dict,
+    Any,
+)
 
 import snowflake.snowpark.context as context
 import snowflake.snowpark._internal.analyzer.expression as expression
@@ -1233,7 +1244,28 @@ class Timestamp(datetime.datetime, Generic[_T]):
     pass
 
 
-if installed_pandas:  # pragma: no cover
+if TYPE_CHECKING:  # pragma: no cover
+    # Type checkers cannot follow the lazy definition in _define_pandas_types(), so declare
+    # the names here. At runtime they are created on first access by the module __getattr__.
+    import pandas as _pandas
+    from typing_extensions import TypeVarTuple as _TypeVarTuple, Unpack as _Unpack
+
+    _PandasTT = _TypeVarTuple("_PandasTT")
+
+    class PandasSeries(_pandas.Series, Generic[_T]):
+        pass
+
+    class PandasDataFrame(_pandas.DataFrame, Generic[_Unpack[_PandasTT]]):
+        pass
+
+
+def _define_pandas_types() -> None:
+    """Defines ``PandasSeries`` and ``PandasDataFrame``, which subclass pandas classes.
+
+    This is deferred until one of the names is first accessed, so that importing this module
+    does not import pandas.
+    """
+    global PandasSeries, PandasDataFrame
 
     class PandasSeries(pandas.Series, Generic[_T]):
         """The type hint for annotating pandas Series data when registering UDFs."""
@@ -1266,3 +1298,16 @@ if installed_pandas:  # pragma: no cover
             """
 
             pass
+
+
+_pandas_types_lock = threading.Lock()
+
+
+def __getattr__(name: str):
+    if name in ("PandasSeries", "PandasDataFrame") and installed_pandas:
+        # Define both classes exactly once, even if several threads get here at the same time.
+        with _pandas_types_lock:
+            if name not in globals():
+                _define_pandas_types()
+        return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
