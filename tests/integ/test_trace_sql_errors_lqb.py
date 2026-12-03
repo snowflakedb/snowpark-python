@@ -9,6 +9,7 @@ import re
 
 import pytest
 
+from snowflake.snowpark import context
 from snowflake.snowpark._internal.analyzer.snowflake_plan import PlanQueryType
 from snowflake.snowpark.exceptions import SnowparkSQLException
 from snowflake.snowpark.functions import call_function, col, lit
@@ -26,7 +27,13 @@ _MAPPED_LINE = re.compile(r"line[s]? (\d+)")
 
 
 @pytest.fixture(autouse=True)
-def setup(session):
+def setup(session, monkeypatch):
+    for flag in (
+        "_debug_eager_schema_validation",
+        "_enable_dataframe_trace_on_error",
+        "_enable_trace_sql_errors_to_dataframe",
+    ):
+        monkeypatch.setattr(context, flag, False)
     old = (
         session._generate_multiline_queries,
         session._query_compilation_stage_enabled,
@@ -38,7 +45,7 @@ def setup(session):
     session._query_compilation_stage_enabled = True
     session._cte_optimization_enabled = False
     session._large_query_breakdown_complexity_bounds = (100, 200)
-    session.debug.set(trace_sql_errors_to_dataframe=True)
+    context.configure_development_features(enable_trace_sql_errors_to_dataframe=True)
     yield
     (
         session._enable_multiline_queries
@@ -283,7 +290,7 @@ def test_sql_is_unchanged_by_the_feature(session, multiline):
     )()
     session._large_query_breakdown_enabled = True
     on = _two_branches(session)[0]._plan.execution_queries
-    session.debug.set(trace_sql_errors_to_dataframe=False)
+    context.configure_development_features(enable_trace_sql_errors_to_dataframe=False)
     off = _two_branches(session)[0]._plan.execution_queries
     assert len(on[PlanQueryType.QUERIES]) > 1
     assert len(off[PlanQueryType.QUERIES]) > 1
@@ -444,7 +451,7 @@ def test_cte_final_query_error_reads_cached_sql(
 def test_cte_sql_is_unchanged_by_the_feature(session, multiline, bad):
     _cte_lqb_setup(session, multiline)
     on = _cte_breakdown(session, bad)[0]._plan.execution_queries
-    session.debug.set(trace_sql_errors_to_dataframe=False)
+    context.configure_development_features(enable_trace_sql_errors_to_dataframe=False)
     off = _cte_breakdown(session, bad)[0]._plan.execution_queries
     strip_names = re.compile(r"SNOWPARK_TEMP_(TABLE|CTE)_[A-Z0-9]+")
     for kind in (PlanQueryType.QUERIES, PlanQueryType.POST_ACTIONS):

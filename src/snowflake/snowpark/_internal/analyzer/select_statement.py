@@ -261,7 +261,7 @@ def _deepcopy_selectable_fields(
     to_selectable._uuid = from_selectable._uuid
     # Diagnostic-only fallback for SQL retained by a parent while execution caches
     # are cleared on the copy. Never use this plan for compilation.
-    if debug_config.enabled(from_selectable._session, "trace_sql_errors_to_dataframe"):
+    if context._enable_trace_sql_errors_to_dataframe:
         to_selectable._sql_error_plan = from_selectable._snowflake_plan or getattr(
             from_selectable, "_sql_error_plan", None
         )

@@ -5,7 +5,7 @@ import copy
 import dataclasses
 from typing import DefaultDict, Dict, Iterable, List, NamedTuple, Optional, Union
 
-from snowflake.snowpark._internal import debug_config
+from snowflake.snowpark import context
 
 from snowflake.snowpark._internal.analyzer.analyzer import Analyzer
 from snowflake.snowpark._internal.analyzer.expression import Attribute
@@ -120,8 +120,9 @@ class QueryGenerator(Analyzer):
                 self.resolved_with_query_block,
                 self.resolved_with_query_block_plan,
             )
-            if len(snowflake_plans) > 1 and debug_config.enabled(
-                snowflake_plan.session, "trace_sql_errors_to_dataframe"
+            if (
+                len(snowflake_plans) > 1
+                and context._enable_trace_sql_errors_to_dataframe
             ):
                 self._annotate_breakdown_query(snowflake_plan, plan_queries)
             # we deduplicate the queries and post actions generated across the logical

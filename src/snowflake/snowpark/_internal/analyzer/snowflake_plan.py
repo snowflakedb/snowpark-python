@@ -785,7 +785,7 @@ class SnowflakePlan(LogicalPlan):
         last_query.query_line_intervals = query_line_intervals
 
     def _copy_query_line_intervals(self, copied: "SnowflakePlan") -> None:
-        if debug_config.enabled(self.session, "trace_sql_errors_to_dataframe"):
+        if context._enable_trace_sql_errors_to_dataframe:
             # The SQL has already had its UUID comments removed. The constructor
             # cannot recover its child intervals; rebind the retained owners instead.
             owners = {self.uuid: copied.uuid}
@@ -823,7 +823,7 @@ class SnowflakePlan(LogicalPlan):
                 # The new plan sets the line intervals of its last query: copy the
                 # queries, so that the line intervals of this plan are kept.
                 [copy.copy(q) for q in (self.queries or [])]
-                if debug_config.enabled(self.session, "trace_sql_errors_to_dataframe")
+                if context._enable_trace_sql_errors_to_dataframe
                 else (self.queries.copy() if self.queries else []),
                 self.schema_query,
                 self.post_actions.copy() if self.post_actions else None,
@@ -1475,9 +1475,7 @@ class SnowflakePlanBuilder:
                         if creation_source == TableCreationSource.LARGE_QUERY_BREAKDOWN
                         and source_plan is not None
                         and analyzer_utils.NEW_LINE == "\n"
-                        and debug_config.enabled(
-                            self.session, "trace_sql_errors_to_dataframe"
-                        )
+                        and context._enable_trace_sql_errors_to_dataframe
                         else None
                     ),
                 ),

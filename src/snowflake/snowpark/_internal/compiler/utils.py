@@ -102,7 +102,7 @@ def resolve_and_update_snowflake_plan(
 
     # copy over the newly resolved fields to make it an in-place update
     node.queries = new_snowflake_plan.queries
-    if debug_config.enabled(node.session, "trace_sql_errors_to_dataframe"):
+    if context._enable_trace_sql_errors_to_dataframe:
         # Re-resolution gives the new plan a fresh UUID, but its queries are
         # installed on the existing node. Rebind only the new plan's own lines;
         # child UUIDs must still identify the same descendants.
