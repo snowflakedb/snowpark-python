@@ -968,6 +968,11 @@ def split_stage(path: str) -> Tuple[str, int]:
     return stage, len(name) + 1
 
 
+# A stage name as DESC STAGE takes it, without the "@": one to three dot-separated
+# parts (stage, schema.stage or db.schema.stage), each an unquoted identifier or a
+# double-quoted one with "" for a quote. For example MY_STAGE, db.sch.my_stage and
+# "My DB"."a.b"."x""y" match; "s; DROP TABLE t", "a.b.c.d" and "s -- x" do not, so
+# nothing but a stage name is ever put into the statement.
 _IDENTIFIER_PART = r'(?:[A-Za-z_][A-Za-z0-9_$]*|"(?:[^"]|"")+")'
 _STAGE_NAME_PATTERN = re.compile(rf"{_IDENTIFIER_PART}(?:\.{_IDENTIFIER_PART}){{0,2}}")
 
@@ -975,12 +980,12 @@ _STAGE_NAME_PATTERN = re.compile(rf"{_IDENTIFIER_PART}(?:\.{_IDENTIFIER_PART}){{
 def external_stage_url(session: Session, stage: str) -> Optional[str]:
     """The URL of the named ``stage`` ('s3://bucket/prefix/') when it is an external
     stage, and None for an internal one. LIST names a file of an external stage by its
-    full URL instead of '<stage name>/<relative path>' (see ``split_stage``). None as
-    well when the stage cannot be described, which keeps the internal-stage naming. A
-    copy of ``external_stage_url`` in ``document_reader.py``, which cannot import this
-    file."""
-    # The name goes into the statement as an identifier, so anything that is not a
-    # plain (optionally qualified, optionally quoted) stage name is not described.
+    full URL instead of '<stage name>/<relative path>' (see ``split_stage``). The
+    scheme is lower-cased and a "/" added at the end, as in LIST's names: DESC returns
+    the URL as the stage was created, so 'S3://bucket/prefix' for a stage created with
+    that URL. None as well when the stage cannot be described, which keeps the
+    internal-stage naming. ``document_reader.py`` imports this, since only this file
+    has to stand alone."""
     if not _STAGE_NAME_PATTERN.fullmatch(stage[1:]):
         return None
     try:
@@ -988,7 +993,9 @@ def external_stage_url(session: Session, stage: str) -> Optional[str]:
             if row["parent_property"] == "STAGE_LOCATION" and row["property"] == "URL":
                 urls = json.loads(row["property_value"] or "[]")
                 if urls:
-                    return urls[0] if urls[0].endswith("/") else urls[0] + "/"
+                    scheme, separator, rest = urls[0].partition("://")
+                    url = scheme.lower() + separator + rest
+                    return url if url.endswith("/") else url + "/"
     except Exception:
         return None
     return None

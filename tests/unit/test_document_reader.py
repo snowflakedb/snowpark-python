@@ -19,7 +19,7 @@ from snowflake.snowpark._internal.document_reader import (
     cast_extracted_field,
     details_answer,
     extract_with_split_procedure,
-    listed_prefix_length,
+    listed_stage,
     merge_extract_error,
     output_columns,
     prompt_model,
@@ -564,8 +564,21 @@ class TestAccessUsageComment:
         assert query.count("secret_docs") == 1
 
 
-class TestListedPrefixLength:
-    """LIST names a file of an external stage by its full URL, so the reader cuts the
+def _literal_values(column) -> list:
+    """Every literal in ``column``'s expression tree, in no particular order."""
+    from snowflake.snowpark._internal.analyzer.expression import Literal
+
+    found, pending = [], [column._expression]
+    while pending:
+        expression = pending.pop()
+        if isinstance(expression, Literal):
+            found.append(expression.value)
+        pending.extend(expression.children or [])
+    return found
+
+
+class TestAccessExternalStage:
+    """LIST names a file of an external stage by its full URL, so access() cuts the
     stage's URL off the listed name instead of the stage's own name."""
 
     @staticmethod
@@ -581,24 +594,49 @@ class TestListedPrefixLength:
         ]
         return session
 
-    def test_external_stage_uses_the_url_length(self):
-        session = self._session("s3://bucket/pre/")
-        assert listed_prefix_length(session, "@DB.SCH.EXT/sub/") == (
-            "@DB.SCH.EXT",
-            len("s3://bucket/pre/"),
-        )
-        session.sql.assert_called_once_with("DESC STAGE DB.SCH.EXT")
+    @staticmethod
+    def _stage_path(session, path):
+        """The stage-path column access() selects from LIST for ``path``."""
+        access(session, path, DocumentReaderOptions())
+        return session.sql.return_value.select.call_args[0][1]
 
-    def test_internal_stage_keeps_the_stage_name_length(self):
-        assert listed_prefix_length(self._session(None), "@mystage/a.pdf") == (
-            "@mystage",
-            len("mystage/"),
+    def test_external_stage_cuts_the_url(self):
+        url = "s3://bucket/pre/"
+        session = self._session(url)
+        literals = _literal_values(self._stage_path(session, "@DB.SCH.EXT/sub/"))
+        assert session.sql.call_args_list[0] == mock.call("DESC STAGE DB.SCH.EXT")
+        # The URL is matched, and the relative path starts just after it.
+        assert url in literals and len(url) + 1 in literals
+        assert "@DB.SCH.EXT/" in literals
+
+    def test_upper_case_scheme_is_matched_as_list_names_it(self):
+        literals = _literal_values(
+            self._stage_path(self._session("S3://bucket/pre/"), "@ext/")
         )
+        assert "s3://bucket/pre/" in literals
+
+    def test_internal_stage_cuts_the_stage_name(self):
+        literals = _literal_values(self._stage_path(self._session(None), "@mystage/"))
+        assert literals.count(len("mystage/") + 1) == 1 and len(literals) == 2
 
     def test_user_stage_is_not_described(self):
         session = self._session("s3://bucket/pre/")
-        assert listed_prefix_length(session, "@~/docs/") == ("@~", 0)
-        session.sql.assert_not_called()
+        self._stage_path(session, "@~/docs/")
+        assert not any(
+            str(c.args[0]).startswith("DESC") for c in session.sql.call_args_list
+        )
+
+    def test_listed_stage(self):
+        assert listed_stage(self._session("s3://b/p/"), "@ext/x.pdf") == (
+            "@ext",
+            len("ext/"),
+            "s3://b/p/",
+        )
+        assert listed_stage(self._session(None), "@ext/x.pdf") == (
+            "@ext",
+            len("ext/"),
+            None,
+        )
 
 
 # ---------------------------------------------------------------------------

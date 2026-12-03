@@ -3,6 +3,8 @@
 #
 
 import json
+import os
+import uuid
 
 import pytest
 
@@ -20,7 +22,7 @@ from snowflake.snowpark.types import (
     StringType,
     VariantType,
 )
-from tests.utils import TestFiles, Utils
+from tests.utils import IS_NOT_ON_GITHUB, TestFiles, Utils
 
 # Tests that make the reader register server-side Python (the extraction procedure for
 # schema reads, or a stored procedure of their own) carry @pytest.mark.udf, so the
@@ -212,6 +214,61 @@ def test_images_are_extracted_with_a_schema_alongside_pdfs(session, image_stage)
     assert len(rows) == 3
     assert all(row["_document_error"] is None for row in rows)
     assert all(row["MAIN_SUBJECT"] for row in rows)
+
+
+# The S3 test resources live in the GitHub repo's Actions secrets and variables, as for
+# test_write_copy_into_location_storage_integration in test_dataframe.py.
+@pytest.fixture(scope="module", params=["s3", "S3"])
+def external_stage(request, session, resources_path):
+    """An external stage on the S3 test bucket holding invoice.pdf. The URL's scheme is
+    written lower- and upper-case: DESC STAGE returns it as written, while LIST names
+    the files with a lower-case scheme."""
+    if IS_NOT_ON_GITHUB and not os.getenv("SNOWPARK_PYTHON_API_TEST_BUCKET_PATH"):
+        pytest.skip("The S3 test resources are only available on GitHub")
+    if any(cloud in session.connection.host.split(".") for cloud in ["gcp", "azure"]):
+        pytest.skip("The S3 test resources are only available on AWS deployments")
+    integration = os.getenv("SNOWPARK_PYTHON_API_S3_STORAGE_INTEGRATION")
+    bucket_path = os.getenv("SNOWPARK_PYTHON_API_TEST_BUCKET_PATH")
+    assert integration and bucket_path, "AWS test resources are not available"
+    rest = bucket_path.partition("://")[2].rstrip("/")
+    url = f"{request.param}://{rest}/documents_ci_test/{uuid.uuid4().hex}/"
+    stage_name, source_name = Utils.random_stage_name(), Utils.random_stage_name()
+    session.sql(
+        f"CREATE OR REPLACE TEMP STAGE {stage_name} URL = '{url}' "
+        f"STORAGE_INTEGRATION = {integration}"
+    ).collect()
+    session.sql(f"CREATE OR REPLACE TEMP STAGE {source_name}").collect()
+    # PUT cannot write to an external stage, so the file is copied over from an
+    # internal one.
+    session.file.put(
+        TestFiles(resources_path).test_invoice_pdf,
+        f"@{source_name}",
+        auto_compress=False,
+    )
+    session.sql(f"COPY FILES INTO @{stage_name}/ FROM @{source_name}/").collect()
+    yield stage_name
+    session.sql(f"REMOVE @{stage_name}").collect()
+    Utils.drop_stage(session, stage_name)
+    Utils.drop_stage(session, source_name)
+
+
+def test_external_stage_is_parsed(session, external_stage):
+    rows = session.read.documents(f"@{external_stage}/").collect()
+
+    assert len(rows) == 1
+    assert rows[0]["_document_error"] is None and rows[0]["CONTENT"]
+
+
+@pytest.mark.udf
+def test_external_stage_is_extracted_with_a_schema(session, external_stage):
+    rows = (
+        session.read.option("schema", INVOICE_SCHEMA)
+        .documents(f"@{external_stage}/")
+        .collect()
+    )
+
+    assert len(rows) == 1
+    assert rows[0]["_document_error"] is None and rows[0]["INVOICE_NUMBER"]
 
 
 # ---------------------------------------------------------------------------

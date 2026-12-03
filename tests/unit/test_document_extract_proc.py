@@ -1417,16 +1417,42 @@ class TestExternalStageUrl:
                 "azure://acct.blob.core.windows.net/c/",
                 "azure://acct.blob.core.windows.net/c/",
             ),
+            # DESC returns the URL as the stage was created; LIST lower-cases the
+            # scheme (seen live on a stage created with url='S3://...').
+            ("S3://bucket/Pre/", "s3://bucket/Pre/"),
+            (
+                "Azure://acct.blob.core.windows.net/c",
+                "azure://acct.blob.core.windows.net/c/",
+            ),
             (None, None),
         ],
     )
     def test_reads_the_url_of_a_stage(self, url, expected):
+        session = _DescSession(url)
+        assert proc.external_stage_url(session, "@DB.SCH.EXT") == expected
+        assert session.queries == ["DESC STAGE DB.SCH.EXT"]
+
+    def test_an_upper_case_scheme_still_strips_the_url(self):
+        session = _DescSession(
+            "S3://bucket/pre/",
+            names=["s3://bucket/pre/a.pdf", "s3://bucket/pre/s/b.png"],
+        )
+        listed = _doc_extraction(session).list_files("@DB.SCH.EXT/")
+        assert [name for name, _ in listed] == [
+            "@DB.SCH.EXT/a.pdf",
+            "@DB.SCH.EXT/s/b.png",
+        ]
+
+    def test_the_reader_uses_this_function(self):
         from snowflake.snowpark._internal import document_reader
 
-        for module in (proc, document_reader):
-            session = _DescSession(url)
-            assert module.external_stage_url(session, "@DB.SCH.EXT") == expected
-            assert session.queries == ["DESC STAGE DB.SCH.EXT"]
+        session = _DescSession("s3://bucket/pre/")
+        assert document_reader.listed_stage(session, "@ext/") == (
+            "@ext",
+            len("ext/"),
+            "s3://bucket/pre/",
+        )
+        assert not hasattr(document_reader, "external_stage_url")
 
     def test_a_stage_that_cannot_be_described_is_internal(self):
         session = _DescSession(error=RuntimeError("does not exist"))
