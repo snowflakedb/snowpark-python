@@ -280,6 +280,12 @@ def snapshot_async_plan(
     )
     from snowflake.snowpark._internal.analyzer.snowflake_plan_node import LogicalPlan
 
+    from snowflake.snowpark import context
+
+    trace_flags = (
+        context._enable_trace_sql_errors_to_dataframe,
+        context._enable_dataframe_trace_on_error,
+    )
     memo = {}
     states = {}
     tuples = {}
@@ -354,6 +360,7 @@ def snapshot_async_plan(
 
     result = memo[id(top_plan)]
     result._last_execution_queries = memo[id(execution_queries)]
+    result._async_trace_flags = trace_flags
     return result
 
 

@@ -405,8 +405,8 @@ class AsyncJob:
         Note:
             Jobs submitted with a DataFrame tracing feature enabled convert SQL programming
             errors to :class:`~snowflake.snowpark.exceptions.SnowparkSQLException`, using
-            the submitted plan's diagnostic snapshot. Debug context also requires the
-            corresponding feature to remain enabled when retrieving results. Jobs recreated
+            the submitted plan's diagnostic snapshot and tracing flags. Later changes to
+            the global development features do not change that context. Jobs recreated
             from a query ID do not have source context and retain connector exceptions.
             For multi-statement jobs, source mapping requires the failing statement's SQL
             or a child query ID; a batch-level error alone is not attributed to a statement.

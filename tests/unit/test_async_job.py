@@ -12,6 +12,7 @@ from enum import Enum
 import pytest
 
 from snowflake.connector.errors import DatabaseError, ProgrammingError
+from snowflake.snowpark import context as snowpark_context
 from snowflake.snowpark._internal.analyzer.snowflake_plan import (
     CteSegment,
     PlanQueryType,
@@ -24,6 +25,20 @@ from snowflake.snowpark._internal.df_trace import SrcPosition, TraceNode
 from snowflake.snowpark.async_job import AsyncJob, _AsyncResultType
 from snowflake.snowpark.exceptions import SnowparkSQLException
 from snowflake.snowpark.session import Session
+
+
+@pytest.fixture(autouse=True)
+def restore_development_features():
+    previous = {
+        "enable_eager_schema_validation": snowpark_context._debug_eager_schema_validation,
+        "enable_dataframe_trace_on_error": snowpark_context._enable_dataframe_trace_on_error,
+        "enable_trace_sql_errors_to_dataframe": snowpark_context._enable_trace_sql_errors_to_dataframe,
+    }
+    snowpark_context.configure_development_features()
+    try:
+        yield
+    finally:
+        snowpark_context.configure_development_features(**previous)
 
 
 def _error_plan(session, sql="select bad", line=42):
@@ -46,7 +61,9 @@ def _sql_error(query_id="job", query=None):
 @pytest.mark.parametrize("stage", ["status", "fetch", "pandas", "no_result", "nextset"])
 def test_async_error_conversion_and_repeated_results(stage):
     session, cursor = _make_session_with_cursor()
-    session.debug.enable_trace_sql_errors_to_dataframe()
+    snowpark_context.configure_development_features(
+        enable_trace_sql_errors_to_dataframe=True
+    )
     try:
         plan = _error_plan(session)
         queries = {PlanQueryType.QUERIES: plan.queries, PlanQueryType.POST_ACTIONS: []}
@@ -92,13 +109,83 @@ def test_async_error_conversion_and_repeated_results(stage):
             assert caught.value.query == "select bad"
             assert "async_source.py: line 42" in caught.value.debug_context
     finally:
-        session.debug.set()
+        snowpark_context.configure_development_features()
+
+
+@pytest.mark.parametrize(
+    "submitted_sql,submitted_df",
+    [(False, False), (False, True), (True, False), (True, True)],
+)
+@pytest.mark.parametrize(
+    "later_sql,later_df", [(False, False), (False, True), (True, False), (True, True)]
+)
+def test_async_result_uses_submission_flags(
+    mock_server_connection, submitted_sql, submitted_df, later_sql, later_df
+):
+    session = Session(mock_server_connection)
+    snowpark_context.configure_development_features(
+        enable_trace_sql_errors_to_dataframe=submitted_sql,
+        enable_dataframe_trace_on_error=submitted_df,
+    )
+    plan = _error_plan(session)
+    queries = {PlanQueryType.QUERIES: plan.queries, PlanQueryType.POST_ACTIONS: []}
+    mock_server_connection.execute_async_and_notify_query_listener = MagicMock(
+        return_value={"queryId": "job"}
+    )
+    job, _ = mock_server_connection._execute_queries(
+        plan, queries, action_id=1, block=False
+    )
+    assert job.query == "select bad"
+    assert (job._error_context is not None) == (submitted_sql or submitted_df)
+    error = _sql_error()
+    job._cursor.get_results_from_sfqid.side_effect = error
+    snowpark_context.configure_development_features(
+        enable_trace_sql_errors_to_dataframe=later_sql,
+        enable_dataframe_trace_on_error=later_df,
+    )
+    for _ in range(2):
+        with pytest.raises(
+            SnowparkSQLException if submitted_sql or submitted_df else ProgrammingError
+        ) as caught:
+            job.result()
+        if submitted_sql or submitted_df:
+            debug_context = caught.value.debug_context
+            assert ("async_source.py: line 42" in debug_context) == submitted_sql
+            assert (
+                "Trace of the most recent dataframe operations" in debug_context
+            ) == submitted_df
+        else:
+            assert caught.value is error
+        assert snowpark_context._enable_trace_sql_errors_to_dataframe == later_sql
+        assert snowpark_context._enable_dataframe_trace_on_error == later_df
+
+
+@pytest.mark.parametrize("trace", [False, True])
+def test_synchronous_plan_still_uses_current_flags(trace):
+    session, _ = _make_session_with_cursor()
+    plan = _error_plan(session)
+    plan._last_execution_queries = {PlanQueryType.QUERIES: plan.queries}
+    assert plan._async_trace_flags is None
+
+    @SnowflakePlan.Decorator.wrap_exception
+    def fail(plan):
+        raise _sql_error(query="select bad")
+
+    for enabled in (trace, not trace):
+        snowpark_context.configure_development_features(
+            enable_trace_sql_errors_to_dataframe=enabled
+        )
+        with pytest.raises(SnowparkSQLException) as caught:
+            fail(plan)
+        assert ("async_source.py: line 42" in caught.value.debug_context) == enabled
 
 
 @pytest.mark.parametrize("query", [None, "select bad"])
 def test_async_without_context_preserves_connector_exception(query):
     session, cursor = _make_session_with_cursor()
-    session.debug.enable_trace_sql_errors_to_dataframe()
+    snowpark_context.configure_development_features(
+        enable_trace_sql_errors_to_dataframe=True
+    )
     try:
         error = _sql_error()
         cursor.get_results_from_sfqid.side_effect = error
@@ -108,13 +195,15 @@ def test_async_without_context_preserves_connector_exception(query):
         assert caught.value is error
         assert error.query is None
     finally:
-        session.debug.set()
+        snowpark_context.configure_development_features()
 
 
 @pytest.mark.parametrize("identified", [False, True])
 def test_async_multistatement_requires_child_identity(identified):
     session, cursor = _make_session_with_cursor()
-    session.debug.enable_trace_sql_errors_to_dataframe()
+    snowpark_context.configure_development_features(
+        enable_trace_sql_errors_to_dataframe=True
+    )
     try:
         plan = _error_plan(session, "select good", 90)
         child = _error_plan(session, "select bad", 42)
@@ -141,7 +230,7 @@ def test_async_multistatement_requires_child_identity(identified):
             assert not caught.value.debug_context
             assert caught.value.query is None
     finally:
-        session.debug.set()
+        snowpark_context.configure_development_features()
 
 
 @pytest.mark.parametrize("error", [ValueError("invalid"), DatabaseError("cancelled")])
@@ -157,7 +246,9 @@ def test_async_non_programming_errors_unchanged(error):
 @pytest.mark.parametrize("query", ["select bad", "select bad;select bad"])
 def test_async_duplicate_or_batch_sql_has_no_statement_context(query):
     session, cursor = _make_session_with_cursor()
-    session.debug.enable_trace_sql_errors_to_dataframe()
+    snowpark_context.configure_development_features(
+        enable_trace_sql_errors_to_dataframe=True
+    )
     try:
         plan = _error_plan(session)
         context = snapshot_async_plan(
@@ -175,12 +266,14 @@ def test_async_duplicate_or_batch_sql_has_no_statement_context(query):
             job.result()
         assert not caught.value.debug_context
     finally:
-        session.debug.set()
+        snowpark_context.configure_development_features()
 
 
 def test_async_snapshot_preserves_cached_plan_graph():
     session, _ = _make_session_with_cursor()
-    session.debug.enable_trace_sql_errors_to_dataframe()
+    snowpark_context.configure_development_features(
+        enable_trace_sql_errors_to_dataframe=True
+    )
     try:
         from snowflake.snowpark._internal.analyzer.select_statement import (
             SelectStatement,
@@ -236,7 +329,7 @@ def test_async_snapshot_preserves_cached_plan_graph():
         )
         assert captured.source_plan.projection is not statement.projection
     finally:
-        session.debug.set()
+        snowpark_context.configure_development_features()
 
 
 @pytest.mark.parametrize("trace", [False, True])
@@ -244,7 +337,9 @@ def test_async_submission_captures_context_only_when_enabled(
     mock_server_connection, trace
 ):
     session = Session(mock_server_connection)
-    session.debug.set(trace_sql_errors_to_dataframe=trace)
+    snowpark_context.configure_development_features(
+        enable_trace_sql_errors_to_dataframe=trace
+    )
     try:
         plan = _error_plan(session)
         # The current shared slot deliberately belongs to another execution.
@@ -253,9 +348,15 @@ def test_async_submission_captures_context_only_when_enabled(
         mock_server_connection.execute_async_and_notify_query_listener = MagicMock(
             return_value={"queryId": "job"}
         )
-        job, _ = mock_server_connection._execute_queries(
-            plan, queries, action_id=1, block=False
-        )
+        with mock.patch(
+            "snowflake.snowpark._internal.debug_utils.snapshot_async_plan",
+            wraps=snapshot_async_plan,
+        ) as snapshot:
+            job, _ = mock_server_connection._execute_queries(
+                plan, queries, action_id=1, block=False
+            )
+        assert snapshot.call_count == int(trace)
+        assert job.query == plan.queries[0].sql
         if trace:
             assert (
                 job._error_context._last_execution_queries[PlanQueryType.QUERIES][0].sql
@@ -264,18 +365,21 @@ def test_async_submission_captures_context_only_when_enabled(
         else:
             assert job._error_context is None
     finally:
-        session.debug.set()
+        snowpark_context.configure_development_features()
 
 
 @pytest.mark.parametrize("trace", [False, True])
 @pytest.mark.parametrize("join_alias_fix", [False, True])
+@pytest.mark.parametrize("ast_enabled", [False, True])
 def test_async_submission_with_join_alias_fix(
-    mock_server_connection, trace, join_alias_fix
+    mock_server_connection, trace, join_alias_fix, ast_enabled
 ):
     session = Session(mock_server_connection)
-    session._ast_enabled = False
+    session._ast_enabled = ast_enabled
     session._join_alias_fix = join_alias_fix
-    session.debug.set(trace_sql_errors_to_dataframe=trace)
+    snowpark_context.configure_development_features(
+        enable_trace_sql_errors_to_dataframe=trace
+    )
     try:
         mock_server_connection.execute_async_and_notify_query_listener = MagicMock(
             return_value={"queryId": "job"}
@@ -285,7 +389,7 @@ def test_async_submission_with_join_alias_fix(
         assert (job._error_context is not None) == trace
         mock_server_connection.execute_async_and_notify_query_listener.assert_called_once()
     finally:
-        session.debug.set()
+        snowpark_context.configure_development_features()
 
 
 def test_async_snapshot_preserves_alias_inheritance():
@@ -311,7 +415,9 @@ def test_async_snapshot_deep_submission(mock_server_connection):
     session = Session(mock_server_connection)
     session._ast_enabled = False
     session.cte_optimization_enabled = False
-    session.debug.enable_trace_sql_errors_to_dataframe()
+    snowpark_context.configure_development_features(
+        enable_trace_sql_errors_to_dataframe=True
+    )
     recursion_limit = sys.getrecursionlimit()
     try:
         dataframe = session.sql("select 1 as a")
@@ -329,7 +435,7 @@ def test_async_snapshot_deep_submission(mock_server_connection):
         assert sys.getrecursionlimit() == recursion_limit
         mock_server_connection.execute_async_and_notify_query_listener.assert_called_once()
     finally:
-        session.debug.set()
+        snowpark_context.configure_development_features()
 
 
 def test_async_snapshot_shared_and_cyclic_containers():
@@ -475,7 +581,9 @@ def test_async_snapshot_plan_cycles_and_shared_data():
 
 def test_async_pandas_fallback_query_is_not_mapped_to_job():
     session, cursor = _make_session_with_cursor()
-    session.debug.set(trace_sql_errors_to_dataframe=True, dataframe_trace_on_error=True)
+    snowpark_context.configure_development_features(
+        enable_trace_sql_errors_to_dataframe=True, enable_dataframe_trace_on_error=True
+    )
     try:
         plan = _error_plan(session)
         context = snapshot_async_plan(plan, {PlanQueryType.QUERIES: plan.queries})
@@ -488,12 +596,14 @@ def test_async_pandas_fallback_query_is_not_mapped_to_job():
         assert not caught.value.debug_context
         assert "result_scan" in caught.value.query
     finally:
-        session.debug.set()
+        snowpark_context.configure_development_features()
 
 
 def test_async_wait_checks_failure_before_deferred_fetch():
     session, cursor = _make_session_with_cursor()
-    session.debug.enable_trace_sql_errors_to_dataframe()
+    snowpark_context.configure_development_features(
+        enable_trace_sql_errors_to_dataframe=True
+    )
     try:
         plan = _error_plan(session)
         context = snapshot_async_plan(plan, {PlanQueryType.QUERIES: plan.queries})
@@ -509,7 +619,7 @@ def test_async_wait_checks_failure_before_deferred_fetch():
         sleep.assert_called_once_with(0.5)
         cursor.fetchall.assert_not_called()
     finally:
-        session.debug.set()
+        snowpark_context.configure_development_features()
 
 
 @pytest.mark.parametrize(
