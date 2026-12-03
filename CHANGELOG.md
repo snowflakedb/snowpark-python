@@ -12,11 +12,10 @@
 
 #### Bug Fixes
 
-- `DataFrameReader.jdbc` now raises `ValueError` before registration for incomplete `column`, `lower_bound`, `upper_bound` and `num_partitions` arguments, for a `query_timeout` that is not a non-boolean integer between 0 and 2147483647 or `None`, and for a missing `imports` key in `udtf_configs` (previously `KeyError`). A `query_timeout` of `None` means no timeout, like 0. It preserves DBAPI behavior for partition counts of 1 or less and ignores custom-schema fields absent from the source. It no longer modifies the caller's `udtf_configs["packages"]` list, and no longer adds `com.snowflake:snowpark:latest` when a specific Snowpark version is listed.
-- Updated `DataFrameReader.jdbc` to remove recognized credential options from URL/properties before registration and reject unsupported or ambiguous connection syntax. Supported forms include simple PostgreSQL/MySQL network URLs, SQL Server braced properties, and unquoted Oracle thin URLs and credential-free descriptors. Credentials must come from the Snowflake secret; arbitrary query and session-initialization SQL is not sanitized. Generated Java literals now preserve special characters, and JDBC failures report static stage messages without driver messages or exception causes.
+- Fixed input validation in `DataFrameReader.jdbc` for incomplete partition options, invalid query timeouts and missing required UDTF configuration. Package lists and pinned Snowpark versions are now preserved.
+- Hardened credential handling in `DataFrameReader.jdbc`: credentials come from Snowflake secrets, unsupported connection syntax is rejected, and driver error details are suppressed. Fixed special-character escaping in generated Java.
 - Fixed a bug in `DataFrameReader.jdbc` where `session_init_statement` and `query_timeout` were not applied during schema inference.
-- Fixed a bug in `DataFrameReader.jdbc` where column names containing spaces, quotes, non-ASCII characters or SQL keywords, or names that differ only by case, failed with a compilation error.
-- Fixed a bug in `DataFrameReader.jdbc` where reading more than about 240 columns failed with `Function name (including parameter and return type) too long`.
+- Fixed `DataFrameReader.jdbc` compilation errors for special-character, keyword and case-distinct column names, and function-signature length errors for wide tables.
 
 ## 1.59.0 (2026-11-30)
 
