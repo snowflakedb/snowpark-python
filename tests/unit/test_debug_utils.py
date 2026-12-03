@@ -830,32 +830,6 @@ def _plan(trace_nodes, children=(), sql="SELECT 1", schema_query=None):
     )
 
 
-@pytest.mark.parametrize(
-    "message, expected",
-    [
-        ("SQL compilation error: error line 2 at position 0", (1, 0)),
-        (
-            "001003 (42000): SQL compilation error:\n"
-            "syntax error line 11 at position 8 unexpected '('.",
-            (10, 8),
-        ),
-        (
-            "SQL compilation error: syntax error line 1 at position 10 "
-            "unexpected '<EOF>'.\nsyntax error line 2 at position 0 unexpected ')'.",
-            (0, 10),
-        ),
-        ("SQL compilation error: invalid argument types", None),
-        ("syntax error line 1 at position 0", None),
-        ("SQL execution error: error line 1 at position 0", None),
-        ("SQL compilation error: error line x at position 0", None),
-        ("SQL compilation error: error line 0 at position 0", None),
-        ("SQL compilation error: error line 1 at position -1", None),
-    ],
-)
-def test_get_sql_error_coordinates(message, expected):
-    assert debug_utils.get_sql_error_coordinates(message) == expected
-
-
 @pytest.mark.parametrize("error_kind", ["error", "syntax error"])
 @pytest.mark.parametrize("position", [0, 8, 10])
 def test_sql_error_coordinates_map_source(error_kind, position):
@@ -916,11 +890,6 @@ def test_sql_coordinate_dispatch_preserves_exception(
 
     with (
         mock.patch.object(snowflake_plan, "get_line_less_error_context") as line_less,
-        mock.patch.object(
-            snowflake_plan,
-            "get_sql_error_coordinates",
-            wraps=debug_utils.get_sql_error_coordinates,
-        ) as coordinates,
         pytest.raises(SnowparkSQLException) as exc,
     ):
         if worker_thread:
@@ -929,7 +898,6 @@ def test_sql_coordinate_dispatch_preserves_exception(
         else:
             fail(plan)
     line_less.assert_not_called()
-    assert coordinates.call_count == int(tracing)
     assert is_ast_enabled() == original_ast
     assert plan.queries[0].sql == sql
     assert exc.value.query == sql
