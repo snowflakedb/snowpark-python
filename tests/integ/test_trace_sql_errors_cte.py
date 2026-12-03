@@ -107,22 +107,31 @@ def _operation_lines(fn):
 
 
 @pytest.fixture(autouse=True)
-def setup(session):
+def setup(session, monkeypatch):
     old = (
         session.cte_optimization_enabled,
         session._generate_multiline_queries,
         session.large_query_breakdown_enabled,
     )
-    context.configure_development_features(enable_trace_sql_errors_to_dataframe=True)
-    yield
-    context.configure_development_features()
-    session.cte_optimization_enabled = old[0]
-    (
-        session._enable_multiline_queries
-        if old[1]
-        else session._disable_multiline_queries
-    )()
-    session.large_query_breakdown_enabled = old[2]
+    for flag in (
+        "_debug_eager_schema_validation",
+        "_enable_dataframe_trace_on_error",
+        "_enable_trace_sql_errors_to_dataframe",
+    ):
+        monkeypatch.setattr(context, flag, False)
+    try:
+        context.configure_development_features(
+            enable_trace_sql_errors_to_dataframe=True
+        )
+        yield
+    finally:
+        session.cte_optimization_enabled = old[0]
+        (
+            session._enable_multiline_queries
+            if old[1]
+            else session._disable_multiline_queries
+        )()
+        session.large_query_breakdown_enabled = old[2]
 
 
 def _mapped_lines(session, workload):
