@@ -599,8 +599,16 @@ Functions
     var_samp
     variance
     vectorized
+    vector_avg
+    vector_cosine_similarity
     vector_inner_product
+    vector_l1_distance
     vector_l2_distance
+    vector_max
+    vector_min
+    vector_normalize
+    vector_sum
+    vector_truncate
     weekofyear
     width_bucket
     when
