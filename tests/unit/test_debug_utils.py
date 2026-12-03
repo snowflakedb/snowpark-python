@@ -1818,9 +1818,16 @@ def test_line_less_error_describe_limit(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def reset_development_features():
+def reset_development_features(monkeypatch):
+    import snowflake.snowpark.context as context
+
+    for flag in (
+        "_debug_eager_schema_validation",
+        "_enable_dataframe_trace_on_error",
+        "_enable_trace_sql_errors_to_dataframe",
+    ):
+        monkeypatch.setattr(context, flag, False)
     yield
-    configure_development_features()
 
 
 @pytest.fixture
@@ -1841,6 +1848,42 @@ def line_less_session(mock_server_connection):
     configure_development_features(enable_trace_sql_errors_to_dataframe=True)
     yield session
     configure_development_features()
+
+
+@pytest.mark.parametrize("with_line_number", [False, True])
+def test_sql_source_disabled_does_not_read_or_disclose_source(
+    line_less_session, tmp_path, monkeypatch, with_line_number
+):
+    from snowflake.snowpark.exceptions import SnowparkSQLException
+
+    source = tmp_path / "private_source.py"
+    source.write_text('result = frame.select("private-literal")\n', encoding="utf-8")
+    sql = "SELECT missing"
+    plan = SnowflakePlan([Query(sql)], sql, session=line_less_session, expr_to_alias={})
+    plan.queries[0].query_line_intervals = [QueryLineInterval(0, 0, plan.uuid)]
+    plan.df_trace_nodes = [TraceNode(SrcPosition(str(source), 1, 0, 1, 40))]
+    original = _line_less_error(
+        "error line 1 at position 7\ntoo many arguments"
+        if with_line_number
+        else "too many arguments"
+    )
+    original.query = sql
+    configure_development_features()
+    read_source = mock.Mock(side_effect=AssertionError("Tracing is disabled"))
+    monkeypatch.setattr(debug_utils.tokenize, "open", read_source)
+
+    @SnowflakePlan.Decorator.wrap_exception
+    def execute_plan(plan):
+        raise original
+
+    with pytest.raises(SnowparkSQLException) as exc:
+        execute_plan(plan)
+    read_source.assert_not_called()
+    assert not exc.value.debug_context
+    assert str(source) not in str(exc.value)
+    assert "private-literal" not in str(exc.value)
+    assert exc.value.conn_error is original
+    line_less_session._conn._cursor._describe_internal.assert_not_called()
 
 
 @pytest.mark.parametrize("with_line_number", [False, True])

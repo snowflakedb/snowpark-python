@@ -9,6 +9,7 @@
 #### Improvements
 
 - Removed `Session.debug` (Experimental, added in 1.57.0). The debug features are configured for every session with `snowflake.snowpark.context.configure_development_features` (Experimental).
+- `enable_trace_sql_errors_to_dataframe` in `snowflake.snowpark.context.configure_development_features` (Experimental) now reports the mapped Python source under a `DataFrame operation that produced the failing SQL:` heading, as `File "<path>", line N` (or `lines N-M`) followed by the source code of the operation, for both line-numbered and line-less SQL errors. The `--- Additional Debug Information ---` separator is no longer added before the debug information of an error.
 
 #### Bug Fixes
 
@@ -40,7 +41,6 @@
 - Type strings now accept the Snowflake type synonyms `TINYINT`, `CHAR` and `CHARACTER` (with an optional length), `DEC`, `REAL`, `FLOAT4` and `FLOAT8`, and `COMMENT '...'`.
 - `trace_sql_errors_to_dataframe` of `Session.debug` (Experimental) now maps a SQL compilation error to the single DataFrame operation that caused it when the SQL simplifier merges several operations into one query.
 - `trace_sql_errors_to_dataframe` of `Session.debug` (Experimental) now maps SQL compilation errors that have no line number to the DataFrame operations that caused them, using up to 32 extra describe attempts on failure.
-- `trace_sql_errors_to_dataframe` of `Session.debug` (Experimental) now reports the mapped Python source under a `DataFrame operation that produced the failing SQL:` heading, as `File "<path>", line N` (or `lines N-M`) followed by the source code of the operation, for both line-numbered and line-less SQL errors. The `--- Additional Debug Information ---` separator is no longer added before the debug information of an error.
 
 #### Bug Fixes
 
