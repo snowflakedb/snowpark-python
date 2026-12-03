@@ -20,6 +20,7 @@ from snowflake.snowpark._internal.analyzer.snowflake_plan import (
     SnowflakePlan,
 )
 from snowflake.snowpark._internal import debug_utils
+import snowflake.snowpark.context as snowpark_context
 from snowflake.snowpark.context import configure_development_features
 from snowflake.snowpark._internal.df_trace import SrcPosition, TraceNode
 from snowflake.snowpark._internal.utils import get_plan_from_pre_query_line_number
@@ -1809,9 +1810,48 @@ def test_line_less_error_describe_limit(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def reset_development_features():
-    yield
-    configure_development_features()
+def reset_development_features(monkeypatch):
+    for flag in (
+        "_debug_eager_schema_validation",
+        "_enable_dataframe_trace_on_error",
+        "_enable_trace_sql_errors_to_dataframe",
+    ):
+        monkeypatch.setattr(snowpark_context, flag, False)
+
+
+@pytest.mark.parametrize("eager", [False, True])
+@pytest.mark.parametrize("dataframe_trace", [False, True])
+@pytest.mark.parametrize("sql_trace", [False, True])
+@pytest.mark.parametrize("fail", [False, True])
+def test_development_feature_fixture_restores_flags(
+    monkeypatch, eager, dataframe_trace, sql_trace, fail
+):
+    original = {
+        "_debug_eager_schema_validation": eager,
+        "_enable_dataframe_trace_on_error": dataframe_trace,
+        "_enable_trace_sql_errors_to_dataframe": sql_trace,
+    }
+    for flag, value in original.items():
+        monkeypatch.setattr(snowpark_context, flag, value)
+
+    def run_test():
+        with monkeypatch.context() as scoped_patch:
+            reset_development_features.__wrapped__(scoped_patch)
+            assert not any(getattr(snowpark_context, flag) for flag in original)
+            configure_development_features(
+                enable_eager_schema_validation=True,
+                enable_dataframe_trace_on_error=True,
+                enable_trace_sql_errors_to_dataframe=True,
+            )
+            if fail:
+                raise RuntimeError("test body failed")
+
+    if fail:
+        with pytest.raises(RuntimeError, match="test body failed"):
+            run_test()
+    else:
+        run_test()
+    assert {flag: getattr(snowpark_context, flag) for flag in original} == original
 
 
 @pytest.fixture
