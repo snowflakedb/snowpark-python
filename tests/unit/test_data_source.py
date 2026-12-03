@@ -962,8 +962,9 @@ def test_jdbc_security_both_registration_sinks(url):
         properties={"sslpassword": "INPUT_TLS", "applicationName": 'benign"\\q\n$$'},
     )
     client.schema
-    with patch.object(BaseDriver, "to_result_snowpark_df_udtf", return_value=None):
-        client.read("PARTITIONS")
+    # read() ends by projecting the UDTF result; only the registered DDL matters.
+    session.sql.return_value.__getitem__ = Mock()
+    client.read("PARTITIONS")
     calls = session.sql.call_args_list
     assert len(calls) == 4
     for index in (0, 2):
@@ -990,8 +991,9 @@ def _assert_jdbc_correction_registration(
     client.secret_detector()
     assert (client.url, client.properties) == (expected_url, expected_properties)
     client.schema
-    with patch.object(BaseDriver, "to_result_snowpark_df_udtf", return_value=None):
-        client.read("PARTITIONS")
+    # read() ends by projecting the UDTF result; only the registered DDL matters.
+    session.sql.return_value.__getitem__ = Mock()
+    client.read("PARTITIONS")
     assert session.sql.call_count == 4
     for index in (0, 2):
         ddl = session.sql.call_args_list[index].args[0]
@@ -1318,3 +1320,42 @@ def test_jdbc_inference_initialization_order():
         'stmt.execute("SELECT 1")'
     )
     assert ddl.index('stmt.execute("SELECT 1")') < ddl.index("stmt.executeQuery(query)")
+
+
+@pytest.mark.parametrize("source_name", ['"quoted"', '"a"b"', 'a"b', "my col"])
+def test_jdbc_literal_quotes_in_column_names(source_name):
+    client = JDBC(
+        session=Mock(),
+        url="jdbc:postgresql://host/db",
+        table_or_query="T",
+        external_access_integration="EAI",
+        imports=[],
+        is_query=False,
+        secret="cred",
+    )
+    client.raw_schema = [(source_name, "INTEGER", "java.lang.Integer", 10, 0, True)]
+    assert client.to_snow_type().names == ['"' + source_name.replace('"', '""') + '"']
+
+
+def test_jdbc_udtf_uses_positional_column_names():
+    """SNOW-4537772: source names never appear as Java identifiers or UDTF columns."""
+    session = Mock()
+    captured = []
+    session.sql.side_effect = lambda sql, **kwargs: (captured.append(sql), Mock())[1]
+    client = JDBC(
+        session=session,
+        url="jdbc:postgresql://host:5432/db",
+        table_or_query="T",
+        external_access_integration="EAI",
+        imports=[],
+        is_query=False,
+        secret="cred",
+    )
+    client.raw_schema = [
+        ("my col", "INTEGER", "java.lang.Integer", 10, 0, True),
+        ("class", "VARCHAR", "java.lang.String", 10, 0, True),
+    ]
+    client.__dict__["schema"] = client.to_snow_type()
+    assert client.generate_select_sql() == "SELECT * FROM T"
+    assert client.create_output_row_class() == "public String C0;\npublic String C1;\n"
+    assert "row.C1 = rs.getString(2);" in client.create_output_row_java_code()
