@@ -37,13 +37,22 @@ from snowflake.snowpark._internal.utils import set_ast_state, AstFlagSource
 
 
 @pytest.fixture(autouse=True)
-def setup(request, session):
+def setup(request, session, monkeypatch):
     original = session.ast_enabled
-    set_ast_state(AstFlagSource.TEST, True)
-    context.configure_development_features(enable_trace_sql_errors_to_dataframe=True)
-    yield
-    context.configure_development_features(enable_trace_sql_errors_to_dataframe=False)
-    set_ast_state(AstFlagSource.TEST, original)
+    for flag in (
+        "_debug_eager_schema_validation",
+        "_enable_dataframe_trace_on_error",
+        "_enable_trace_sql_errors_to_dataframe",
+    ):
+        monkeypatch.setattr(context, flag, False)
+    try:
+        set_ast_state(AstFlagSource.TEST, True)
+        context.configure_development_features(
+            enable_trace_sql_errors_to_dataframe=True
+        )
+        yield
+    finally:
+        set_ast_state(AstFlagSource.TEST, original)
 
 
 @pytest.fixture
@@ -124,20 +133,35 @@ def test_clause_token_copy_preserves_ownership(traced_statement, copy_statement,
     assert original._order_by_nodes[1][0] is inherited
 
 
-@pytest.mark.parametrize("other_session_tracing", [False, True])
-def test_clause_metadata_is_disabled_for_untraced_session(
-    mock_session, mock_analyzer, other_session_tracing
+@pytest.mark.parametrize("local_testing", [False, True])
+@pytest.mark.parametrize(
+    "feature",
+    [
+        None,
+        "dataframe_trace_on_error",
+        "trace_sql_errors_to_dataframe",
+        "eager_schema_validation",
+    ],
+)
+def test_clause_metadata_follows_global_flags(
+    mock_session, mock_analyzer, monkeypatch, local_testing, feature
 ):
-    from snowflake.snowpark._internal import debug_config
     from snowflake.snowpark._internal.df_trace import is_tracing_enabled
+    from snowflake.snowpark.mock._connection import MockServerConnection
 
+    context.configure_development_features()
+    if feature is not None:
+        context.configure_development_features(**{f"enable_{feature}": True})
+    monkeypatch.setattr(
+        mock_session,
+        "_conn",
+        mock.create_autospec(MockServerConnection) if local_testing else mock.Mock(),
+        raising=False,
+    )
     source = SelectableEntity(
         SnowflakeTable("BASE_TABLE", session=mock_session), analyzer=mock_analyzer
     )
-    # An unrelated session may be tracing; this session has no debug features enabled.
-    with mock.patch.object(
-        debug_config, "_tracing_sessions", int(other_session_tracing)
-    ), mock.patch(
+    with mock.patch(
         "snowflake.snowpark._internal.analyzer.select_statement.is_tracing_enabled",
         wraps=is_tracing_enabled,
     ) as tracing_enabled:
@@ -148,10 +172,15 @@ def test_clause_metadata_is_disabled_for_untraced_session(
             order_by=[Attribute("SORT_KEY", StringType())],
             analyzer=mock_analyzer,
         )
-    assert statement._projection_nodes is None
-    assert statement._where_nodes is None
-    assert statement._order_by_nodes is None
-    assert tracing_enabled.call_count == int(other_session_tracing)
+    tracing_on = feature in (
+        "dataframe_trace_on_error",
+        "trace_sql_errors_to_dataframe",
+    )
+    expected = tracing_on and not local_testing
+    assert (statement._projection_nodes is not None) == expected
+    assert (statement._where_nodes is not None) == expected
+    assert (statement._order_by_nodes is not None) == expected
+    assert tracing_enabled.call_count == int(tracing_on)
 
 
 def test_select_statement_sql_query(mock_session, mock_analyzer):
