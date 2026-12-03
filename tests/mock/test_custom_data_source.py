@@ -38,7 +38,7 @@ class RangeReader(DataSourceReader):
 
 
 def test_read_registered_name(session):
-    session.data_source.register(RangeDataSource)
+    session.datasource.register(RangeDataSource)
     df = session.read.format("RANGE_SOURCE").option("N", 3).load()
     assert df.schema == StructType(
         [StructField("ID", LongType()), StructField("LABEL", StringType())]
@@ -256,7 +256,7 @@ def test_class_with_reserved_name_can_be_read_directly(session):
     assert Json.name().lower() == "json"
     assert session.read.format(Json).load().count() == 3
     with pytest.raises(ValueError, match="reserved"):
-        session.data_source.register(Json)
+        session.datasource.register(Json)
 
 
 def test_schema_string_of_a_data_source_is_the_same_as_reader_schema(session):

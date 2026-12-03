@@ -241,10 +241,10 @@ def _check_all_types(df):
 
 @pytest.fixture(autouse=True)
 def register_range_source(session):
-    session.data_source.register(RangeDataSource)
+    session.datasource.register(RangeDataSource)
     yield
-    if "range_source" in session.data_source.registered_names():
-        session.data_source.unregister("range_source")
+    if "range_source" in session.datasource.registered_names():
+        session.datasource.unregister("range_source")
 
 
 @pytest.mark.parametrize("fetch_with_process", [False, True])

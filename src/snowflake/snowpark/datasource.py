@@ -8,7 +8,7 @@ SaaS application, or a proprietary file format, into a Snowpark :class:`~snowfla
 The API follows `PySpark's Python Data Source API
 <https://spark.apache.org/docs/latest/api/python/tutorial/sql/python_data_source.html>`_:
 you implement :class:`DataSource` and :class:`DataSourceReader`, register the data source
-with :attr:`Session.data_source <snowflake.snowpark.Session.data_source>`, and load it with
+with :attr:`Session.datasource <snowflake.snowpark.Session.datasource>`, and load it with
 :meth:`DataFrameReader.format() <snowflake.snowpark.DataFrameReader.format>`.
 
 Snowpark plans the read on the client by calling :meth:`DataSource.schema`,
@@ -43,7 +43,7 @@ Example::
     ...     def read(self, partition):
     ...         for i in range(partition.value, min(partition.value + 2, self.n)):
     ...             yield (i, f"row {i}")
-    >>> session.data_source.register(RangeDataSource)
+    >>> session.datasource.register(RangeDataSource)
     >>> df = session.read.format("range_source").option("n", 5).load()
     >>> df.sort("id").collect()
     [Row(ID=0, LABEL='row 0'), Row(ID=1, LABEL='row 1'), Row(ID=2, LABEL='row 2'), Row(ID=3, LABEL='row 3'), Row(ID=4, LABEL='row 4')]
@@ -241,7 +241,7 @@ class DataSourceLike(Protocol):
 
 class DataSourceRegistration:
     """Registers custom data sources for a session. Access an instance with
-    :attr:`Session.data_source <snowflake.snowpark.Session.data_source>`.
+    :attr:`Session.datasource <snowflake.snowpark.Session.datasource>`.
 
     Registered data sources are used with :meth:`DataFrameReader.format()
     <snowflake.snowpark.DataFrameReader.format>`. Format names are case-insensitive.

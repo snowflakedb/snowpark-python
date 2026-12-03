@@ -1083,15 +1083,15 @@ class DataFrameReader:
             self._custom_data_source_cls = None
             self.__format = canon_format
             return
-        custom_data_source_cls = self._session.data_source._get(canon_format)
+        custom_data_source_cls = self._session.datasource._get(canon_format)
         if custom_data_source_cls is None:
-            registered = self._session.data_source.registered_names()
+            registered = self._session.datasource.registered_names()
             raise ValueError(
                 f"Invalid format '{value}'. Supported formats are {allowed_formats}"
                 + (
                     f", and the registered custom data sources {registered}."
                     if registered
-                    else ". Register a custom data source with session.data_source.register()."
+                    else ". Register a custom data source with session.datasource.register()."
                 )
             )
         self._custom_data_source_cls = custom_data_source_cls
@@ -1113,7 +1113,7 @@ class DataFrameReader:
             format: The format of the file(s) to load. Supported formats are csv, json, avro, parquet, orc, and xml.
                 Snowpark data source type is also supported, currently support dbapi and jdbc.
                 It can also be the name of a custom data source registered with
-                :attr:`Session.data_source <snowflake.snowpark.Session.data_source>`, or a
+                :attr:`Session.datasource <snowflake.snowpark.Session.datasource>`, or a
                 subclass of :class:`~snowflake.snowpark.datasource.DataSource`. See
                 :mod:`snowflake.snowpark.datasource` for details.
 

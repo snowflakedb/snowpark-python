@@ -4873,7 +4873,7 @@ class Session:
         return self._udtf_registration
 
     @property
-    def data_source(self) -> DataSourceRegistration:
+    def datasource(self) -> DataSourceRegistration:
         """
         Returns a :class:`datasource.DataSourceRegistration` object that you can use to register
         custom data sources, which are read with :meth:`DataFrameReader.format`.
