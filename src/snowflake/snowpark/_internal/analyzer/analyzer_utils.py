@@ -844,16 +844,26 @@ def empty_values_statement(output: List[Attribute]) -> str:
     return filter_statement(UNSAT_FILTER, False, values_statement(output, data))
 
 
-def set_operator_statement(left: str, right: str, operator: str) -> str:
+def set_operator_statement(
+    left: str,
+    right: str,
+    operator: str,
+    left_uuid: Optional[str] = None,
+    right_uuid: Optional[str] = None,
+) -> str:
     return (
         LEFT_PARENTHESIS
+        + format_uuid(left_uuid)
         + left
+        + format_uuid(left_uuid)
         + RIGHT_PARENTHESIS
         + SPACE
         + operator
         + SPACE
         + LEFT_PARENTHESIS
+        + format_uuid(right_uuid)
         + right
+        + format_uuid(right_uuid)
         + RIGHT_PARENTHESIS
     )
 
@@ -1301,7 +1311,7 @@ def limit_statement(
     child_uuid: Optional[str] = None,
 ) -> str:
     return (
-        f"{child if on_top_of_order_by else project_statement([], child, child_uuid=child_uuid)}"
+        f"{format_uuid(child_uuid) + child + format_uuid(child_uuid) if on_top_of_order_by else project_statement([], child, child_uuid=child_uuid)}"
         + LIMIT
         + row_count
         + OFFSET
@@ -1559,6 +1569,7 @@ def create_or_replace_view_statement(
     comment: Optional[str],
     replace: bool,
     copy_grants: bool,
+    child_uuid: Optional[str] = None,
 ) -> str:
     comment_sql = get_comment_sql(comment)
     return (
@@ -1570,7 +1581,7 @@ def create_or_replace_view_statement(
         + comment_sql
         + (COPY_GRANTS if copy_grants else EMPTY_STRING)
         + AS
-        + project_statement([], child)
+        + project_statement([], child, child_uuid=child_uuid)
     )
 
 
@@ -1727,7 +1738,9 @@ def unpivot_statement(
     )
 
 
-def rename_statement(column_map: Dict[str, str], child: str) -> str:
+def rename_statement(
+    column_map: Dict[str, str], child: str, child_uuid: Optional[str] = None
+) -> str:
     return (
         SELECT
         + STAR
@@ -1741,7 +1754,9 @@ def rename_statement(column_map: Dict[str, str], child: str) -> str:
         + FROM
         + LEFT_PARENTHESIS
         + NEW_LINE
+        + format_uuid(child_uuid)
         + child
+        + format_uuid(child_uuid)
         + NEW_LINE
         + RIGHT_PARENTHESIS
     )
@@ -1848,6 +1863,7 @@ def copy_into_location(
     storage_integration: Optional[str] = None,
     credentials: Optional[dict] = None,
     encryption: Optional[dict] = None,
+    child_uuid: Optional[str] = None,
     **copy_options: Any,
 ) -> str:
     """
@@ -1936,7 +1952,9 @@ def copy_into_location(
         + escape_location_literal(stage_location)
         + FROM
         + LEFT_PARENTHESIS
+        + format_uuid(child_uuid)
         + query
+        + format_uuid(child_uuid)
         + RIGHT_PARENTHESIS
         + storage_integration_str
         + credentials_str
@@ -1956,6 +1974,7 @@ def update_statement(
     assignments: Dict[str, str],
     condition: Optional[str],
     source_data: Optional[str],
+    child_uuid: Optional[str] = None,
 ) -> str:
     return (
         UPDATE
@@ -1963,7 +1982,14 @@ def update_statement(
         + SET
         + COMMA.join([k + EQUALS + v for k, v in assignments.items()])
         + (
-            (FROM + LEFT_PARENTHESIS + source_data + RIGHT_PARENTHESIS)
+            (
+                FROM
+                + LEFT_PARENTHESIS
+                + format_uuid(child_uuid)
+                + source_data
+                + format_uuid(child_uuid)
+                + RIGHT_PARENTHESIS
+            )
             if source_data
             else EMPTY_STRING
         )
@@ -1972,14 +1998,24 @@ def update_statement(
 
 
 def delete_statement(
-    table_name: str, condition: Optional[str], source_data: Optional[str]
+    table_name: str,
+    condition: Optional[str],
+    source_data: Optional[str],
+    child_uuid: Optional[str] = None,
 ) -> str:
     return (
         DELETE
         + FROM
         + table_name
         + (
-            (USING + LEFT_PARENTHESIS + source_data + RIGHT_PARENTHESIS)
+            (
+                USING
+                + LEFT_PARENTHESIS
+                + format_uuid(child_uuid)
+                + source_data
+                + format_uuid(child_uuid)
+                + RIGHT_PARENTHESIS
+            )
             if source_data
             else EMPTY_STRING
         )
@@ -2032,7 +2068,11 @@ def delete_merge_statement(condition: Optional[str]) -> str:
 
 
 def merge_statement(
-    table_name: str, source: str, join_expr: str, clauses: List[str]
+    table_name: str,
+    source: str,
+    join_expr: str,
+    clauses: List[str],
+    child_uuid: Optional[str] = None,
 ) -> str:
     return (
         MERGE
@@ -2042,7 +2082,9 @@ def merge_statement(
         + LEFT_PARENTHESIS
         + NEW_LINE
         + TAB
+        + format_uuid(child_uuid)
         + source
+        + format_uuid(child_uuid)
         + NEW_LINE
         + RIGHT_PARENTHESIS
         + NEW_LINE
@@ -2077,7 +2119,6 @@ def attribute_to_schema_string_deep(attributes) -> str:
             return f"array<{dt_to_type_string(dt.element_type)}>"
 
         if isinstance(dt, MapType):
-
             return f"map<{dt_to_type_string(dt.key_type)},{dt_to_type_string(dt.value_type)}>"
 
         if isinstance(dt, StructType):
