@@ -692,15 +692,13 @@ def get_python_source_from_sql_error(
     )
 
     from snowflake.snowpark._internal.utils import (
-        _get_plan_and_trace_nodes_from_line_numbers,
+        get_plan_from_line_numbers,
     )
 
     if line_number is None:
         plan, trace_nodes = plan_root, plan_root.df_trace_nodes
     else:
-        plan, trace_nodes = _get_plan_and_trace_nodes_from_line_numbers(
-            plan_root, line_number
-        )
+        plan, trace_nodes = get_plan_from_line_numbers(plan_root, line_number)
     # An error in a SELECT statement that flattens several operations is mapped to the one
     # that wrote the part of the statement with the error, found from the executed line.
     if own_only and executed_sql is not None:

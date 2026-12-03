@@ -841,7 +841,9 @@ def test_line_lookup_preserves_shared_provenance(child_nodes, reverse, own_only)
         parents.reverse()
 
     for parent in parents * 2:
-        assert get_plan_from_line_numbers(parent, 0) is child
+        owner, trace_nodes = get_plan_from_line_numbers(parent, 0)
+        assert owner is child
+        assert trace_nodes is parent.df_trace_nodes
         message = get_python_source_from_sql_error(
             parent,
             "SQL compilation error: error line 1 at position 0\ninvalid identifier",
@@ -865,7 +867,9 @@ def test_line_lookup_uses_nearest_provenance_without_changing_plan():
     middle.queries[0].query_line_intervals = [QueryLineInterval(0, 0, leaf.uuid)]
     root = _plan([_trace_node(11)], children=[middle])
     root.queries[0].query_line_intervals = [QueryLineInterval(0, 0, middle.uuid)]
-    assert get_plan_from_line_numbers(root, 0) is leaf
+    owner, trace_nodes = get_plan_from_line_numbers(root, 0)
+    assert owner is leaf
+    assert trace_nodes is middle.df_trace_nodes
     message = get_python_source_from_sql_error(
         root, "SQL compilation error: error line 1 at position 0"
     )
@@ -879,7 +883,7 @@ def test_line_lookup_is_thread_safe_for_shared_children():
     from threading import Barrier
 
     from snowflake.snowpark._internal.utils import (
-        _get_plan_and_trace_nodes_from_line_numbers,
+        get_plan_from_line_numbers,
     )
 
     child = _plan(None)
@@ -893,7 +897,7 @@ def test_line_lookup_is_thread_safe_for_shared_children():
     def lookup(parent):
         for _ in range(20):
             barrier.wait(timeout=10)
-            owner, nodes = _get_plan_and_trace_nodes_from_line_numbers(parent, 0)
+            owner, nodes = get_plan_from_line_numbers(parent, 0)
             assert owner is child
             assert nodes == parent.df_trace_nodes
             assert child.df_trace_nodes is None
@@ -907,7 +911,7 @@ def test_line_lookup_is_thread_safe_for_shared_children():
 def test_line_lookup_effective_provenance_and_boundaries(own_nodes, selectable):
     from snowflake.snowpark._internal.analyzer.select_statement import SelectStatement
     from snowflake.snowpark._internal.utils import (
-        _get_plan_and_trace_nodes_from_line_numbers,
+        get_plan_from_line_numbers,
     )
 
     leaf = _plan(own_nodes)
@@ -927,7 +931,7 @@ def test_line_lookup_effective_provenance_and_boundaries(own_nodes, selectable):
         QueryLineInterval(3, 3, root.uuid),
     ]
     for line in (0, 1, 2, 3, 2, 1):
-        owner, nodes = _get_plan_and_trace_nodes_from_line_numbers(root, line)
+        owner, nodes = get_plan_from_line_numbers(root, line)
         assert owner is (root if line in (0, 3) else leaf)
         assert nodes == (own_nodes if line in (1, 2) and own_nodes else parent_nodes)
         assert leaf.df_trace_nodes is own_nodes
@@ -935,10 +939,10 @@ def test_line_lookup_effective_provenance_and_boundaries(own_nodes, selectable):
         assert root.df_trace_nodes is parent_nodes
     for line in (-1, 4):
         with pytest.raises(ValueError, match="does not fall within any interval"):
-            _get_plan_and_trace_nodes_from_line_numbers(root, line)
+            get_plan_from_line_numbers(root, line)
     root.df_trace_nodes = None
     if not own_nodes:
-        assert _get_plan_and_trace_nodes_from_line_numbers(root, 1) == (leaf, None)
+        assert get_plan_from_line_numbers(root, 1) == (leaf, None)
 
 
 def test_line_lookup_filters_child_operations_using_effective_provenance():
@@ -1026,7 +1030,7 @@ def test_get_python_source_from_sql_error_own_operations(executed_sql, expected_
         [source, child_op, own_op], sql="SELECT 1", schema_query="SELECT 0"
     )
     with mock.patch(
-        "snowflake.snowpark._internal.utils._get_plan_and_trace_nodes_from_line_numbers",
+        "snowflake.snowpark._internal.utils.get_plan_from_line_numbers",
         return_value=(matched, matched.df_trace_nodes),
     ) as get_plan:
         message = get_python_source_from_sql_error(
@@ -1586,7 +1590,7 @@ def test_get_python_source_from_sql_error_flattened_statement(statement_cached):
         plan.source_plan._sql_query = None
     message = "SQL compilation error: error line 3 at position 10\ntoo many arguments"
     with mock.patch(
-        "snowflake.snowpark._internal.utils._get_plan_and_trace_nodes_from_line_numbers",
+        "snowflake.snowpark._internal.utils.get_plan_from_line_numbers",
         side_effect=lambda *args: (plan, plan.df_trace_nodes),
     ):
         assert get_python_source_from_sql_error(plan, message, _FLATTENED_SQL) == (
