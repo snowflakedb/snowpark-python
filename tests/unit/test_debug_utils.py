@@ -7,6 +7,8 @@ import os
 import re
 import tempfile
 import types
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 from unittest import mock
 
 import pytest
@@ -19,6 +21,8 @@ from snowflake.snowpark._internal.analyzer.snowflake_plan import (
     QueryLineInterval,
     SnowflakePlan,
 )
+from snowflake.snowpark import Session, context
+from snowflake.snowpark.functions import col
 from snowflake.snowpark._internal import debug_utils
 from snowflake.snowpark.context import configure_development_features
 from snowflake.snowpark._internal.df_trace import SrcPosition, TraceNode
@@ -690,6 +694,7 @@ def _plan_with_query(sql, intervals, uuid="top", schema_query=None):
     plan.source_plan = None
     plan.children_plan_nodes = []
     plan.schema_query = schema_query
+    plan._schema_query_line_intervals = []
     plan.queries = [Query(sql, query_line_intervals=intervals)]
     plan.df_trace_nodes = None
     plan._last_execution_queries = None
@@ -699,10 +704,262 @@ def _plan_with_query(sql, intervals, uuid="top", schema_query=None):
 def test_resolve_error_line_uses_the_plan_for_its_own_sql():
     plan = _plan_with_query(" SELECT 1\nFROM t", [QueryLineInterval(0, 1, "top")])
     # no executed sql known, the same sql (it is stripped before it is sent), the schema query
-    assert _resolve_error_line(plan, 1, 0, None) == (plan, 1)
-    assert _resolve_error_line(plan, 1, 0, "SELECT 1\nFROM t") == (plan, 1)
+    assert _resolve_error_line(plan, 1, 0, None) == (plan, 1, False)
+    assert _resolve_error_line(plan, 1, 0, "SELECT 1\nFROM t") == (plan, 1, False)
     plan.schema_query = "SELECT 1\nFROM t LIMIT 0"
-    assert _resolve_error_line(plan, 1, 0, "SELECT 1\nFROM t LIMIT 0") == (plan, 1)
+    plan._schema_query_line_intervals = [QueryLineInterval(0, 1, plan.uuid)]
+    assert _resolve_error_line(plan, 1, 0, "SELECT 1\nFROM t LIMIT 0") == (
+        plan,
+        None,
+        True,
+    )
+
+
+def test_schema_coordinates_do_not_use_execution_intervals(line_less_session):
+    child = SnowflakePlan(
+        [Query("SELECT child")], "SELECT 1", session=line_less_session
+    )
+    child.df_trace_nodes = [_trace_node(10)]
+    top = SnowflakePlan(
+        [Query(f"SELECT * FROM (\n-- {child.uuid}\nSELECT child\n-- {child.uuid}\n)")],
+        "SELECT *\nFROM (SELECT 1)\nJOIN (SELECT 2) ON bad",
+        session=line_less_session,
+        source_plan=types.SimpleNamespace(children=[child]),
+    )
+    top.df_trace_nodes = child.df_trace_nodes + [_trace_node(20)]
+    context = get_python_source_from_sql_error(
+        top, "SQL compilation error: error line 3 at position 19", top.schema_query
+    )
+    assert re.findall(r"f\.py: line (\d+)", context) == ["20"]
+    line_less_session._conn._cursor._describe_internal.assert_not_called()
+
+
+@pytest.mark.parametrize("simplifier", [False, True])
+@pytest.mark.parametrize("cte", [False, True])
+@pytest.mark.parametrize("multiline", [False, True])
+@pytest.mark.parametrize("copier", [None, copy.copy, copy.deepcopy])
+@pytest.mark.parametrize("wrapper", ["sort", "limit", "filter", "nested_project"])
+def test_schema_mapping_preserves_inherited_context(
+    offline_compiler_session, simplifier, cte, multiline, copier, wrapper
+):
+    import sys
+    from contextlib import ExitStack
+
+    from snowflake.connector.errors import ProgrammingError
+    from snowflake.snowpark._internal.analyzer import snowflake_plan
+    from snowflake.snowpark._internal.analyzer.select_statement import Selectable
+    from snowflake.snowpark.exceptions import SnowparkSQLException
+
+    session = offline_compiler_session
+    session.sql_simplifier_enabled = simplifier
+    session._cte_optimization_enabled = cte
+    session._large_query_breakdown_enabled = False
+    configure_development_features(
+        enable_dataframe_trace_on_error=True, enable_eager_schema_validation=False
+    )
+    (
+        session._enable_multiline_queries
+        if multiline
+        else session._disable_multiline_queries
+    )()
+    source = session.sql("SELECT 1 AS A")
+    culprit = sys._getframe().f_lineno + 1
+    bad = source.select(col("BAD").alias("B"))
+    if wrapper == "sort":
+        result = bad.sort("B")
+    elif wrapper == "limit":
+        result = bad.limit(1)
+    elif wrapper == "filter":
+        result = bad.filter(col("B") > 0)
+    else:
+        result = bad.limit(1).select((col("B") + 1).alias("C"))
+    plan = copier(result._plan) if copier else result._plan
+    sql = plan.schema_query.strip()
+    offset = sql.index('"BAD"')
+    line = sql.count("\n", 0, offset) + 1
+    position = offset - sql.rfind("\n", 0, offset) - 1
+    original = ProgrammingError(
+        msg=f"SQL compilation error: error line {line} at position {position}\ninvalid identifier 'BAD'",
+        errno=904,
+        sqlstate="42000",
+        sfqid="schema-inherited-context",
+    )
+    original.query = sql
+    mapper = snowflake_plan.get_python_source_from_sql_error
+
+    def guarded_mapper(*args):
+        with ExitStack() as stack:
+            for owner, method in (
+                (session, "_get_result_attributes"),
+                (session._conn, "run_query"),
+                (Selectable, "get_snowflake_plan"),
+            ):
+                stack.enter_context(
+                    mock.patch.object(
+                        owner, method, side_effect=AssertionError("diagnostic SQL")
+                    )
+                )
+            return mapper(*args)
+
+    with mock.patch.object(
+        SnowflakePlan,
+        "quoted_identifiers",
+        new_callable=mock.PropertyMock,
+        return_value=['"A"', '"B"'],
+    ), mock.patch.object(
+        snowflake_plan, "analyze_attributes", side_effect=original
+    ), mock.patch.object(
+        snowflake_plan, "cached_analyze_attributes", side_effect=original
+    ), mock.patch.object(
+        snowflake_plan, "get_python_source_from_sql_error", side_effect=guarded_mapper
+    ) as guarded:
+        with pytest.raises(SnowparkSQLException) as caught:
+            plan._analyze_attributes()
+    context = caught.value.debug_context
+    mapping = context.split("Trace of the most recent")[0]
+    assert f"{__file__}: line {culprit}" in mapping
+    assert "Trace of the most recent" in context
+    assert caught.value.query == sql
+    assert caught.value.conn_error is original
+    assert caught.value.sfqid == original.sfqid
+    assert guarded.call_count == 1
+
+
+@pytest.mark.parametrize("offline_compiler_session", [True], indirect=True)
+@pytest.mark.parametrize("cte", [False, True])
+def test_schema_routing_survives_schema_cache_replacement(
+    offline_compiler_session, cte, monkeypatch
+):
+    import sys
+
+    from snowflake.snowpark._internal.analyzer.analyzer_utils import format_uuid
+    from snowflake.snowpark._internal.analyzer.unary_plan_node import Project
+
+    session = offline_compiler_session
+    assert session._conn._thread_safe_session_enabled is True
+    session.sql_simplifier_enabled = True
+    session._cte_optimization_enabled = cte
+    session._large_query_breakdown_enabled = False
+    source = session.sql("SELECT 1 AS A")
+    culprit = sys._getframe().f_lineno + 1
+    bad = source.select(col("BAD").alias("B"))
+    child = bad.sort("B")._plan
+    top = SnowflakePlan(
+        [Query("SELECT final")],
+        f"SELECT * FROM (\n{format_uuid(child.uuid)}{child.schema_query}{format_uuid(child.uuid)}\n)",
+        session=session,
+        source_plan=Project([], child),
+    )
+    sql = top.schema_query.strip()
+    offset = sql.index('"BAD"')
+    line = sql.count("\n", 0, offset) + 1
+    position = offset - sql.rfind("\n", 0, offset) - 1
+    error = f"SQL compilation error: error line {line} at position {position}"
+    session._conn._cursor._describe_internal.reset_mock()
+    session._conn._cursor._describe_internal.side_effect = AssertionError(
+        "diagnostics must not describe"
+    )
+    expected = get_python_source_from_sql_error(top, error, sql)
+    assert f"{__file__}: line {culprit}" in expected
+    barrier = Barrier(2, timeout=10)
+
+    def resolve_then_pause(*args):
+        resolved = _resolve_error_line(*args)
+        assert resolved is not None
+        _, line_number, schema_error = resolved
+        assert line_number is None
+        assert schema_error is True
+        barrier.wait()
+        barrier.wait()
+        return resolved
+
+    monkeypatch.setattr(debug_utils, "_resolve_error_line", resolve_then_pause)
+
+    def replace_schema_cache():
+        barrier.wait()
+        top.schema_query = "SELECT 1 AS metadata"
+        barrier.wait()
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        diagnostic = executor.submit(get_python_source_from_sql_error, top, error, sql)
+        writer = executor.submit(replace_schema_cache)
+        writer.result(timeout=15)
+        assert diagnostic.result(timeout=15) == expected
+    assert top._schema_query_line_intervals == []
+    session._conn._cursor._describe_internal.assert_not_called()
+
+
+@pytest.mark.parametrize("copier", [copy.copy, copy.deepcopy])
+@pytest.mark.parametrize("cte", [False, True])
+def test_schema_intervals_survive_copy_and_invalidate_on_replacement(
+    line_less_session, copier, cte
+):
+    from snowflake.snowpark._internal.analyzer.analyzer_utils import format_uuid
+    from snowflake.snowpark._internal.analyzer.unary_plan_node import Project
+
+    line_less_session._cte_optimization_enabled = cte
+    child = SnowflakePlan(
+        [Query("SELECT execution")], "SELECT bad", session=line_less_session
+    )
+    child.df_trace_nodes = [_trace_node(10)]
+    schema = f"SELECT * FROM (\n{format_uuid(child.uuid)}{child.schema_query}{format_uuid(child.uuid)}\n)"
+    top = SnowflakePlan(
+        [Query("SELECT final")],
+        schema,
+        session=line_less_session,
+        source_plan=Project([], child),
+    )
+    top.df_trace_nodes = child.df_trace_nodes + [_trace_node(20)]
+    before = list(top._schema_query_line_intervals)
+    copied = copier(top)
+    child_line = top.schema_query.split("\n").index("SELECT bad")
+    for plan in (top, copied):
+        result = _resolve_error_line(plan, child_line, 7, plan.schema_query)
+        assert result is not None
+        owner, line_number, schema_error = result
+        assert owner.df_trace_nodes == child.df_trace_nodes
+        assert line_number is None
+        assert owner is not plan
+        assert schema_error is True
+    assert top._schema_query_line_intervals == before
+    assert copied._schema_query_line_intervals is not top._schema_query_line_intervals
+    copied.schema_query = "SELECT metadata"
+    assert copied._schema_query_line_intervals == []
+    assert _resolve_error_line(copied, 0, 7, copied.schema_query) is None
+    assert top._schema_query_line_intervals == before
+    line_less_session._conn._cursor._describe_internal.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "mismatch", ["rewritten", "uncached", "missing", "out_of_range", "negative"]
+)
+def test_schema_lookup_does_not_resolve_or_reuse_execution_layout(
+    line_less_session, mismatch
+):
+    from snowflake.snowpark._internal.analyzer.select_statement import (
+        SelectSnowflakePlan,
+    )
+
+    child = SnowflakePlan(
+        [Query("SELECT bad")], "SELECT schema", session=line_less_session
+    )
+    child.df_trace_nodes = [_trace_node(10)]
+    top = SnowflakePlan(
+        [Query("SELECT execution")], "SELECT bad", session=line_less_session
+    )
+    top.source_plan = types.SimpleNamespace(children=[child])
+    top.df_trace_nodes = [_trace_node(20)]
+    top._schema_query_line_intervals = [QueryLineInterval(0, 0, child.uuid)]
+    if mismatch == "uncached":
+        selectable = mock.Mock(
+            spec=SelectSnowflakePlan, uuid=child.uuid, _snowflake_plan=None
+        )
+        top.source_plan.children = [selectable]
+    elif mismatch == "missing":
+        top.source_plan.children = []
+    line = 1 if mismatch == "out_of_range" else -1 if mismatch == "negative" else 0
+    assert _resolve_error_line(top, line, 7, top.schema_query) is None
+    line_less_session._conn._cursor._describe_internal.assert_not_called()
 
 
 def test_resolve_error_line_fills_in_placeholders():
@@ -712,7 +969,7 @@ def test_resolve_error_line_fills_in_placeholders():
         [QueryLineInterval(0, 1, "top")],
     )
     executed = "SELECT *\nFROM (SELECT * FROM TABLE(RESULT_SCAN('01c83c55-0a1c-4195-000c-a91555b7ea9f')))"
-    assert _resolve_error_line(plan, 1, 0, executed) == (plan, 1)
+    assert _resolve_error_line(plan, 1, 0, executed) == (plan, 1, False)
     # another query is still not mapped with these intervals
     assert _resolve_error_line(plan, 1, 0, "SELECT *\nFROM other") is None
     # e.g. a reader: the name of its temp file format is filled in when it runs
@@ -723,7 +980,7 @@ def test_resolve_error_line_fills_in_placeholders():
     executed = (
         "SELECT $1\nFROM @s/a.csv( FILE_FORMAT  => 'SNOWPARK_TEMP_FILE_FORMAT_J6N7')"
     )
-    assert _resolve_error_line(plan, 1, 0, executed) == (plan, 1)
+    assert _resolve_error_line(plan, 1, 0, executed) == (plan, 1, False)
 
 
 def test_resolve_error_line_skips_unknown_rewritten_sql():
@@ -759,18 +1016,31 @@ def test_resolve_error_line_maps_through_cte_segments():
 
     # "FROM t" is the second line of the definition
     line = next(i for i, text in enumerate(lines) if text.startswith("FROM t"))
-    assert _resolve_error_line(top, line, 0, compiled_sql) == (definition_plan, 1)
+    assert _resolve_error_line(top, line, 0, compiled_sql) == (
+        definition_plan,
+        1,
+        False,
+    )
     # "WHERE B > 0" is the fourth line of the body
     line = next(i for i, text in enumerate(lines) if text.startswith("WHERE"))
-    assert _resolve_error_line(top, line, 6, compiled_sql) == (body_plan, 3)
+    assert _resolve_error_line(top, line, 6, compiled_sql) == (body_plan, 3, False)
     # a line with the end of the definition and the start of the body: the position decides
     line = next(i for i, text in enumerate(lines) if text.startswith("FROM t"))
-    assert _resolve_error_line(top, line, 0, compiled_sql) == (definition_plan, 1)
+    assert _resolve_error_line(top, line, 0, compiled_sql) == (
+        definition_plan,
+        1,
+        False,
+    )
     assert _resolve_error_line(top, line, len(lines[line]) - 1, compiled_sql) == (
         body_plan,
         0,
+        False,
     )
-    assert _resolve_error_line(top, 0, start, compiled_sql) == (definition_plan, 0)
+    assert _resolve_error_line(top, 0, start, compiled_sql) == (
+        definition_plan,
+        0,
+        False,
+    )
     # a line past the end is not mapped
     assert _resolve_error_line(top, len(lines) + 3, 0, compiled_sql) is None
 
@@ -795,10 +1065,12 @@ def test_resolve_error_line_single_line_query():
     assert _resolve_error_line(top, 0, compiled_sql.index("FROM t"), compiled_sql) == (
         definition_plan,
         0,
+        False,
     )
     assert _resolve_error_line(top, 0, compiled_sql.index("WHERE"), compiled_sql) == (
         body_plan,
         0,
+        False,
     )
 
 
@@ -863,9 +1135,9 @@ def test_get_own_trace_nodes_falls_back_to_all_nodes():
         # the failed query is the sql of the plan: only its own operation
         ("SELECT 1", [3]),
         (" SELECT 1\n", [3]),
-        # unknown query, or the schema query of the plan: all the operations
+        # Unknown query: retain legacy behavior. Out-of-range schema coordinate: unmapped.
         (None, [1, 2, 3]),
-        ("SELECT 0", [1, 2, 3]),
+        ("SELECT 0", []),
         # a query that is not one of the plan: not mapped
         ("SELECT 2", []),
     ],
@@ -1448,13 +1720,10 @@ def test_get_python_source_from_sql_error_flattened_statement(statement_cached):
         assert "line 2" not in get_python_source_from_sql_error(
             plan, message, _FLATTENED_SQL
         )
-        # the schema query of the plan: no part of the statement is known
+        # A schema coordinate outside its query must not use execution intervals.
         plan.df_trace_nodes = list(nodes)
         plan.schema_query = "SELECT 0"
-        assert (
-            get_python_source_from_sql_error(plan, message, "SELECT 0").count("f.py")
-            == 3
-        )
+        assert get_python_source_from_sql_error(plan, message, "SELECT 0") == ""
 
 
 def test_resolve_error_line_maps_a_query_before_the_last_through_its_own_intervals():
@@ -1469,7 +1738,7 @@ def test_resolve_error_line_maps_a_query_before_the_last_through_its_own_interva
     last = Query("SELECT *\nFROM x")
     top._last_execution_queries = {PlanQueryType.QUERIES: [pre_action, last]}
     # line 2 only exists in the pre-action
-    assert _resolve_error_line(top, 2, 0, pre_action_sql) == (owner, None)
+    assert _resolve_error_line(top, 2, 0, pre_action_sql) == (owner, None, False)
     # the owner of the line is not part of the plan (e.g. large query breakdown)
     pre_action.query_line_intervals = [QueryLineInterval(0, 2, "not_in_plan")]
     assert _resolve_error_line(top, 2, 0, pre_action_sql) is None
@@ -1661,9 +1930,94 @@ def test_line_less_error_describe_limit(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def reset_development_features():
-    yield
-    configure_development_features()
+def reset_development_features(monkeypatch):
+    for flag in (
+        "_debug_eager_schema_validation",
+        "_enable_dataframe_trace_on_error",
+        "_enable_trace_sql_errors_to_dataframe",
+    ):
+        monkeypatch.setattr(context, flag, False)
+
+
+@pytest.mark.parametrize("eager", [False, True])
+@pytest.mark.parametrize("lineage", [False, True])
+@pytest.mark.parametrize("sql_trace", [False, True])
+def test_development_features_fixture_restores_flags_after_failure(
+    monkeypatch, eager, lineage, sql_trace
+):
+    flags = (
+        "_debug_eager_schema_validation",
+        "_enable_dataframe_trace_on_error",
+        "_enable_trace_sql_errors_to_dataframe",
+    )
+    initial = (eager, lineage, sql_trace)
+    for flag, value in zip(flags, initial):
+        monkeypatch.setattr(context, flag, value)
+    with pytest.raises(RuntimeError, match="test failure"):
+        with monkeypatch.context() as scoped:
+            reset_development_features.__wrapped__(scoped)
+            assert not any(getattr(context, flag) for flag in flags)
+            configure_development_features(
+                enable_eager_schema_validation=True,
+                enable_dataframe_trace_on_error=True,
+                enable_trace_sql_errors_to_dataframe=True,
+            )
+            raise RuntimeError("test failure")
+    assert tuple(getattr(context, flag) for flag in flags) == initial
+
+
+@pytest.mark.parametrize("clone", [copy.copy, copy.deepcopy])
+@pytest.mark.parametrize("cte", [False, True])
+@pytest.mark.parametrize("simplifier", [False, True])
+def test_plan_copy_preserves_child_intervals(
+    offline_compiler_session, clone, cte, simplifier
+):
+    from snowflake.snowpark._internal.utils import get_plan_from_line_numbers
+
+    session = offline_compiler_session
+    session.sql_simplifier_enabled = simplifier
+    session._enable_multiline_queries()
+    child = session.sql("SELECT 1 AS A").filter(col("BAD") > 0)
+    child._plan.df_trace_nodes = [_trace_node(10)]
+    if child._select_statement is not None:
+        child._select_statement.df_trace_nodes = child._plan.df_trace_nodes
+    original = child.sort("A")._plan
+    session._cte_optimization_enabled = cte
+    intervals = list(original.queries[-1].query_line_intervals)
+    copied = clone(original)
+    assert original.queries[-1].query_line_intervals == intervals
+    assert copied.queries[-1] is not original.queries[-1]
+    assert copied.queries[-1].sql == original.queries[-1].sql
+    assert copied.queries[-1].params == original.queries[-1].params
+    assert len(copied.queries[-1].query_line_intervals) == len(intervals)
+    sql = copied.queries[-1].sql
+    line = sql.count("\n", 0, sql.index('"BAD"'))
+    owner = get_plan_from_line_numbers(copied, line)
+    assert owner is not None
+    assert owner.df_trace_nodes[0].src.start_line == 10
+    assert any(
+        interval.uuid == copied.uuid
+        for interval in copied.queries[-1].query_line_intervals
+    )
+
+
+@pytest.fixture
+def offline_compiler_session(mock_server_connection, request):
+    mock_server_connection._conn.database = "DB"
+    mock_server_connection._conn.schema = "SCHEMA"
+    mock_server_connection._thread_safe_session_enabled = getattr(
+        request, "param", False
+    )
+    session = Session(mock_server_connection)
+    session._query_compilation_stage_enabled = True
+    session._cte_optimization_enabled = False
+    session._large_query_breakdown_enabled = False
+    configure_development_features(enable_trace_sql_errors_to_dataframe=True)
+    try:
+        yield session
+    finally:
+        session._enable_multiline_queries()
+        session.close()
 
 
 @pytest.fixture

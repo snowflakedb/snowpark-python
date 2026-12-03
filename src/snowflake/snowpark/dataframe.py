@@ -5433,17 +5433,14 @@ class DataFrame:
         if isinstance(self._session._conn, MockServerConnection):
             return DataFrame(self._session, _ast_stmt=_ast_stmt)
 
-        result_columns = [
-            attr.name
-            for attr in self._session._analyzer.resolve(
-                Lateral(self._plan, table_function)
-            ).attributes
-        ]
+        # Capture this operation's provenance before the describe query can fail.
+        result = DataFrame(
+            self._session, Lateral(self._plan, table_function), _ast_stmt=_ast_stmt
+        )
+        result_columns = [attr.name for attr in result._plan.attributes]
         common_col_names = [k for k, v in Counter(result_columns).items() if v > 1]
         if len(common_col_names) == 0:
-            return DataFrame(
-                self._session, Lateral(self._plan, table_function), _ast_stmt=_ast_stmt
-            )
+            return result
         prefix = _generate_prefix("a")
         child = self.select(
             _alias_if_needed(
