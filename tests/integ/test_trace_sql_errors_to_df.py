@@ -80,11 +80,15 @@ def test_syntax_error_source_location(
 ):
     original_simplifier = session.sql_simplifier_enabled
     original_cte = session._cte_optimization_enabled
-    session.sql_simplifier_enabled = simplifier
-    session._cte_optimization_enabled = cte
-    set_ast_state(AstFlagSource.TEST, emit_ast)
-    context.configure_development_features(enable_trace_sql_errors_to_dataframe=tracing)
+    original_ast = is_ast_enabled()
+    original_tracing = context._enable_trace_sql_errors_to_dataframe
     try:
+        session.sql_simplifier_enabled = simplifier
+        session._cte_optimization_enabled = cte
+        set_ast_state(AstFlagSource.TEST, emit_ast)
+        context.configure_development_features(
+            enable_trace_sql_errors_to_dataframe=tracing
+        )
         if case == "pivot":
             source = session.create_dataframe([(1, "x")], schema=["b", "s"])
             df = source.pivot("s", ["x", "z"]).agg(sum(col("b") + lit(5)))
@@ -113,9 +117,9 @@ def test_syntax_error_source_location(
     finally:
         session.sql_simplifier_enabled = original_simplifier
         session._cte_optimization_enabled = original_cte
-        set_ast_state(AstFlagSource.TEST, False)
+        set_ast_state(AstFlagSource.TEST, original_ast)
         context.configure_development_features(
-            enable_trace_sql_errors_to_dataframe=True
+            enable_trace_sql_errors_to_dataframe=original_tracing
         )
 
 

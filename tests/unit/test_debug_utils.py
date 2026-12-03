@@ -7,9 +7,12 @@ import os
 import re
 import tempfile
 import types
+from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
 import pytest
+
+import snowflake.snowpark.context as context
 
 from snowflake.snowpark._internal.analyzer.analyzer_utils import cte_statement
 from snowflake.snowpark._internal.analyzer.snowflake_plan import (
@@ -22,7 +25,10 @@ from snowflake.snowpark._internal.analyzer.snowflake_plan import (
 from snowflake.snowpark._internal import debug_utils
 from snowflake.snowpark.context import configure_development_features
 from snowflake.snowpark._internal.df_trace import SrcPosition, TraceNode
-from snowflake.snowpark._internal.utils import get_plan_from_pre_query_line_number
+from snowflake.snowpark._internal.utils import (
+    get_plan_from_pre_query_line_number,
+    is_ast_enabled,
+)
 from snowflake.snowpark._internal.debug_utils import (
     DataFrameTraceNode,
     QueryProfiler,
@@ -869,6 +875,7 @@ def test_sql_error_coordinates_map_source(error_kind, position):
     lookup.assert_called_once_with(plan, 0)
 
 
+@pytest.mark.parametrize("worker_thread", [False, True])
 @pytest.mark.parametrize("tracing", [False, True])
 @pytest.mark.parametrize(
     "detail, expected_code",
@@ -880,7 +887,7 @@ def test_sql_error_coordinates_map_source(error_kind, position):
     ],
 )
 def test_sql_coordinate_dispatch_preserves_exception(
-    line_less_session, tracing, detail, expected_code
+    line_less_session, tracing, detail, expected_code, worker_thread
 ):
     from snowflake.connector.errors import ProgrammingError
     from snowflake.snowpark._internal.analyzer import snowflake_plan
@@ -890,7 +897,8 @@ def test_sql_coordinate_dispatch_preserves_exception(
     )
 
     session = line_less_session
-    session._debug.set(trace_sql_errors_to_dataframe=tracing)
+    original_ast = is_ast_enabled()
+    configure_development_features(enable_trace_sql_errors_to_dataframe=tracing)
     sql = "SELECT 1 +"
     plan = SnowflakePlan([Query(sql)], sql, session=session)
     plan.df_trace_nodes = [_trace_node(42)]
@@ -908,10 +916,22 @@ def test_sql_coordinate_dispatch_preserves_exception(
 
     with (
         mock.patch.object(snowflake_plan, "get_line_less_error_context") as line_less,
+        mock.patch.object(
+            snowflake_plan,
+            "get_sql_error_coordinates",
+            wraps=debug_utils.get_sql_error_coordinates,
+        ) as coordinates,
         pytest.raises(SnowparkSQLException) as exc,
     ):
-        fail(plan)
+        if worker_thread:
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                executor.submit(fail, plan).result(timeout=10)
+        else:
+            fail(plan)
     line_less.assert_not_called()
+    assert coordinates.call_count == int(tracing)
+    assert is_ast_enabled() == original_ast
+    assert plan.queries[0].sql == sql
     assert exc.value.query == sql
     assert exc.value.error_code == expected_code
     assert ("f.py: line 42" in (exc.value.debug_context or "")) == tracing
@@ -1764,9 +1784,35 @@ def test_line_less_error_describe_limit(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def reset_development_features():
-    yield
-    configure_development_features()
+def reset_development_features(monkeypatch):
+    for flag in (
+        "_debug_eager_schema_validation",
+        "_enable_dataframe_trace_on_error",
+        "_enable_trace_sql_errors_to_dataframe",
+    ):
+        monkeypatch.setattr(context, flag, False)
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("raises", [False, True])
+def test_development_feature_fixture_restores_globals(monkeypatch, enabled, raises):
+    flags = (
+        "_debug_eager_schema_validation",
+        "_enable_dataframe_trace_on_error",
+        "_enable_trace_sql_errors_to_dataframe",
+    )
+    for flag in flags:
+        monkeypatch.setattr(context, flag, enabled)
+    try:
+        with monkeypatch.context() as scoped:
+            reset_development_features.__wrapped__(scoped)
+            assert not any(getattr(context, flag) for flag in flags)
+            configure_development_features(enable_trace_sql_errors_to_dataframe=True)
+            if raises:
+                raise RuntimeError("test failure")
+    except RuntimeError:
+        assert raises
+    assert all(getattr(context, flag) == enabled for flag in flags)
 
 
 @pytest.fixture
@@ -1785,8 +1831,7 @@ def line_less_session(mock_server_connection):
         Session._get_result_attributes, session
     )
     configure_development_features(enable_trace_sql_errors_to_dataframe=True)
-    yield session
-    configure_development_features()
+    return session
 
 
 @pytest.mark.parametrize("child_fails", [False, True])
