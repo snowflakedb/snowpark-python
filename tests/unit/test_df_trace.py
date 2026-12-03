@@ -6,13 +6,17 @@ import ast
 import copy
 import inspect
 import threading
+from contextlib import contextmanager
 from pathlib import Path
+from unittest import mock
 
 import pytest
 
 import snowflake.snowpark
 import snowflake.snowpark._internal.proto.generated.ast_pb2 as proto
-from snowflake.snowpark import context
+from snowflake.snowpark import Session, context
+from snowflake.snowpark._internal import utils
+from snowflake.snowpark._internal.server_connection import ServerConnection
 from snowflake.snowpark._internal.ast.utils import with_src_position
 from snowflake.snowpark._internal.utils import publicapi
 from snowflake.snowpark._internal.df_trace import (
@@ -108,6 +112,208 @@ def test_capture_steps_out_of_the_library_imported_through_a_symlink(tmp_path):
         check=True,
     )
     assert out.stdout.strip() == str(script)
+
+
+def _source_call(filename, module_name, api):
+    namespace = {"__name__": module_name, "api": api}
+    exec(compile("def call():\n    return api()\n", filename, "exec"), namespace)
+    return namespace["call"]
+
+
+@pytest.mark.parametrize(
+    "filename,module_name,internal",
+    [
+        (
+            "/env/site-packages/modin/logging/logger_decorator.py",
+            "modin.logging.logger_decorator",
+            True,
+        ),
+        (
+            "/checkout/modin/logging/logger_decorator.py",
+            "modin.logging.logger_decorator",
+            True,
+        ),
+        ("/work/notebook.py", None, False),
+        ("<ipython-input-1>", "__main__", False),
+        ("/work/modin.py", "modin", False),
+        (
+            "/work/modin/logging/logger_decorator.py",
+            "modin.logging.logger_decorator",
+            False,
+        ),
+        ("/env/site-packages/customer/pipeline.py", "customer.pipeline", False),
+        ("/env/site-packages/modin_extra/pipeline.py", "modin_extra.pipeline", False),
+        ("/env/site-packages/modin/user_callback.py", "customer.callback", False),
+    ],
+)
+def test_capture_modin_package_frames(monkeypatch, filename, module_name, internal):
+    import sys
+    from types import SimpleNamespace
+
+    monkeypatch.setitem(
+        sys.modules,
+        "modin",
+        SimpleNamespace(__path__=["/env/site-packages/modin", "/checkout/modin"]),
+    )
+    wrapper = _source_call(filename, module_name, lambda: capture_user_src_position())
+    expected_line = inspect.currentframe().f_lineno + 1
+    position = wrapper()
+    assert position.filename == (__file__ if internal else filename)
+    assert position.start_line == (expected_line if internal else 2)
+
+
+def test_capture_keeps_user_callback_inside_modin(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    monkeypatch.setitem(sys.modules, "modin", SimpleNamespace(__path__=["/env/modin"]))
+    callback = _source_call(
+        "/work/callback.py", "customer.callback", lambda: capture_user_src_position()
+    )
+    wrapper = _source_call("/env/modin/wrapper.py", "modin.wrapper", callback)
+    position = wrapper()
+    assert position.filename == "/work/callback.py"
+    assert position.start_line == 2
+    if sys.version_info >= (3, 11):
+        assert (position.start_column, position.end_line, position.end_column) == (
+            11,
+            2,
+            16,
+        )
+
+
+def test_capture_explicit_depth_keeps_modin_frame(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    monkeypatch.setitem(sys.modules, "modin", SimpleNamespace(__path__=["/env/modin"]))
+    wrapper = _source_call(
+        "/env/modin/wrapper.py", "modin.wrapper", lambda: capture_user_src_position(2)
+    )
+    assert wrapper().filename == "/env/modin/wrapper.py"
+
+
+@pytest.mark.parametrize("package_loaded", [False, True])
+def test_capture_does_not_import_modin_or_resolve_paths(monkeypatch, package_loaded):
+    import sys
+    from types import SimpleNamespace
+
+    if package_loaded:
+        monkeypatch.setitem(
+            sys.modules, "modin", SimpleNamespace(__path__=["/env/modin"])
+        )
+    else:
+        monkeypatch.delitem(sys.modules, "modin", raising=False)
+    wrapper = _source_call(
+        "/env/modin/wrapper.py", "modin.wrapper", lambda: capture_user_src_position()
+    )
+    with mock.patch(
+        "builtins.__import__", side_effect=AssertionError("unexpected import")
+    ), mock.patch.object(
+        Path, "resolve", side_effect=AssertionError("unexpected filesystem lookup")
+    ):
+        position = wrapper()
+    assert position is not None
+    assert position.filename == (
+        __file__ if package_loaded else "/env/modin/wrapper.py"
+    )
+
+
+def test_capture_modin_frames_in_parallel(monkeypatch):
+    import sys
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+
+    monkeypatch.setitem(sys.modules, "modin", SimpleNamespace(__path__=["/env/modin"]))
+    wrapper = _source_call(
+        "/env/modin/wrapper.py", "modin.wrapper", lambda: capture_user_src_position()
+    )
+    callers = [
+        _source_call(f"/work/user_{index}.py", "customer.pipeline", wrapper)
+        for index in range(32)
+    ]
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        positions = list(executor.map(lambda caller: caller(), callers))
+    assert [position.filename for position in positions] == [
+        f"/work/user_{index}.py" for index in range(32)
+    ]
+    assert all(position.start_line == 2 for position in positions)
+
+
+@pytest.mark.parametrize("ast_enabled", [False, True])
+def test_modin_wrapped_lazy_plan_keeps_user_source(monkeypatch, ast_enabled):
+    import sys
+    from types import SimpleNamespace
+
+    monkeypatch.setitem(sys.modules, "modin", SimpleNamespace(__path__=["/env/modin"]))
+    with _tracing_session(ast_enabled) as session:
+        session._sql_simplifier_enabled = False
+        namespace = {"session": session}
+        exec(
+            compile(
+                "def convert():\n    return session.range(2)\n",
+                str(SRC_DIR / "modin" / "plugin" / "conversion.py"),
+                "exec",
+            ),
+            namespace,
+        )
+        wrapper = _source_call(
+            "/env/modin/wrapper.py", "modin.wrapper", namespace["convert"]
+        )
+        expected_line = inspect.currentframe().f_lineno + 1
+        dataframe = wrapper()
+        assert dataframe._trace_node.src.filename == __file__
+        assert dataframe._trace_node.src.start_line == expected_line
+        select_line = inspect.currentframe().f_lineno + 1
+        selected = dataframe.select("nonexistent_col")
+        assert selected._trace_node.src.filename == __file__
+        assert selected._trace_node.src.start_line == select_line
+        assert dataframe._trace_node in selected._trace_node.parents
+        assert selected._plan.df_trace_nodes[-1] is selected._trace_node
+        assert session.ast_enabled is ast_enabled
+        assert (selected._ast_id is not None) is ast_enabled
+
+
+@pytest.mark.parametrize("ast_enabled", [False, True])
+@pytest.mark.parametrize("pipeline", [False, True])
+def test_pandas_conversion_trace_sources(ast_enabled, pipeline):
+    pd = pytest.importorskip("modin.pandas")
+    import snowflake.snowpark.modin.plugin  # noqa: F401
+    from modin.config import AutoSwitchBackend
+
+    auto_switch = AutoSwitchBackend.get()
+    try:
+        AutoSwitchBackend.disable()
+        with _tracing_session(ast_enabled) as session, mock.patch(
+            "snowflake.snowpark.context.get_active_session", return_value=session
+        ):
+            session._conn._telemetry_client = mock.Mock()
+            session._sql_simplifier_enabled = False
+            pandas_frame = pd.DataFrame({"a": [1, 2], "b": ["x", "y"]})
+            conversion_line = inspect.currentframe().f_lineno + 1
+            dataframe = pandas_frame.to_snowpark(index=False)
+            assert dataframe._trace_node.src.filename == __file__
+            assert dataframe._trace_node.src.start_line == conversion_line
+            if pipeline:
+                dataframe = dataframe.select('"a"', '"b"')
+                dataframe = dataframe.filter('"a" > 0')
+            select_line = inspect.currentframe().f_lineno + 1
+            dataframe = dataframe.select("nonexistent_col")
+            assert dataframe._trace_node.src.start_line == select_line
+            nodes, visited = [dataframe._trace_node], set()
+            while nodes:
+                node = nodes.pop()
+                if node.node_id in visited:
+                    continue
+                visited.add(node.node_id)
+                assert node.src is not None
+                assert node.src.filename == __file__
+                nodes.extend(node.parents)
+            assert len(visited) >= 3
+            assert session.ast_enabled is ast_enabled
+            assert (dataframe._ast_id is not None) is ast_enabled
+    finally:
+        AutoSwitchBackend.put(auto_switch)
 
 
 # ------------------------------------------------------------------ graph basics
@@ -288,6 +494,55 @@ def _plan_with(node):
 
 
 # ------------------------------------------------------------------ public call wrapper
+@contextmanager
+def _tracing_session(ast_enabled):
+    """Build real lazy plans with mocked transport and restore process-global settings."""
+    with mock.patch.object(utils, "_ast_state", utils._AstState()), mock.patch.multiple(
+        context,
+        _debug_eager_schema_validation=False,
+        _enable_dataframe_trace_on_error=False,
+        _enable_trace_sql_errors_to_dataframe=False,
+    ):
+        utils.set_ast_state(utils.AstFlagSource.TEST, ast_enabled)
+        conn = mock.create_autospec(ServerConnection)
+        conn._conn = mock.Mock()
+        conn._conn._session_parameters = None
+        conn._thread_safe_session_enabled = True
+        conn._get_client_side_session_parameter = (
+            lambda key, default: ServerConnection._get_client_side_session_parameter(
+                conn, key, default
+            )
+        )
+        with Session(conn) as session:
+            context.configure_development_features(enable_dataframe_trace_on_error=True)
+            yield session
+
+
+@pytest.mark.parametrize("raises", [False, True])
+def test_tracing_session_restores_global_settings(raises):
+    context.configure_development_features(
+        enable_eager_schema_validation=True,
+        enable_trace_sql_errors_to_dataframe=True,
+    )
+    original_ast = utils._ast_state
+    original_enabled = utils.is_ast_enabled()
+    try:
+        with _tracing_session(not original_enabled) as session:
+            assert session.ast_enabled is not original_enabled
+            assert context._enable_dataframe_trace_on_error is True
+            assert context._debug_eager_schema_validation is False
+            assert context._enable_trace_sql_errors_to_dataframe is False
+            if raises:
+                raise RuntimeError("test cleanup")
+    except RuntimeError as error:
+        assert raises and str(error) == "test cleanup"
+    assert utils._ast_state is original_ast
+    assert utils.is_ast_enabled() is original_enabled
+    assert context._debug_eager_schema_validation is True
+    assert context._enable_dataframe_trace_on_error is False
+    assert context._enable_trace_sql_errors_to_dataframe is True
+
+
 @pytest.fixture()
 def tracing_flags():
     context.configure_development_features(enable_dataframe_trace_on_error=True)

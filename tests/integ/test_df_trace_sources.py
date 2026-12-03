@@ -38,6 +38,32 @@ _csv_schema = StructType(
 )
 
 
+@pytest.mark.parametrize("pipeline", [False, True])
+def test_pandas_conversion_error_sources(session, trace_settings, pipeline):
+    pd = pytest.importorskip("modin.pandas")
+    import snowflake.snowpark.modin.plugin  # noqa: F401
+    from modin.config import AutoSwitchBackend
+
+    auto_switch = AutoSwitchBackend.get()
+    try:
+        AutoSwitchBackend.disable()
+        pandas_frame = pd.DataFrame({"a": [1, 2], "b": ["x", "y"]})
+        dataframe = pandas_frame.to_snowpark(index=False)
+        if pipeline:
+            dataframe = dataframe.select('"a"', '"b"')
+            dataframe = dataframe.filter('"a" > 0')
+        with pytest.raises(SnowparkSQLException) as error:
+            dataframe.select("nonexistent_col").collect()
+        message = str(error.value)
+        assert "SQL compilation error corresponds to Python sources at:" in message
+        assert __file__ in message
+        assert "logger_decorator.py" not in message
+        assert "/snowflake/snowpark/modin/" not in message
+        # Builder-time wrong-line attribution is a separate issue from frame filtering.
+    finally:
+        AutoSwitchBackend.put(auto_switch)
+
+
 def test_table(session, trace_settings, df_trace_table):
     df = fail(session.table(df_trace_table))
     with pytest.raises(SnowparkSQLException) as ex:
