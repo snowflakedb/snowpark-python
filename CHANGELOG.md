@@ -8,7 +8,7 @@
 
 #### Improvements
 
-- Removed `Session.debug` (Experimental, added in 1.57.0). The debug features are configured for every session with `snowflake.snowpark.context.configure_development_features` (Experimental).
+- Removed the experimental `Session.debug` API.
 
 #### Bug Fixes
 
