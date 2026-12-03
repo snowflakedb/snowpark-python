@@ -2815,14 +2815,6 @@ def create_prompt_column_from_template(
 def get_plan_from_line_numbers(
     plan_node: Union["SnowflakePlan", "Selectable"],
     line_number: int,
-) -> "SnowflakePlan":
-    """Return the plan containing the line without changing its trace nodes."""
-    return _get_plan_and_trace_nodes_from_line_numbers(plan_node, line_number)[0]
-
-
-def _get_plan_and_trace_nodes_from_line_numbers(
-    plan_node: Union["SnowflakePlan", "Selectable"],
-    line_number: int,
 ) -> Tuple["SnowflakePlan", Optional[List["TraceNode"]]]:
     """
     Return the plan containing the line and its effective trace nodes without mutating it.
