@@ -520,6 +520,16 @@ class SnowflakePlan(LogicalPlan):
         ] = None
 
     @property
+    def schema_query(self) -> Optional[str]:
+        return self._schema_query
+
+    @schema_query.setter
+    def schema_query(self, sql: Optional[str]) -> None:
+        self._schema_query = sql
+        # Replacing schema SQL (e.g. with metadata values) invalidates its coordinates.
+        self._schema_query_line_intervals: List[QueryLineInterval] = []
+
+    @property
     def uuid(self) -> str:
         return self._uuid
 
@@ -779,9 +789,41 @@ class SnowflakePlan(LogicalPlan):
         )
         final_sql = remove_comments(last_query.sql, child_uuids)
         if self.schema_query:
+            schema_intervals = get_line_numbers(
+                self.schema_query, child_uuids, self.uuid
+            )
             self.schema_query = remove_comments(self.schema_query, child_uuids)
+            self._schema_query_line_intervals = schema_intervals
         last_query.sql = final_sql
         last_query.query_line_intervals = query_line_intervals
+
+    def _copy_query_line_intervals(self, copied: "SnowflakePlan") -> None:
+        if context._enable_trace_sql_errors_to_dataframe:
+            # The SQL has already had its UUID comments removed. The constructor
+            # cannot recover its child intervals; rebind the retained owners instead.
+            owners = {self.uuid: copied.uuid}
+            owners.update(
+                (child.uuid, copied_child.uuid)
+                for child, copied_child in zip(
+                    self.children_plan_nodes, copied.children_plan_nodes
+                )
+            )
+            copied.queries[-1].query_line_intervals = [
+                QueryLineInterval(
+                    interval.start,
+                    interval.end,
+                    owners.get(interval.uuid, interval.uuid),
+                )
+                for interval in self.queries[-1].query_line_intervals
+            ]
+            copied._schema_query_line_intervals = [
+                QueryLineInterval(
+                    interval.start,
+                    interval.end,
+                    owners.get(interval.uuid, interval.uuid),
+                )
+                for interval in self._schema_query_line_intervals
+            ]
 
     def __copy__(self) -> "SnowflakePlan":
         if self.session._cte_optimization_enabled:
@@ -799,7 +841,11 @@ class SnowflakePlan(LogicalPlan):
             )
         else:
             plan = SnowflakePlan(
-                self.queries.copy() if self.queries else [],
+                # The new plan sets the line intervals of its last query: copy the
+                # queries, so that the line intervals of this plan are kept.
+                [copy.copy(q) for q in (self.queries or [])]
+                if context._enable_trace_sql_errors_to_dataframe
+                else (self.queries.copy() if self.queries else []),
                 self.schema_query,
                 self.post_actions.copy() if self.post_actions else None,
                 copy.copy(self.expr_to_alias) if self.expr_to_alias else None,
@@ -810,6 +856,7 @@ class SnowflakePlan(LogicalPlan):
                 session=self.session,
                 referenced_ctes=self.referenced_ctes,
             )
+        self._copy_query_line_intervals(plan)
         plan.df_ast_ids = self.df_ast_ids
         plan.df_trace_nodes = self.df_trace_nodes
         plan._df_trace_call_id = self._df_trace_call_id
@@ -848,6 +895,7 @@ class SnowflakePlan(LogicalPlan):
             session=self.session,
             referenced_ctes=self.referenced_ctes,
         )
+        self._copy_query_line_intervals(copied_plan)
         copied_plan._is_valid_for_replacement = True
         if copied_source_plan:
             copied_source_plan._is_valid_for_replacement = True
