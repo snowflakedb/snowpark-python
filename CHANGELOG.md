@@ -17,6 +17,7 @@
 - Fixed a bug in `DataFrameReader.jdbc` where `session_init_statement` and `query_timeout` were not applied during schema inference.
 - Fixed `DataFrameReader.jdbc` compilation errors for special-character, keyword and case-distinct column names, and function-signature length errors for wide tables.
 - Fixed event table log collection with opentelemetry 1.46 and later, and logging calls raising `TypeError` when another handler used the global OpenTelemetry logger provider.
+- Fixed a bug where `DataFrameReader.documents()` (Private Preview) could not read files on an external stage, such as one on Amazon S3: every file failed with a "file not found" error.
 
 ### Snowpark Local Testing Updates
 
@@ -62,7 +63,6 @@
 
 #### Bug Fixes
 
-- Fixed a bug where `DataFrameReader.documents()` (Private Preview) could not read files on an external stage, such as one on Amazon S3: every file failed with a "file not found" error.
 - Fixed a bug where `DataFrameReader.dbapi` with `fetch_with_process=False` could hang instead of raising when uploading the fetched data failed while fetch threads were still running.
 - Fixed a bug where `Table.sample` and seeded `DataFrame.stat.sample_by` ignored time travel and Iceberg incremental reads and sampled the current table. For Iceberg incremental reads, `seed` and `SYSTEM`/`BLOCK` sampling are now ignored with a warning.
 - Fixed a bug where `Table.sample` and seeded `DataFrame.stat.sample_by` on a table embedded `seed` into the SQL without validating it. A `seed` that is not an integer between 0 and 2147483647 now raises `ValueError`.
