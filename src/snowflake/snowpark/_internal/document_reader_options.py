@@ -175,6 +175,10 @@ class DocumentReaderOptions:
     # asking AI_COMPLETE for its usage, with no TOKEN_COLUMNS, as reads did before they
     # were added.
     token_usage: bool = True
+    # The session's PYTHON_SNOWPARK_DOCUMENTS_HEIC_CONVERSION switch: False rejects HEIC
+    # and HEIF images as unsupported, without converting them, as reads did before the
+    # conversion was added.
+    heic_conversion: bool = True
 
     @property
     def parse_enabled(self) -> bool:
@@ -241,18 +245,23 @@ class DocumentReaderOptions:
 
     @classmethod
     def from_reader_options(
-        cls, cur_options: Dict[str, Any], token_usage: Any = True
+        cls,
+        cur_options: Dict[str, Any],
+        token_usage: Any = True,
+        heic_conversion: Any = True,
     ) -> "DocumentReaderOptions":
         """The user options are SCHEMA and PROMPT; any other key is ignored, because
-        everything else is chosen by the reader. ``token_usage`` is the session's
-        PYTHON_SNOWPARK_DOCUMENTS_TOKEN_USAGE value, an internal switch, not a user
-        option (see ``_token_usage_on``)."""
+        everything else is chosen by the reader. ``token_usage`` and
+        ``heic_conversion`` are the session's PYTHON_SNOWPARK_DOCUMENTS_TOKEN_USAGE and
+        PYTHON_SNOWPARK_DOCUMENTS_HEIC_CONVERSION values, internal switches, not user
+        options (see ``_switch_on``)."""
         options = cls(
             extraction=ExtractionSpec.from_response_format(
                 cls._validated_schema(cur_options.get("SCHEMA"))
             ),
             prompt=cls._validated_prompt(cur_options),
             token_usage=cls._token_usage_on(token_usage),
+            heic_conversion=cls._switch_on(heic_conversion),
         )
         # With a schema or prompt the document goes to AI_COMPLETE as a FILE: parsing
         # flattens layout (table columns, printed section numbers) that the page image keeps.
@@ -265,8 +274,14 @@ class DocumentReaderOptions:
     @staticmethod
     def _token_usage_on(value: Any) -> bool:
         """Whether the session's PYTHON_SNOWPARK_DOCUMENTS_TOKEN_USAGE value leaves the
-        token columns on: anything but False, or the string "false" in any case, as a
-        session parameter given in the connection config can arrive as text."""
+        token columns on (see ``_switch_on``)."""
+        return DocumentReaderOptions._switch_on(value)
+
+    @staticmethod
+    def _switch_on(value: Any) -> bool:
+        """Whether a session switch's value leaves its feature on: anything but False,
+        or the string "false" in any case, as a session parameter given in the
+        connection config can arrive as text."""
         return value is not False and str(value).strip().lower() != "false"
 
     @staticmethod

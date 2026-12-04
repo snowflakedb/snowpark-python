@@ -2651,6 +2651,48 @@ class TestPerFileFailures:
         assert first.errors == [message] and second.errors == [message]
         assert len(attempts) == 1 and not png.failed
 
+    @pytest.mark.parametrize("name", ["s/photo.heic", "s/photo.HEIF"])
+    def test_the_switch_off_rejects_heic_as_before(self, monkeypatch, name):
+        # PYTHON_SNOWPARK_DOCUMENTS_HEIC_CONVERSION off: HEIC is an unsupported file
+        # type again, refused before it is read, and no converter is registered.
+        schema = {"schema": {"type": "object", "properties": {"a": {"type": "string"}}}}
+        extraction = DocumentExtraction(
+            _HeicSession(), schema, "p", ["m1"], _BUDGETS, "@stage", True, False
+        )
+        reads = []
+        monkeypatch.setattr(extraction, "read_bytes", lambda name: reads.append(name))
+        monkeypatch.setattr(proc, "register_heic_converter", pytest.fail)
+        image = extraction.load_file(f"@{name}", 30, None)
+        assert reads == []
+        assert image.failed and image.errors == [
+            f"file type {os.path.splitext(name)[1].lower()} is not supported; "
+            "supported types are .csv, .doc, .docx, .gif, .jpeg, .jpg, .md, .pdf, "
+            ".png, .txt, .webp, .xhtml, .xls, .xlsx"
+        ]
+
+    def test_run_passes_the_heic_switch_to_the_extraction(self, monkeypatch):
+        seen = {}
+
+        def fake_init(self, *args):
+            seen["args"] = args
+            raise RuntimeError("stop")
+
+        monkeypatch.setattr(proc.DocumentExtraction, "__init__", fake_init)
+        with pytest.raises(RuntimeError, match="stop"):
+            proc.run(
+                _HeicSession(),
+                "@s/",
+                json.dumps({"schema": {"type": "object", "properties": {}}}),
+                "p",
+                json.dumps(["m1"]),
+                json.dumps(_BUDGETS),
+                3,
+                "@stage",
+                True,
+                False,
+            )
+        assert seen["args"][-1] is False
+
     def test_a_heic_image_over_the_limit_is_not_converted(self, monkeypatch):
         session = _HeicSession()
         extraction = _doc_extraction(session)

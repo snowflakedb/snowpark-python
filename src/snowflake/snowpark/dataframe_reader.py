@@ -1612,6 +1612,7 @@ class DataFrameReader:
         options = document_reader.DocumentReaderOptions.from_reader_options(
             self._cur_options,
             token_usage=getattr(self._session, "_documents_token_usage", True),
+            heic_conversion=getattr(self._session, "_documents_heic_conversion", True),
         )
         df = document_reader.read_documents(self._session, path, options)
 

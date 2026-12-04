@@ -1439,13 +1439,20 @@ class DocumentExtraction:
         budgets: Dict[str, Any],
         work_stage: str,
         show_details: bool = True,
+        heic_conversion: bool = True,
     ) -> None:
         """Precompute the schema sent to the model (with the status field added and
         every scalar made nullable) and its instruction text. ``models`` are the
         candidates in order of preference; calls use the first until AI_COMPLETE reports
         it unknown (see ``model_missing``). ``show_details`` says whether calls ask for
-        their token usage (``ai_complete_sql``)."""
+        their token usage (``ai_complete_sql``). ``heic_conversion`` says whether HEIC
+        images are converted to JPEG or rejected as unsupported (``load_file``)."""
         self.session = session
+        self.supported_extensions = (
+            SUPPORTED_FILE_EXTENSIONS
+            if heic_conversion
+            else SUPPORTED_FILE_EXTENSIONS - HEIC_EXTENSIONS
+        )
         self.call_sql = ai_complete_sql(show_details)
         self.schema = response_format["schema"]
         self.sent_schema = with_status(response_format)["schema"]
@@ -1555,13 +1562,13 @@ class DocumentExtraction:
                 f"of {MAX_FILE_READ_BYTES} bytes",
             )
         extension = os.path.splitext(name)[1].lower()
-        if extension not in SUPPORTED_FILE_EXTENSIONS:
+        if extension not in self.supported_extensions:
             return FileState.failed_with(
                 name,
                 0,
                 max_calls_per_file,
                 f"file type {extension or '(none)'} is not supported; supported "
-                f"types are {', '.join(sorted(SUPPORTED_FILE_EXTENSIONS))}",
+                f"types are {', '.join(sorted(self.supported_extensions))}",
             )
         try:
             content = self.read_bytes(name)
@@ -2013,6 +2020,7 @@ def run(
     max_calls_per_file: int,
     work_stage: str,
     show_details: bool = True,
+    heic_conversion: bool = True,
 ) -> DataFrame:
     """Extract the schema's fields from every file under ``path``; one output row per
     file, however many AI_COMPLETE calls it took.
@@ -2031,6 +2039,9 @@ def run(
         work_stage: stage where page-range part files are written (the session stage).
         show_details: whether calls ask AI_COMPLETE for their token usage; False (the
             session's token switch off) leaves the token columns None.
+        heic_conversion: whether HEIC and HEIF images are converted to JPEG; False
+            (the session's HEIC switch off) rejects them as unsupported file types,
+            without registering the converter UDF.
 
     Raises:
         NoModelAvailable (a RuntimeError): AI_COMPLETE knows none of ``models`` (not
@@ -2059,6 +2070,7 @@ def run(
         json.loads(call_budgets),
         work_stage,
         show_details,
+        heic_conversion,
     )
     # 1. List the files under the path, with their sizes.
     listed = extraction.list_files(path)
