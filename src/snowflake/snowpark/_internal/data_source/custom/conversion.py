@@ -224,6 +224,9 @@ def to_row_tuple(item: Any, matcher: FieldMatcher) -> Tuple:
     elif isinstance(item, dict):
         return _match_named_values(list(item.keys()), list(item.values()), matcher)
     elif isinstance(item, (tuple, list)):
+        fields = getattr(item, "__fields__", None)  # pyspark.sql.Row
+        if fields:
+            return _match_named_values(list(fields), list(item), matcher)
         values = tuple(item)
     else:
         hint = (
@@ -290,8 +293,17 @@ def _to_json_compatible(value: Any) -> Any:
         return [_to_json_compatible(v) for v in value]
     if isinstance(value, dict):
         return {k: _to_json_compatible(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)) or _is_numpy_array(value):
+    if isinstance(value, (list, tuple)):
+        fields = getattr(value, "__fields__", None)  # pyspark.sql.Row
+        if fields:
+            return {k: _to_json_compatible(v) for k, v in zip(fields, value)}
         return [_to_json_compatible(v) for v in value]
+    if _is_numpy_array(value):
+        return [_to_json_compatible(v) for v in value]
+    if type(value).__name__ == "VariantVal" and callable(
+        getattr(value, "toJson", None)
+    ):  # pyspark.sql.types.VariantVal
+        return json.loads(value.toJson())
     if type(value).__name__ == "NaTType":
         # pandas.NaT is a datetime, whose isoformat() is 'NaT'
         return None
@@ -346,6 +358,7 @@ def _json_dumps_exact_decimals(value: Any) -> str:
 
 def _json_dumps(value: Any) -> Optional[str]:
     value = _to_json_compatible(value)
+    # including a VariantVal of JSON null, which is loaded as SQL NULL
     if value is None:
         return None
     if _contains_decimal(value):
@@ -608,6 +621,15 @@ def _to_float(value: Any) -> Any:
     return value
 
 
+def _row_fields(value: Any) -> Optional[List[str]]:
+    """The field names of a Row or a ``pyspark.sql.Row``, or ``None`` if it has none."""
+    if isinstance(value, Row):
+        return list(value._fields or ()) or None
+    if isinstance(value, tuple):
+        return getattr(value, "__fields__", None) or None  # pyspark.sql.Row
+    return None
+
+
 def _semi_structured_converter(datatype: DataType) -> Callable[[Any], Any]:
     """Like PySpark, rows are checked against the Python types of the column type."""
     if isinstance(datatype, VariantType):
@@ -616,8 +638,8 @@ def _semi_structured_converter(datatype: DataType) -> Callable[[Any], Any]:
         expected = "a list, tuple, array.array or numpy.ndarray"
 
         def accepts(value: Any) -> bool:
-            if isinstance(value, Row):
-                return not value._fields
+            if _row_fields(value):
+                return False
             return isinstance(value, (list, tuple, array.array)) or _is_numpy_array(
                 value
             )
@@ -642,16 +664,14 @@ def _semi_structured_converter(datatype: DataType) -> Callable[[Any], Any]:
         )
 
         def accepts(value: Any) -> bool:
-            if isinstance(value, Row) and value._fields:
+            if _row_fields(value):
                 return True
             if isinstance(value, (dict, list, tuple)):
                 return isinstance(value, dict) or len(value) == len(field_names)
             return False
 
         def to_object(value: Any) -> Any:
-            if isinstance(value, (list, tuple)) and not (
-                isinstance(value, Row) and value._fields
-            ):
+            if isinstance(value, (list, tuple)) and not _row_fields(value):
                 return dict(zip(field_names, value))
             return value
 
