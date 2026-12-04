@@ -525,6 +525,7 @@ class ServerConnection:
         num_statements: Optional[int] = None,
         ignore_results: bool = False,
         async_post_actions: Optional[List[Query]] = None,
+        async_error_context: Optional[SnowflakePlan] = None,
         to_arrow: bool = False,
         **kwargs,
     ) -> Union[Dict[str, Any], AsyncJob]:
@@ -578,6 +579,7 @@ class ServerConnection:
                 log_on_exception,
                 case_sensitive=case_sensitive,
                 num_statements=num_statements,
+                _error_context=async_error_context,
                 **kwargs,
             )
 
@@ -588,6 +590,7 @@ class ServerConnection:
         to_iter: bool = False,
         to_arrow: bool = False,
         from_query_id: bool = False,
+        preserve_sql_error: bool = False,
     ) -> Dict[str, Any]:
         qid = results_cursor.sfqid
         if to_iter:
@@ -630,6 +633,8 @@ class ServerConnection:
             except KeyboardInterrupt:
                 raise
             except BaseException as ex:
+                if preserve_sql_error and isinstance(ex, ProgrammingError):
+                    raise
                 raise SnowparkClientExceptionMessages.SERVER_FAILED_FETCH_PANDAS(
                     str(ex)
                 )
@@ -858,6 +863,13 @@ class ServerConnection:
             main_queries = plan_queries[PlanQueryType.QUERIES]
             post_actions = plan_queries[PlanQueryType.POST_ACTIONS]
             placeholders = {}
+            async_error_context = None
+            if not block:
+                from snowflake.snowpark._internal.df_trace import is_tracing_enabled
+                from snowflake.snowpark._internal.debug_utils import snapshot_async_plan
+
+                if is_tracing_enabled(plan.session):
+                    async_error_context = snapshot_async_plan(plan, plan_queries)
             is_batch_insert = False
             for q in main_queries:
                 if isinstance(q, BatchInsertQuery):
@@ -877,6 +889,14 @@ class ServerConnection:
                     last_place_holder = q.query_id_place_holder
                     params.extend(q.params)
 
+                if async_error_context is not None:
+                    for captured, sql in zip(
+                        async_error_context._last_execution_queries[
+                            PlanQueryType.QUERIES
+                        ],
+                        final_queries,
+                    ):
+                        captured.sql = sql
                 result = self.run_query(
                     ";".join(final_queries),
                     to_pandas,
@@ -891,6 +911,7 @@ class ServerConnection:
                     params=params,
                     ignore_results=ignore_results,
                     async_post_actions=post_actions,
+                    async_error_context=async_error_context,
                     to_arrow=to_arrow,
                     **kwargs,
                 )
@@ -932,6 +953,7 @@ class ServerConnection:
                             params=query.params,
                             ignore_results=ignore_results,
                             async_post_actions=post_actions,
+                            async_error_context=async_error_context,
                             to_arrow=to_arrow and is_final_query,
                             **kwargs,
                         )

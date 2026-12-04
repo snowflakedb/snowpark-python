@@ -17,7 +17,7 @@ except ImportError:
     is_pandas_available = False
 
 from snowflake.connector.errors import DatabaseError
-from snowflake.snowpark import Row
+from snowflake.snowpark import Row, context
 from snowflake.snowpark._internal.utils import (
     TempObjectType,
     random_name_for_temp_object,
@@ -44,6 +44,200 @@ pytestmark = [
         run=False,
     )
 ]
+
+
+@pytest.mark.parametrize("action", ["collect", "pandas", "count", "no_result"])
+@pytest.mark.parametrize("simplifier", [False, True])
+@pytest.mark.parametrize("cte", [False, True])
+@pytest.mark.parametrize("multiline", [False, True])
+def test_async_sql_error_source(session, action, simplifier, cte, multiline):
+    from snowflake.snowpark.functions import array_construct, lit
+
+    old_simplifier = session.sql_simplifier_enabled
+    old_cte = session.cte_optimization_enabled
+    old_multiline = session._generate_multiline_queries
+    old_trace = context._enable_trace_sql_errors_to_dataframe
+    try:
+        session.sql_simplifier_enabled = simplifier
+        session.cte_optimization_enabled = cte
+        if multiline:
+            session._enable_multiline_queries()
+        else:
+            session._disable_multiline_queries()
+        context.configure_development_features(
+            enable_trace_sql_errors_to_dataframe=True
+        )
+        source = session.sql("select 1 as b")
+        bad = source.select((array_construct(col("b")) + lit(5)).alias("z"))
+        line = Utils.get_current_line_number_sys() - 1
+        with pytest.raises(SnowparkSQLException) as sync_error:
+            bad.collect()
+        if action == "pandas":
+            job = bad.to_pandas(block=False)
+        elif action == "count":
+            job = bad.count(block=False)
+        else:
+            job = bad.collect_nowait()
+        session.sql("select 2 as unrelated").collect()
+        for _ in range(2):
+            with pytest.raises(SnowparkSQLException) as error:
+                job.result("no_result" if action == "no_result" else None)
+            assert error.value.sql_error_code == sync_error.value.sql_error_code
+            assert f"{__file__}: line {line}" in error.value.debug_context
+            assert error.value.query == job.query
+    finally:
+        session.sql_simplifier_enabled = old_simplifier
+        session.cte_optimization_enabled = old_cte
+        if old_multiline:
+            session._enable_multiline_queries()
+        else:
+            session._disable_multiline_queries()
+        context.configure_development_features(
+            enable_trace_sql_errors_to_dataframe=old_trace
+        )
+
+
+@pytest.mark.parametrize("trace", [False, True])
+def test_async_error_context_lifetime(session, trace):
+    from snowflake.connector.errors import ProgrammingError
+    from snowflake.snowpark.functions import array_construct, lit
+
+    old_trace = context._enable_trace_sql_errors_to_dataframe
+    try:
+        context.configure_development_features(
+            enable_trace_sql_errors_to_dataframe=trace
+        )
+        bad = session.sql("select 1 as b").select(array_construct(col("b")) + lit(5))
+        job = bad.collect_nowait()
+        # Wait via the status API so connector-version timing does not select a
+        # different error class in its deferred fetch hook.
+        while not job.is_done():
+            sleep(0.1)
+        recreated = session.create_async_job(job.query_id)
+        with pytest.raises(ProgrammingError):
+            recreated.result()
+        context.configure_development_features(
+            enable_trace_sql_errors_to_dataframe=not trace
+        )
+        with pytest.raises(
+            SnowparkSQLException if trace else ProgrammingError
+        ) as error:
+            job.result()
+        assert bool(getattr(error.value, "debug_context", None)) == trace
+    finally:
+        context.configure_development_features(
+            enable_trace_sql_errors_to_dataframe=old_trace
+        )
+
+
+@pytest.mark.parametrize("action", ["row", "pandas", "no_result"])
+def test_async_traced_multistatement_result(session, action):
+    from snowflake.snowpark._internal.analyzer.snowflake_plan import Query
+    from snowflake.snowpark.async_job import _AsyncResultType
+
+    old_trace = context._enable_trace_sql_errors_to_dataframe
+    try:
+        context.configure_development_features(
+            enable_trace_sql_errors_to_dataframe=True
+        )
+        df = session.sql("select 7 as value")
+        df._plan.queries.insert(0, Query("select 1 as setup"))
+        job = session._conn.execute(
+            df._plan, block=False, data_type=_AsyncResultType.ROW
+        )
+        for _ in range(2):
+            result = job.result(action)
+            if action == "row":
+                assert result == [Row(VALUE=7)]
+            elif action == "pandas":
+                assert result.iloc[0, 0] == 7
+            else:
+                assert result is None
+    finally:
+        context.configure_development_features(
+            enable_trace_sql_errors_to_dataframe=old_trace
+        )
+
+
+def test_async_traced_multistatement_failure(session):
+    from snowflake.snowpark._internal.analyzer.snowflake_plan import Query
+    from snowflake.snowpark.async_job import _AsyncResultType
+
+    old_trace = context._enable_trace_sql_errors_to_dataframe
+    try:
+        context.configure_development_features(
+            enable_trace_sql_errors_to_dataframe=True
+        )
+        df = session.sql("select 7 as value")
+        df._plan.queries.insert(0, Query("select array_construct(1) + 5"))
+        job = session._conn.execute(
+            df._plan, block=False, data_type=_AsyncResultType.ROW
+        )
+        with pytest.raises(SnowparkSQLException) as error:
+            job.result()
+        assert "Invalid argument types" in str(error.value)
+        # The server reports the batch query ID, not a child statement identity.
+        assert error.value.sfqid == job.query_id
+        assert not error.value.debug_context
+    finally:
+        context.configure_development_features(
+            enable_trace_sql_errors_to_dataframe=old_trace
+        )
+
+
+def test_async_traced_cte_snapshot(session):
+    from snowflake.snowpark.functions import array_construct, lit
+
+    old_trace = context._enable_trace_sql_errors_to_dataframe
+    old_cte = session.cte_optimization_enabled
+    try:
+        context.configure_development_features(
+            enable_trace_sql_errors_to_dataframe=True
+        )
+        session.cte_optimization_enabled = True
+        source = session.sql("select 1 as b")
+        repeated = source.union_all(source)
+        bad = repeated.select((array_construct(col("b")) + lit(5)).alias("z"))
+        line = Utils.get_current_line_number_sys() - 1
+        job = bad.collect_nowait()
+        assert "WITH " in job.query.upper()
+        # Compile the same plan again; its last-execution slot is not the job's.
+        bad.queries
+        with pytest.raises(SnowparkSQLException) as error:
+            job.result()
+        assert f"{__file__}: line {line}" in error.value.debug_context
+    finally:
+        session.cte_optimization_enabled = old_cte
+        context.configure_development_features(
+            enable_trace_sql_errors_to_dataframe=old_trace
+        )
+
+
+@pytest.mark.parametrize("alias_fix_enabled", [False, True])
+@pytest.mark.parametrize("depth", [0, 500])
+def test_async_traced_submission_preserves_results(session, alias_fix_enabled, depth):
+    old_alias_fix = session._join_alias_fix
+    old_cte = session.cte_optimization_enabled
+    old_trace = context._enable_trace_sql_errors_to_dataframe
+    try:
+        session._join_alias_fix = alias_fix_enabled
+        session.cte_optimization_enabled = False
+        context.configure_development_features(
+            enable_trace_sql_errors_to_dataframe=True
+        )
+        dataframe = session.sql("select 1 as a")
+        for _ in range(depth):
+            dataframe = dataframe.limit(1).sort("a")
+        job = dataframe.collect_nowait()
+        assert job._error_context is not None
+        for _ in range(2):
+            assert job.result() == [Row(A=1)]
+    finally:
+        session._join_alias_fix = old_alias_fix
+        session.cte_optimization_enabled = old_cte
+        context.configure_development_features(
+            enable_trace_sql_errors_to_dataframe=old_trace
+        )
 
 
 def test_async_collect_common(session):
