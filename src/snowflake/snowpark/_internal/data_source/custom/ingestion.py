@@ -24,11 +24,7 @@ from snowflake.snowpark._internal.data_source.custom.conversion import (
     FieldMatcher,
     arrow_table_to_parquet_bytesio,
     arrow_to_staged_table,
-    check_not_null,
-    convert_row,
     is_arrow_data,
-    mock_row_converters,
-    normalize_items,
     parse_semi_structured_columns,
     rows_to_arrow_table,
     staging_schema,
@@ -71,6 +67,11 @@ def _dumps(obj: Any, description: str) -> bytes:
             "as attributes or in module-level variables; create them inside "
             "DataSourceReader.read() instead."
         ) from exc
+
+
+class _PartitionReadError(Exception):
+    """Raised for a failure of the user's ``read()`` before any data of the partition was output.
+    It is retried like any other exception, and names the partition in the final error."""
 
 
 class _UserReadError(Exception):
@@ -138,7 +139,9 @@ class CustomPartitionReader:
                     f"Failed to read partition {partition_idx} of the custom data source after part of "
                     f"it was loaded: {exc!r}"
                 ) from exc
-            raise exc
+            raise _PartitionReadError(
+                f"Failed to read partition {partition_idx} of the custom data source: {exc!r}"
+            ) from exc
         except SnowparkDataframeReaderException:
             raise
         except Exception as exc:
@@ -162,6 +165,13 @@ def read_custom_data_source(
         DataSourcePartitioner,
     )
     from snowflake.snowpark.mock._connection import MockServerConnection
+
+    if isinstance(session._conn, MockServerConnection):
+        # fail before the data source is called
+        session._conn.log_not_supported_error(
+            external_feature_name="DataFrameReader.load for custom data sources",
+            raise_error=NotImplementedError,
+        )
 
     start_time = time.perf_counter()
     user_options, engine_options = split_options(options)
@@ -188,9 +198,6 @@ def read_custom_data_source(
     telemetry_json_string["ingestion_mode"] = "local_ingestion"
     telemetry_json_string["num_partitions"] = len(partitions)
     statement_params = {STATEMENT_PARAMS_DATA_SOURCE_CUSTOM: "1"}
-
-    if isinstance(session._conn, MockServerConnection):
-        return _mock_ingestion(session, reader, partitions, schema, _emit_ast)
 
     if not partitions:
         df = session.create_dataframe([], schema=schema, _emit_ast=_emit_ast)
@@ -277,38 +284,3 @@ def _local_ingestion(
     )
     df = session.table(snowflake_table_name, _emit_ast=_emit_ast)
     return parse_semi_structured_columns(df, schema, _emit_ast)
-
-
-def _mock_ingestion(
-    session: "snowflake.snowpark.Session",
-    reader: Any,
-    partitions: List[Any],
-    schema: StructType,
-    _emit_ast: bool,
-) -> "snowflake.snowpark.DataFrame":
-    # live reads pickle the reader and partitions, so unpicklable ones fail here too
-    _dumps(reader, "DataSourceReader")
-    for partition in partitions:
-        _dumps(partition, "InputPartition")
-    matcher = FieldMatcher(schema)
-    converters = mock_row_converters(schema)
-    rows = []
-    for idx, partition in enumerate(partitions):
-        try:
-            for row in normalize_items(reader.read(partition), matcher, idx):
-                check_not_null(row, matcher)
-                rows.append(convert_row(row, converters, matcher.fields, idx))
-        except SnowparkDataframeReaderException:
-            raise
-        except Exception as exc:
-            raise SnowparkDataframeReaderException(
-                f"Failed to read partition {idx} of the custom data source: {exc!r}"
-            ) from exc
-    try:
-        return session.create_dataframe(rows, schema=schema, _emit_ast=_emit_ast)
-    except SnowparkDataframeReaderException:
-        raise
-    except Exception as exc:
-        raise SnowparkDataframeReaderException(
-            f"Failed to load the data read from the custom data source into a DataFrame: {exc!r}"
-        ) from exc

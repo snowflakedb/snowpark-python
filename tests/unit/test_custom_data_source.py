@@ -15,12 +15,9 @@ import pytest
 from snowflake.snowpark._internal.data_source.custom import conversion
 from snowflake.snowpark._internal.data_source.custom.conversion import (
     FieldMatcher,
-    convert_row,
-    normalize_items,
     staging_schema,
     to_row_tuple,
     validate_schema,
-    value_converters,
 )
 from snowflake.snowpark._internal.data_source.custom.ingestion import (
     CustomPartitionReader,
@@ -300,43 +297,6 @@ def test_to_row_tuple():
         to_row_tuple(1, matcher)
 
 
-def test_convert_row():
-    assert convert_row((1,), [None]) == (1,)
-    schema = StructType(
-        [StructField("V", VariantType()), StructField("A", ArrayType())]
-    )
-    assert convert_row((Row(a=Row(1, 2)), None), value_converters(schema)) == (
-        {"a": [1, 2]},
-        None,
-    )
-
-
-def test_convert_row_date_time_decimal():
-    # the same values as in local ingestion
-    schema = StructType(
-        [
-            StructField("D", DateType()),
-            StructField("T", TimeType()),
-            StructField("N", DecimalType(10, 2)),
-            StructField("F", DecimalType(10, 2)),
-        ]
-    )
-    row = convert_row(
-        ("2024-01-02", "03:04:05", decimal.Decimal("1.235"), 2.5),
-        value_converters(schema),
-    )
-    assert row == (
-        datetime.date(2024, 1, 2),
-        datetime.time(3, 4, 5),
-        decimal.Decimal("1.24"),
-        decimal.Decimal("2.50"),
-    )
-    assert convert_row(
-        (datetime.datetime(2024, 1, 2, 3), None, None, None),
-        value_converters(schema),
-    ) == (datetime.date(2024, 1, 2), None, None, None)
-
-
 @requires_pyarrow
 def test_rows_to_arrow_table():
     schema = StructType(
@@ -430,8 +390,6 @@ def test_arrow_partial_name_match_does_not_fall_back_to_positions():
     batch = pa.record_batch({"b": ["B"], "x": ["X"]})
     with pytest.raises(SnowparkDataframeReaderException, match=r"include.*\['A'\]"):
         conversion.arrow_to_staged_table(batch, matcher, 0)
-    with pytest.raises(SnowparkDataframeReaderException, match="don't include"):
-        list(normalize_items([batch], matcher))
 
 
 @requires_pyarrow
@@ -492,22 +450,6 @@ def test_integral_columns_reject_fractions():
         conversion.arrow_to_staged_table(pa.record_batch({"i": [1.7]}), matcher, 0)
 
 
-@requires_pyarrow
-def test_normalize_items():
-    matcher = FieldMatcher(SCHEMA)
-    items = [
-        (1, "a"),
-        pa.record_batch({"Name": pa.array(["b", "c"]), "id": pa.array([2, 3])}),
-        {"id": 4},
-    ]
-    assert list(normalize_items(items, matcher)) == [
-        (1, "a"),
-        (2, "b"),
-        (3, "c"),
-        (4, None),
-    ]
-
-
 class _BatchReader(DataSourceReader):
     def __init__(self, items, fail_after=None) -> None:
         self.items = items
@@ -548,8 +490,13 @@ def test_custom_partition_reader_batches():
 def test_custom_partition_reader_errors():
     # failures before any output are retryable
     reader = _partition_reader(_BatchReader([(1, "a")], fail_after=0))
-    with pytest.raises(ConnectionError):
-        list(reader.read((0, cloudpickle.dumps(None))))
+    # the error names the partition, and is not a SnowparkDataframeReaderException, so it is retried
+    with pytest.raises(
+        Exception, match="partition 4 of the custom data source"
+    ) as info:
+        list(reader.read((4, cloudpickle.dumps(None))))
+    assert not isinstance(info.value, SnowparkDataframeReaderException)
+    assert isinstance(info.value.__cause__, ConnectionError)
     # failures after output are not, to avoid duplicates
     reader = _partition_reader(
         _BatchReader([(1, "a"), (2, "b"), (3, "c")], fail_after=2)
@@ -618,8 +565,9 @@ def test_custom_partition_reader_user_errors_before_output_are_retried(error):
     assert reader._reader.calls == 2
     assert results.qsize() == 2  # a parquet file and the completion signal
     # failing every attempt raises after 3 attempts
-    with pytest.raises(SnowparkDataframeReaderException, match="3 attempts"):
+    with pytest.raises(SnowparkDataframeReaderException, match="3 attempts") as info:
         run(fail_times=10)
+    assert "partition 0 of the custom data source" in str(info.value)
     # a failure after output is not retried, to avoid duplicate rows
     with pytest.raises(SnowparkDataframeReaderException, match="after part of it"):
         run(fail_times=1, fail_after_output=True)
@@ -740,7 +688,8 @@ def test_to_integer_rejects_strings(value):
 
 def test_to_float():
     assert conversion._to_float(decimal.Decimal("1.5")) == 1.5
-    assert isinstance(conversion._to_float(True), float)
+    with pytest.raises(ValueError, match="not a number"):
+        conversion._to_float(True)
     assert conversion._to_float(2) == 2.0
     assert conversion._to_float(1.5) == 1.5
     with pytest.raises(ValueError, match="not a number"):
@@ -755,14 +704,6 @@ def test_rows_to_arrow_table_value_parity():
     assert table.to_pylist() == [{"F": 1.5, "I": 1}]
     with pytest.raises(SnowparkDataframeReaderException, match="column I"):
         conversion.rows_to_arrow_table([(1.0, "5")], matcher, 0)
-    # the same values as in the UDTF and in local testing
-    converters = conversion.value_converters(schema)
-    assert conversion.convert_row((decimal.Decimal("1.5"), True), converters) == (
-        1.5,
-        1,
-    )
-    with pytest.raises(ValueError):
-        conversion.convert_row((1.0, "5"), converters)
 
 
 @requires_pyarrow
@@ -775,9 +716,6 @@ def test_not_null_columns_reject_nulls():
         conversion.arrow_to_staged_table(
             pa.record_batch({"i": pa.array([1, None])}), matcher, 0
         )
-    with pytest.raises(ValueError, match="NOT NULL column I"):
-        conversion.check_not_null((None,), matcher)
-    conversion.check_not_null((1,), matcher)
 
 
 def test_dumps_error_mentions_module_level_variables():
@@ -867,8 +805,6 @@ def test_boolean_values_are_converted_like_in_all_modes():
     ]
     with pytest.raises(SnowparkDataframeReaderException, match="column B"):
         conversion.rows_to_arrow_table([("true",)], matcher, 0)
-    with pytest.raises(ValueError, match="not a boolean"):
-        conversion.convert_row(("true",), conversion.value_converters(schema))
 
 
 @requires_pyarrow
@@ -883,12 +819,8 @@ def test_decimal_columns_accept_numpy_numbers():
         decimal.Decimal("2.35"),
         decimal.Decimal("-4.00"),
     ]
-    # live reads
     table = conversion.rows_to_arrow_table([(v,) for v in values], matcher, 0)
     assert [r["N"] for r in table.to_pylist()] == expected
-    # local testing
-    converters = conversion.value_converters(schema)
-    assert [conversion.convert_row((v,), converters)[0] for v in values] == expected
 
 
 def test_semi_structured_values_accept_numpy_scalars():
@@ -939,23 +871,19 @@ def test_semi_structured_values_accept_numpy_scalars():
 )
 def test_converters_reject_values_that_staging_rejects(datatype, value):
     schema = StructType([StructField("A", datatype)])
-    (converter,) = value_converters(schema)
+    converter = conversion._arrow_type_and_converter(datatype)[1]
     with pytest.raises(ValueError):
         converter(value)
     # staging rows fails with an error that names the column
     with pytest.raises(SnowparkDataframeReaderException, match="column A"):
         conversion.rows_to_arrow_table([(value,)], FieldMatcher(schema), 0)
-    # convert_row, used by local testing, names the column too
-    with pytest.raises(SnowparkDataframeReaderException, match="column A"):
-        convert_row((value,), [converter], schema.fields, 3)
 
 
 def test_converters_accept_values_that_staging_accepts():
     day = datetime.date(2024, 1, 2)
 
     def convert(datatype, value):
-        schema = StructType([StructField("A", datatype)])
-        return value_converters(schema)[0](value)
+        return conversion._arrow_type_and_converter(datatype)[1](value)
 
     assert convert(DateType(), "2024-01-02") == day
     assert convert(DateType(), datetime.datetime(2024, 1, 2, 3)) == day
@@ -965,9 +893,9 @@ def test_converters_accept_values_that_staging_accepts():
     assert convert(LongType(), 2**63 - 1) == 2**63 - 1
     assert convert(LongType(), -(2**63)) == -(2**63)
     assert convert(DecimalType(5, 2), "123.455") == decimal.Decimal("123.46")
-    assert convert(TimestampType(), day) == datetime.datetime(2024, 1, 2)
+    assert convert(TimestampType(), day) == "2024-01-02"
     now = datetime.datetime(2024, 1, 2, 3)
-    assert convert(TimestampType(), now) is now
+    assert convert(TimestampType(), now) == "2024-01-02T03:00:00"
     assert convert(TimestampType(), "2024-01-02 03:04:05") == "2024-01-02 03:04:05"
 
 
@@ -1011,3 +939,175 @@ def test_arrow_conversions_match_rows():
     with pytest.raises(SnowparkDataframeReaderException, match="doesn't fit"):
         staged(DecimalType(5, 2), pa.array([decimal.Decimal("12345.67")]))
     assert staged(BinaryType(), pa.array(["abc"])) == [b"abc"]
+
+
+@requires_pyarrow
+def test_string_length_is_enforced():
+    schema = StructType([StructField("S", StringType(3))])
+    matcher = FieldMatcher(schema)
+    table = conversion.rows_to_arrow_table([("abc",), (None,), ("é",)], matcher, 0)
+    assert table.column("S").to_pylist() == ["abc", None, "é"]
+    assert conversion.rows_to_arrow_table([(b"abc",)], matcher, 0).num_rows == 1
+    for value in ("abcd", b"abcd"):
+        with pytest.raises(
+            SnowparkDataframeReaderException, match="column S .*partition 5.*at most 3"
+        ):
+            conversion.rows_to_arrow_table([(value,)], matcher, 5)
+    for column in (
+        pa.array(["abc", None]),
+        pa.array(["abc"], pa.large_string()),
+        pa.array([123]),
+        pa.array(["abc"]).dictionary_encode(),
+    ):
+        batch = pa.record_batch({"s": column})
+        assert conversion.arrow_to_staged_table(batch, matcher, 0).num_rows > 0
+    for column in (
+        pa.array(["abcd"]),
+        pa.array(["ab", "abcd"], pa.large_string()),
+        pa.array([1234]),
+        pa.array(["abcd"]).dictionary_encode(),
+    ):
+        with pytest.raises(
+            SnowparkDataframeReaderException, match="column S .*partition 6.*at most 3"
+        ):
+            conversion.arrow_to_staged_table(pa.record_batch({"s": column}), matcher, 6)
+    # no limit without a length
+    unbounded = FieldMatcher(StructType([StructField("S", StringType())]))
+    assert conversion.rows_to_arrow_table([("a" * 1000,)], unbounded, 0).num_rows == 1
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        ("2024-01-02", datetime.date(2024, 1, 2)),
+        (datetime.date(2024, 1, 2), datetime.date(2024, 1, 2)),
+        (datetime.datetime(2024, 1, 2, 3), datetime.date(2024, 1, 2)),
+    ],
+)
+def test_to_date_accepts(value, expected):
+    assert conversion._to_date(value) == expected
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["20240102", "2024-W01-1", "2024-01-02T03:04:05", " 2024-01-02", "2024-1-2", "", 5],
+)
+def test_to_date_rejects_the_same_strings_on_every_python_version(value):
+    with pytest.raises(ValueError):
+        conversion._to_date(value)
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        ("03:04", datetime.time(3, 4)),
+        ("03:04:05", datetime.time(3, 4, 5)),
+        ("03:04:05.123", datetime.time(3, 4, 5, 123000)),
+        ("03:04:05.123456", datetime.time(3, 4, 5, 123456)),
+        (datetime.time(3, 4), datetime.time(3, 4)),
+    ],
+)
+def test_to_time_accepts(value, expected):
+    assert conversion._to_time(value) == expected
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "030405",
+        "03",
+        "03:04:05Z",
+        "03:04:05+01:00",
+        "03:04:05.1",
+        "25:00",
+        "03:04:05.1234567",
+        "",
+        5,
+    ],
+)
+def test_to_time_rejects_the_same_strings_on_every_python_version(value):
+    with pytest.raises(ValueError):
+        conversion._to_time(value)
+
+
+@requires_pyarrow
+def test_arrow_strings_into_dates_and_times_match_rows():
+    for datatype, good, expected, bad in [
+        (DateType(), "2024-01-02", datetime.date(2024, 1, 2), "20240102"),
+        (TimeType(), "03:04", datetime.time(3, 4), "03:04:05Z"),
+    ]:
+        matcher = FieldMatcher(StructType([StructField("A", datatype)]))
+        for column in (
+            pa.array([good, None]),
+            pa.array([good, None], pa.large_string()),
+            pa.array([good, None]).dictionary_encode(),
+        ):
+            table = conversion.arrow_to_staged_table(
+                pa.record_batch({"a": column}), matcher, 0
+            )
+            assert table.column(0).to_pylist() == [expected, None]
+        assert conversion.rows_to_arrow_table([(good,)], matcher, 0).column(
+            0
+        ).to_pylist() == [expected]
+        with pytest.raises(SnowparkDataframeReaderException, match="column A"):
+            conversion.arrow_to_staged_table(
+                pa.record_batch({"a": pa.array([bad])}), matcher, 0
+            )
+        with pytest.raises(SnowparkDataframeReaderException, match="column A"):
+            conversion.rows_to_arrow_table([(bad,)], matcher, 0)
+
+
+@requires_pyarrow
+def test_dictionary_encoded_columns_are_decoded():
+    def staged(datatype, column):
+        matcher = FieldMatcher(StructType([StructField("A", datatype)]))
+        table = conversion.arrow_to_staged_table(
+            pa.record_batch({"a": column}), matcher, 0
+        )
+        return table.column(0).to_pylist()
+
+    assert staged(TimeType(), pa.array(["01:02:03", None]).dictionary_encode()) == [
+        datetime.time(1, 2, 3),
+        None,
+    ]
+    assert staged(
+        TimestampType(), pa.array(["2024-01-02 03:04:05", None]).dictionary_encode()
+    ) == ["2024-01-02 03:04:05", None]
+    assert staged(LongType(), pa.array([1, 2, 1]).dictionary_encode()) == [1, 2, 1]
+    assert staged(StringType(), pa.array(["a", "b"]).dictionary_encode()) == ["a", "b"]
+    assert staged(VariantType(), pa.array(["a"]).dictionary_encode()) == ['"a"']
+    # the source type checks see the decoded type
+    with pytest.raises(SnowparkDataframeReaderException, match="can't be converted"):
+        staged(TimeType(), pa.array([1, 2]).dictionary_encode())
+    # tables have chunked columns
+    matcher = FieldMatcher(StructType([StructField("A", TimeType())]))
+    table = pa.table({"a": pa.array(["01:02:03"]).dictionary_encode()})
+    assert conversion.arrow_to_staged_table(table, matcher, 0).column(
+        0
+    ).to_pylist() == [datetime.time(1, 2, 3)]
+
+
+@requires_pyarrow
+def test_booleans_in_numeric_columns():
+    np = pytest.importorskip("numpy")
+    ints = FieldMatcher(StructType([StructField("A", LongType())]))
+    for value in (True, np.bool_(True)):
+        assert conversion.rows_to_arrow_table([(value,)], ints, 0).column(
+            0
+        ).to_pylist() == [1]
+    assert conversion.arrow_to_staged_table(
+        pa.record_batch({"a": pa.array([True, False, None])}), ints, 0
+    ).column(0).to_pylist() == [1, 0, None]
+    for datatype in (DoubleType(), DecimalType(5, 2)):
+        matcher = FieldMatcher(StructType([StructField("A", datatype)]))
+        for value in (True, np.bool_(False)):
+            with pytest.raises(
+                SnowparkDataframeReaderException, match="column A .*not a number"
+            ):
+                conversion.rows_to_arrow_table([(value,)], matcher, 0)
+        with pytest.raises(
+            SnowparkDataframeReaderException, match="column A .*can't be converted"
+        ):
+            conversion.arrow_to_staged_table(
+                pa.record_batch({"a": pa.array([True])}), matcher, 0
+            )

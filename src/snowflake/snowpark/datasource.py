@@ -48,7 +48,10 @@ Example::
     >>> df.sort("id").collect()
     [Row(ID=0, LABEL='row 0'), Row(ID=1, LABEL='row 1'), Row(ID=2, LABEL='row 2'), Row(ID=3, LABEL='row 3'), Row(ID=4, LABEL='row 4')]
 
-Only batch reads are supported. Streaming readers and writers are not.
+Only batch reads are supported. Streaming readers and writers are not. Like
+:meth:`DataFrameReader.dbapi() <snowflake.snowpark.DataFrameReader.dbapi>`, custom data sources are
+not supported in local testing: :meth:`~snowflake.snowpark.DataFrameReader.load` raises ``NotImplementedError``
+in a local testing session, although registering a data source and calling ``format()`` work.
 """
 
 import threading
@@ -190,10 +193,13 @@ class DataSourceReader(ABC):
     @abstractmethod
     def read(
         self, partition: InputPartition
-    ) -> Iterator[Union[Tuple, "Row", Dict[str, Any], "pyarrow.RecordBatch"]]:
+    ) -> Iterator[
+        Union[Tuple, "Row", Dict[str, Any], "pyarrow.RecordBatch", "pyarrow.Table"]
+    ]:
         """Reads the data of one partition.
 
-        Yields rows or `pyarrow.RecordBatch <https://arrow.apache.org/docs/python/generated/pyarrow.RecordBatch.html>`_ objects. A row is one of:
+        Yields rows, `pyarrow.RecordBatch <https://arrow.apache.org/docs/python/generated/pyarrow.RecordBatch.html>`_
+        objects or `pyarrow.Table <https://arrow.apache.org/docs/python/generated/pyarrow.Table.html>`_ objects. A row is one of:
 
         - a tuple or list with a value for each schema field, in schema order;
         - a :class:`~snowflake.snowpark.Row`, matched to the schema by field name if it has
@@ -201,7 +207,7 @@ class DataSourceReader(ABC):
         - a dict, matched to the schema by field name.
 
         Field names are matched case-insensitively unless the schema field name is quoted.
-        Columns of a ``RecordBatch`` are matched to the schema by name the same way, or by
+        Columns of a ``RecordBatch`` or ``Table`` are matched to the schema by name the same way, or by
         position when the names don't match and the number of columns is the same.
 
         Args:

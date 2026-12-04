@@ -35,7 +35,7 @@ pytestmark = [
     pytest.mark.skipif(pa is None, reason="pyarrow is not installed"),
     pytest.mark.skipif(
         "config.getoption('local_testing_mode', default=False)",
-        reason="tested in tests/mock/test_custom_data_source.py",
+        reason="feature not available in local testing",
     ),
 ]
 

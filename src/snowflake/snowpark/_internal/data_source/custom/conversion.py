@@ -2,19 +2,18 @@
 # Copyright (c) 2012-2025 Snowflake Computing Inc. All rights reserved.
 #
 """Converts the rows and Arrow data yielded by ``DataSourceReader.read()`` into the
-format staged for ``COPY INTO``, or into Python rows."""
+format staged for ``COPY INTO``."""
 
 import datetime
 import decimal
 import json
 import numbers
+import re
 from io import BytesIO
 from typing import (
     TYPE_CHECKING,
     Any,
     Callable,
-    Iterable,
-    Iterator,
     List,
     Optional,
     Sequence,
@@ -94,74 +93,6 @@ def staging_schema(schema: StructType) -> StructType:
             for field in schema.fields
         ]
     )
-
-
-def value_converters(schema: StructType) -> List[Optional[Callable[[Any], Any]]]:
-    """For each schema field, the converter for the Python values of integer, decimal, binary,
-    date, time and timestamp columns, or ``None``. They match the conversions local ingestion applies when it stages
-    the values, and are used by local testing to return the same values."""
-    return [_value_converter(field.datatype) for field in schema.fields]
-
-
-def _value_converter(datatype: DataType) -> Optional[Callable[[Any], Any]]:
-    if isinstance(datatype, _IntegralType):
-        return _to_integer
-    if isinstance(datatype, DecimalType):
-        return _decimal_converter(datatype.precision, datatype.scale)
-    if isinstance(datatype, _FractionalType):
-        return _to_float
-    if isinstance(datatype, BinaryType):
-        return _to_binary
-    if isinstance(datatype, DateType):
-        return _to_date
-    if isinstance(datatype, TimeType):
-        return _to_time
-    if isinstance(datatype, TimestampType):
-        return _to_timestamp_datetime
-    if isinstance(datatype, BooleanType):
-        return _to_bool
-    if is_semi_structured(datatype):
-        return _to_json_compatible
-    return None
-
-
-def mock_row_converters(
-    schema: StructType,
-) -> List[Optional[Callable[[Any], Any]]]:
-    """Like :func:`value_converters`, but also checks the values of rows (not Arrow data) for
-    string columns, like the staging of rows does."""
-    return [
-        _to_string if isinstance(field.datatype, StringType) else converter
-        for field, converter in zip(schema.fields, value_converters(schema))
-    ]
-
-
-def check_not_null(row: Tuple, matcher: "FieldMatcher") -> None:
-    for value, field in zip(row, matcher.fields):
-        if value is None and not field.nullable:
-            raise ValueError(f"NULL value in the NOT NULL column {field.name}")
-
-
-def convert_row(
-    row: Tuple,
-    converters: Sequence[Optional[Callable[[Any], Any]]],
-    fields: Optional[Sequence[StructField]] = None,
-    partition_idx: int = 0,
-) -> Tuple:
-    """Converts the values of a row. If ``fields`` is given, errors name the column and partition,
-    like the errors of staged reads."""
-    result = []
-    for i, (value, converter) in enumerate(zip(row, converters)):
-        if converter is None or value is None:
-            result.append(value)
-            continue
-        try:
-            result.append(converter(value))
-        except Exception as exc:
-            if fields is None:
-                raise
-            raise _conversion_error(fields[i], partition_idx, exc) from exc
-    return tuple(result)
 
 
 def is_arrow_data(item: Any) -> bool:
@@ -281,6 +212,14 @@ def _json_dumps(value: Any) -> Optional[str]:
     return json.dumps(value, cls=PythonObjJSONEncoder)
 
 
+# The formats of Python 3.10's fromisoformat(), which are the only ones that every supported Python
+# version accepts (3.11 accepts more), so that the accepted strings don't depend on the version.
+_DATE_PATTERN = re.compile(r"([0-9]{4})-([0-9]{2})-([0-9]{2})", re.ASCII)
+_TIME_PATTERN = re.compile(
+    r"([0-9]{2}):([0-9]{2})(?::([0-9]{2})(?:\.([0-9]{6}|[0-9]{3}))?)?", re.ASCII
+)
+
+
 def _to_date(value: Any) -> Any:
     # integers and floats are not days since the epoch
     if isinstance(value, datetime.datetime):
@@ -288,7 +227,10 @@ def _to_date(value: Any) -> Any:
     if isinstance(value, datetime.date):
         return value
     if isinstance(value, str):
-        return datetime.date.fromisoformat(value)
+        match = _DATE_PATTERN.fullmatch(value)
+        if match is None:
+            raise ValueError(f"{value!r} is not a date string in the format YYYY-MM-DD")
+        return datetime.date(*(int(g) for g in match.groups()))
     raise ValueError(f"{value!r} is not a date, datetime or ISO date string")
 
 
@@ -297,16 +239,19 @@ def _to_time(value: Any) -> Any:
     if isinstance(value, datetime.time):
         return value
     if isinstance(value, str):
-        return datetime.time.fromisoformat(value)
+        match = _TIME_PATTERN.fullmatch(value)
+        if match is None:
+            raise ValueError(
+                f"{value!r} is not a time string in the format HH:MM, HH:MM:SS or HH:MM:SS.ffffff"
+            )
+        hour, minute, second, fraction = match.groups()
+        return datetime.time(
+            int(hour),
+            int(minute),
+            int(second or 0),
+            int((fraction or "0").ljust(6, "0")),
+        )
     raise ValueError(f"{value!r} is not a time or ISO time string")
-
-
-def _to_timestamp_datetime(value: Any) -> Any:
-    # live reads load dates as midnight timestamps
-    _check_timestamp_input(value)
-    if isinstance(value, datetime.date) and not isinstance(value, datetime.datetime):
-        return datetime.datetime.combine(value, datetime.time.min)
-    return value
 
 
 def _to_binary(value: Any) -> Any:
@@ -344,10 +289,10 @@ def _decimal_converter(precision: int, scale: int) -> Callable[[Any], Any]:
     def convert(value: Any) -> Any:
         if _is_bool(value):
             raise ValueError(f"{value!r} is not a number")
-        if isinstance(value, numbers.Integral) and not isinstance(value, bool):
+        if isinstance(value, numbers.Integral):
             # includes numpy integers, which pyarrow doesn't accept for decimals
             value = decimal.Decimal(int(value))
-        elif isinstance(value, numbers.Real) and not isinstance(value, bool):
+        elif isinstance(value, numbers.Real):
             value = decimal.Decimal(str(float(value)))
         elif isinstance(value, str):
             value = decimal.Decimal(value)
@@ -377,10 +322,12 @@ def _check_int64(original: Any, result: int) -> int:
 
 def _to_integer(value: Any) -> Any:
     # pyarrow silently truncates fractions like 1.7 when it converts them to integers, and
-    # rejects booleans and strings
+    # rejects strings. Booleans (also numpy's) are loaded as 0 and 1.
     if isinstance(value, (str, bytes)):
         raise ValueError(f"{value!r} is not an integer")
-    if isinstance(value, int):  # includes bool
+    if _is_bool(value):
+        return int(bool(value))
+    if isinstance(value, int):
         return _check_int64(value, int(value))
     if isinstance(value, (decimal.Decimal, numbers.Real)):
         try:
@@ -393,13 +340,27 @@ def _to_integer(value: Any) -> Any:
     return value
 
 
-def _to_string(value: Any) -> Any:
-    # pyarrow accepts only str, bytes and bytearray for strings and rejects numbers
-    if isinstance(value, (bytes, bytearray)):
-        return bytes(value).decode("utf-8")
-    if isinstance(value, str):
+def _string_length_checker(length: int) -> Callable[[Any], Any]:
+    # COPY INTO fails with an opaque error for values that are longer than the column
+    def check(value: Any) -> Any:
+        text = value.decode("utf-8") if isinstance(value, (bytes, bytearray)) else value
+        if isinstance(text, str) and len(text) > length:
+            raise ValueError(
+                f"The value has {len(text)} characters, but the column holds at most {length}"
+            )
         return value
-    raise ValueError(f"{value!r} is not a string")
+
+    return check
+
+
+def _check_arrow_string_length(column: Any, length: int) -> None:
+    import pyarrow.compute as pc
+
+    longest = pc.max(pc.utf8_length(column)).as_py()
+    if longest is not None and longest > length:
+        raise ValueError(
+            f"A value has {longest} characters, but the column holds at most {length}"
+        )
 
 
 def _to_bool(value: Any) -> Any:
@@ -410,8 +371,8 @@ def _to_bool(value: Any) -> Any:
 
 
 def _to_float(value: Any) -> Any:
-    # pyarrow rejects decimals and strings
-    if isinstance(value, (str, bytes)):
+    # pyarrow rejects decimals and strings, and booleans are not numbers here
+    if isinstance(value, (str, bytes)) or _is_bool(value):
         raise ValueError(f"{value!r} is not a number")
     if isinstance(value, (decimal.Decimal, numbers.Real)) and not isinstance(
         value, float
@@ -434,7 +395,9 @@ def _arrow_type_and_converter(
     if isinstance(datatype, _FractionalType):
         return pa.float64(), _to_float
     if isinstance(datatype, StringType):
-        return pa.string(), None
+        return pa.string(), (
+            _string_length_checker(datatype.length) if datatype.length else None
+        )
     if isinstance(datatype, BinaryType):
         return pa.binary(), _to_binary
     if isinstance(datatype, BooleanType):
@@ -554,8 +517,10 @@ def _check_arrow_source_type(
     elif isinstance(datatype, BooleanType):
         rejected = not (pa.types.is_boolean(arrow_type) or pa.types.is_null(arrow_type))
     elif isinstance(datatype, (_IntegralType, _FractionalType)):
-        # rows convert strings to decimals
-        rejected = is_text and not isinstance(datatype, DecimalType)
+        # rows convert strings to decimals. Booleans are loaded as 0 and 1 into integer columns only
+        rejected = (is_text and not isinstance(datatype, DecimalType)) or (
+            pa.types.is_boolean(arrow_type) and isinstance(datatype, _FractionalType)
+        )
     else:
         rejected = False
     if rejected:
@@ -586,6 +551,9 @@ def arrow_to_staged_table(
     for field, col_idx in zip(matcher.fields, indices):
         column = data.column(col_idx)
         try:
+            if pa.types.is_dictionary(column.type):
+                # decode before the checks and casts, which don't expect dictionaries
+                column = column.cast(column.type.value_type)
             if not field.nullable and column.null_count:
                 raise ValueError("NULL values in a NOT NULL column")
             _check_arrow_source_type(column.type, field.datatype)
@@ -613,14 +581,14 @@ def arrow_to_staged_table(
                 arrow_type, converter = _arrow_type_and_converter(field.datatype)
                 if column.type != arrow_type:
                     if isinstance(field.datatype, DecimalType) or (
-                        isinstance(field.datatype, TimeType)
+                        isinstance(field.datatype, (TimeType, DateType))
                         and (
                             pa.types.is_string(column.type)
                             or pa.types.is_large_string(column.type)
                         )
                     ):
                         # decimals round half-up like the decimals of rows, instead of raising or
-                        # truncating, and Arrow can't cast strings to times
+                        # truncating, and the strings of dates and times are parsed like in rows
                         column = pa.array(
                             [
                                 None if v is None else converter(v)
@@ -633,6 +601,8 @@ def arrow_to_staged_table(
                             arrow_type,
                             safe=not _lossy_cast_allowed(column.type, field.datatype),
                         )
+                if isinstance(field.datatype, StringType) and field.datatype.length:
+                    _check_arrow_string_length(column, field.datatype.length)
         except Exception as exc:
             raise _conversion_error(field, partition_idx, exc) from exc
         arrays.append(column)
@@ -648,40 +618,6 @@ def arrow_table_to_parquet_bytesio(table: "pyarrow.Table") -> Optional[BytesIO]:
     pq.write_table(table, buffer)
     buffer.seek(0)
     return buffer
-
-
-def arrow_to_mock_row_tuples(
-    data: Any, matcher: FieldMatcher, partition_idx: int
-) -> List[Tuple]:
-    """Converts a ``pyarrow.RecordBatch`` or ``pyarrow.Table`` into rows in schema order. It
-    applies the source type checks and the string cast of :func:`arrow_to_staged_table`, so
-    that rows read without staging Parquet fail like staged reads."""
-    import pyarrow as pa
-
-    indices = _arrow_column_indices(list(data.schema.names), matcher)
-    columns = []
-    for field, col_idx in zip(matcher.fields, indices):
-        column = data.column(col_idx)
-        try:
-            _check_arrow_source_type(column.type, field.datatype)
-            if isinstance(field.datatype, StringType) and column.type != pa.string():
-                column = column.cast(pa.string())
-        except Exception as exc:
-            raise _conversion_error(field, partition_idx, exc) from exc
-        columns.append(_arrow_column_to_pylist(column))
-    return list(zip(*columns))
-
-
-def normalize_items(
-    items: Iterable[Any], matcher: FieldMatcher, partition_idx: int = 0
-) -> Iterator[Tuple]:
-    """Converts everything yielded by ``read()`` into rows in schema order, for reads that
-    don't stage Parquet, such as local testing."""
-    for item in items:
-        if is_arrow_data(item):
-            yield from arrow_to_mock_row_tuples(item, matcher, partition_idx)
-        else:
-            yield to_row_tuple(item, matcher)
 
 
 def parse_semi_structured_columns(

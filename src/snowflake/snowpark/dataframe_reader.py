@@ -1140,6 +1140,7 @@ class DataFrameReader:
             path: The stage location of a file, or a stage location that has files.
              This parameter is required for all formats except dbapi and custom data sources.
              For a custom data source, it is optional and is passed to the data source as the ``path`` option.
+             Custom data sources are not supported in local testing, where this method raises ``NotImplementedError``.
 
         Returns:
             a :class:`DataFrame` that is set up to load data from the specified file(s) in a Snowflake stage.
@@ -1740,7 +1741,7 @@ class DataFrameReader:
             self._user_schema,
             # Like for session.read.dbapi, the AST is a session.table call on the temporary table
             # that the data was ingested into, because the custom data source is not known to the
-            # server. UDTF ingestion emits a session.sql call on the UDTF instead.
+            # server.
             _emit_ast=_emit_ast,
         )
 
