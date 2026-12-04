@@ -1741,7 +1741,7 @@ class DataFrameReader:
             self._user_schema,
             # Like for session.read.dbapi, the AST is a session.table call on the temporary table
             # that the data was ingested into, because the custom data source is not known to the
-            # server.
+            # server. UDTF ingestion emits a session.sql call on the UDTF instead.
             _emit_ast=_emit_ast,
         )
 
