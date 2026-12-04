@@ -30,16 +30,55 @@ class MissingRequests(MissingOptionalDependency):
     _dep_name = "requests"
 
 
+def _import_module_or_deprecated_alias(
+    name: str, deprecated_name: str
+) -> ModuleLikeObject:
+    # opentelemetry 1.46.0 renamed the logs modules (e.g. opentelemetry._logs to
+    # opentelemetry.logs) and deprecated the old names, so prefer the new names.
+    try:
+        return importlib.import_module(name)
+    except ImportError:
+        return importlib.import_module(deprecated_name)
+
+
+def _import_logs_modules() -> Tuple[
+    ModuleLikeObject, ModuleLikeObject, ModuleLikeObject, ModuleLikeObject
+]:
+    """Returns the logs API, SDK logs, SDK logs export and OTLP HTTP log exporter modules."""
+    return (
+        _import_module_or_deprecated_alias("opentelemetry.logs", "opentelemetry._logs"),
+        _import_module_or_deprecated_alias(
+            "opentelemetry.sdk.logs", "opentelemetry.sdk._logs"
+        ),
+        _import_module_or_deprecated_alias(
+            "opentelemetry.sdk.logs.export", "opentelemetry.sdk._logs.export"
+        ),
+        _import_module_or_deprecated_alias(
+            "opentelemetry.exporter.otlp.proto.http.log_exporter",
+            "opentelemetry.exporter.otlp.proto.http._log_exporter",
+        ),
+    )
+
+
+def _import_logging_handler(sdk_logs: ModuleLikeObject) -> Optional[type]:
+    # opentelemetry-sdk 1.46.0 removed LoggingHandler in favor of the one in
+    # opentelemetry-instrumentation-logging (available since 0.61b0).
+    try:
+        return importlib.import_module(
+            "opentelemetry.instrumentation.logging.handler"
+        ).LoggingHandler
+    except ImportError:
+        return getattr(sdk_logs, "LoggingHandler", None)
+
+
 def _import_or_missing_opentelemetry() -> Tuple[ModuleLikeObject, bool]:
     try:
         opentelemetry = importlib.import_module("opentelemetry")
         importlib.import_module("opentelemetry.sdk")
-        importlib.import_module("opentelemetry.sdk._logs")
+        _import_logs_modules()
         importlib.import_module("opentelemetry.sdk.resources")
         importlib.import_module("opentelemetry.exporter.otlp")
         importlib.import_module("opentelemetry.exporter.otlp.proto.http.trace_exporter")
-        importlib.import_module("opentelemetry.exporter.otlp.proto.http._log_exporter")
-        importlib.import_module("opentelemetry._logs")
         return opentelemetry, True
     except ImportError:
         return MissingOpenTelemetry(), False
@@ -54,8 +93,13 @@ def _import_or_missing_requests() -> Tuple[ModuleLikeObject, bool]:
 
 opentelemetry, installed_opentelemetry = _import_or_missing_opentelemetry()
 requests, installed_requests = _import_or_missing_requests()
+if installed_opentelemetry:
+    logs_api, sdk_logs, sdk_logs_export, otlp_log_exporter = _import_logs_modules()
+    LoggingHandler = _import_logging_handler(sdk_logs)
+else:
+    logs_api = sdk_logs = sdk_logs_export = otlp_log_exporter = LoggingHandler = None
 
-BaseLogProvider = opentelemetry._logs.LoggerProvider if installed_opentelemetry else ABC
+BaseLogProvider = logs_api.LoggerProvider if installed_opentelemetry else ABC
 BaseTraceProvider = (
     opentelemetry.trace.TracerProvider if installed_opentelemetry else ABC
 )
@@ -217,17 +261,18 @@ class ProxyLogProvider(BaseLogProvider):
         instrumenting_library_version: Optional[str] = None,
         schema_url: Optional[str] = None,
         attributes: Optional[Attributes] = None,
-    ) -> "opentelemetry._logs.Logger":
+    ) -> "opentelemetry.logs.Logger":
         if self._enabled and self._real_provider:
+            # opentelemetry 1.46.0 made the arguments after the name keyword-only.
             return self._real_provider.get_logger(
                 instrumenting_module_name,
-                instrumenting_library_version,
-                schema_url,
-                attributes,
+                version=instrumenting_library_version,
+                schema_url=schema_url,
+                attributes=attributes,
             )
         else:
             # Return a no-op logger when disabled
-            return opentelemetry._logs.NoOpLogger(name="noop")
+            return logs_api.NoOpLogger(name="noop")
 
     def shutdown(self):
         if self._real_provider:
@@ -360,7 +405,12 @@ class EventTableTelemetry:
         ):
             self._enable_tracer_provider()
 
-        if log_level is not None and self._log_handler is None:
+        if log_level is not None and LoggingHandler is None:
+            _logger.warning(
+                "Logs are not collected into event table because the installed opentelemetry-sdk has no "
+                "LoggingHandler. Install opentelemetry-instrumentation-logging to collect logs."
+            )
+        elif log_level is not None and self._log_handler is None:
             self._init_log_level(endpoint, header, resource, log_level)
         elif (
             log_level is not None
@@ -498,11 +548,9 @@ class EventTableTelemetry:
     ) -> None:
         url = f"https://{endpoint}/v1/logs"
         self._proxy_log_provider = ProxyLogProvider()
-        opentelemetry._logs.set_logger_provider(self._proxy_log_provider)
+        logs_api.set_logger_provider(self._proxy_log_provider)
 
-        self._logger_provider = opentelemetry.sdk._logs.LoggerProvider(
-            resource=resource
-        )
+        self._logger_provider = sdk_logs.LoggerProvider(resource=resource)
 
         log_session = requests.Session()
         log_session.headers.update(header)
@@ -511,18 +559,14 @@ class EventTableTelemetry:
         )
         log_session.mount("http://", RetryWithTokenRefreshAdapter(self.session, header))
 
-        exporter = opentelemetry.exporter.otlp.proto.http._log_exporter.OTLPLogExporter(
-            endpoint=url, session=log_session
-        )
-        self._log_processor = opentelemetry.sdk._logs.export.BatchLogRecordProcessor(
-            exporter
-        )
+        exporter = otlp_log_exporter.OTLPLogExporter(endpoint=url, session=log_session)
+        self._log_processor = sdk_logs_export.BatchLogRecordProcessor(exporter)
         self._logger_provider.add_log_record_processor(self._log_processor)
 
         self._proxy_log_provider.set_real_provider(self._logger_provider)
         self._proxy_log_provider.enable()
 
-        self._log_handler = opentelemetry.sdk._logs.LoggingHandler(
+        self._log_handler = LoggingHandler(
             logger_provider=self._proxy_log_provider, level=log_level
         )
         logging.getLogger().addHandler(self._log_handler)
