@@ -66,6 +66,22 @@ def get_attributes() -> List[Attribute]:
     ]
 
 
+def is_transaction_control_statement(lowercase_sql: str) -> bool:
+    # A bare "begin" prefix would also match Snowflake Scripting blocks
+    # (BEGIN ... END), which return their own result columns.
+    statement = lowercase_sql.rstrip("; \t\r\n")
+    return statement == "begin" or statement.startswith(
+        (
+            "begin transaction",
+            "begin work",
+            "begin name",
+            "start transaction",
+            "commit",
+            "rollback",
+        )
+    )
+
+
 def analyze_attributes(
     sql: str,
     session: "snowflake.snowpark.session.Session",
@@ -78,7 +94,7 @@ def analyze_attributes(
     # https://docs.snowflake.com/en/user-guide/sql-prepare.html
     if lowercase.startswith(
         ("alter", "drop", "use", "create", "grant", "revoke", "comment", "set")
-    ):
+    ) or is_transaction_control_statement(lowercase):
         return command_attributes()
     if lowercase.startswith(("ls", "list")):
         return list_stage_attributes()

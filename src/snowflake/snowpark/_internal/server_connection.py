@@ -36,6 +36,7 @@ from snowflake.snowpark._internal.analyzer.datatype_mapper import str_to_sql
 from snowflake.snowpark._internal.analyzer.expression import Attribute
 from snowflake.snowpark._internal.analyzer.schema_utils import (
     cached_analyze_attributes,
+    command_attributes,
     convert_result_meta_to_attribute,
     get_new_description,
     run_new_describe,
@@ -282,10 +283,19 @@ class ServerConnection:
     def get_result_attributes(
         self, query: str, query_params: Optional[Sequence[Any]] = None
     ) -> List[Attribute]:
-        return convert_result_meta_to_attribute(
-            self._run_new_describe(self._cursor, query, query_params=query_params),
-            self.max_string_size,
-        )
+        # Connector 4.x raises errno 7 ("Statement provided can not be prepared")
+        # for statements such as BEGIN or COMMIT; connector 5.x returns None.
+        try:
+            result_metadata = self._run_new_describe(
+                self._cursor, query, query_params=query_params
+            )
+        except ProgrammingError as pe:
+            if pe.errno != 7:
+                raise
+            result_metadata = None
+        if result_metadata is None:
+            return command_attributes()
+        return convert_result_meta_to_attribute(result_metadata, self.max_string_size)
 
     def _run_new_describe(
         self,
