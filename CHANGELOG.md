@@ -21,7 +21,7 @@
 
 #### Bug Fixes
 
-- Fixed a bug where the local `SnowflakeFile` implementation raised `AttributeError` in `close()` when its constructor failed, which Python 3.14 reports as "Exception ignored while finalizing file" after the original error. Constructing a `SnowflakeFile` with an unsupported mode now raises a `ValueError` instead of failing later with an `AttributeError`.
+- Fixed a bug where `SnowflakeFile` raised `AttributeError` on cleanup after its constructor failed, and accepted unsupported modes.
 
 ## 1.59.0 (2026-11-30)
 
