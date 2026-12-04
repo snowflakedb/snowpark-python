@@ -9,6 +9,7 @@ import pytest
 import snowflake.snowpark.session
 from snowflake.snowpark._internal.analyzer.analyzer import Analyzer
 from snowflake.snowpark._internal.analyzer.snowflake_plan import SnowflakePlanBuilder
+from snowflake.snowpark._internal.document_reader_options import DocumentReaderOptions
 from snowflake.snowpark._internal.ast.batch import AstBatch
 from snowflake.snowpark._internal.server_connection import ServerConnection
 from snowflake.snowpark._internal.telemetry import TelemetryField
@@ -69,16 +70,37 @@ def test_documents_options_chosen_by_the_reader_are_ignored(options):
 
 @pytest.mark.parametrize(
     "options",
-    [{"parse_mode": "bogus"}, {"row_boundary": "chapter"}, {"parse_mode": "none"}],
+    [
+        {"parse_mode": "ocr"},
+        {"parse_mode": "bogus"},
+        {"row_boundary": "page"},
+        {"extract_images": True},
+    ],
 )
-def test_documents_invalid_parse_option_raises_before_any_query(options):
+def test_documents_ignores_the_removed_parse_options(options):
     reader = DataFrameReader(_create_fake_session())
     for key, value in options.items():
         reader = reader.option(key, value)
-
-    with pytest.raises(SnowparkDataframeReaderException) as exc_info:
+    with mock.patch(
+        "snowflake.snowpark._internal.document_reader.read_documents"
+    ) as read_documents:
         reader.documents("@stage/doc.pdf")
-    assert exc_info.value.error_code == "1116"
+    _, _, read_options = read_documents.call_args.args
+    assert read_options == DocumentReaderOptions()
+
+
+@pytest.mark.parametrize("switch", [True, False])
+def test_documents_takes_the_token_switch_from_the_session(switch):
+    # PYTHON_SNOWPARK_DOCUMENTS_TOKEN_USAGE, read once per session; not a reader option.
+    session = _create_fake_session()
+    session._documents_token_usage = switch
+    reader = DataFrameReader(session).option("prompt", "Summarize.")
+    with mock.patch(
+        "snowflake.snowpark._internal.document_reader.read_documents"
+    ) as read_documents:
+        reader.documents("@stage/doc.pdf")
+    _, _, read_options = read_documents.call_args.args
+    assert read_options.tokens_enabled is switch
 
 
 @pytest.mark.parametrize(
@@ -98,7 +120,9 @@ def test_documents_invalid_schema_or_prompt_raises_before_any_query(options):
 def test_documents_is_a_public_private_preview_method():
     doc = DataFrameReader.documents.__doc__
     assert "in private preview since 1.56.0" in doc
-    assert "parse_mode" in doc and "row_boundary" in doc and "_document_error" in doc
+    assert "CONTENT" in doc and "_document_error" in doc
+    for removed in ("parse_mode", "row_boundary", "extract_images"):
+        assert removed not in doc
 
 
 def test_documents_warns_that_it_is_in_private_preview():
@@ -123,7 +147,7 @@ def test_documents_reads_through_the_reader_module():
         module.DocumentReaderOptions.from_reader_options.return_value = fake_options
         df = reader.documents("@stage/doc.pdf")
     module.DocumentReaderOptions.from_reader_options.assert_called_once_with(
-        {"PROMPT": "p"}
+        {"PROMPT": "p"}, token_usage=True
     )
     module.read_documents.assert_called_once_with(
         reader._session, "@stage/doc.pdf", fake_options

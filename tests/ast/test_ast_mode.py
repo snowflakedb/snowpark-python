@@ -12,7 +12,7 @@ from snowflake.snowpark.session import (
     _PYTHON_SNOWPARK_USE_AST,
 )
 from snowflake.snowpark.version import VERSION
-from tests.parameters import CONNECTION_PARAMETERS
+from tests.connection_params import CONNECTION_PARAMETERS
 
 
 def _connection_parameters(use_ast, ast_mode, min_ver):

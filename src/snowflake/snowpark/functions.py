@@ -4087,10 +4087,12 @@ def char(col: ColumnOrName, _emit_ast: bool = True) -> Column:
 
 @publicapi
 def to_char(
-    c: ColumnOrName, format: Optional[str] = None, _emit_ast: bool = True
+    c: ColumnOrName,
+    format: Optional[ColumnOrLiteralStr] = None,
+    _emit_ast: bool = True,
 ) -> Column:
     """Converts a Unicode code point (including 7-bit ASCII) into the character that
-    matches the input Unicode.
+    matches the input Unicode. ``format`` can be a literal str or a Column.
 
     Example::
         >>> df = session.create_dataframe([1, 2, 3, 4], schema=['a'])
@@ -4202,9 +4204,13 @@ def to_time(
 
 @publicapi
 def to_timestamp(
-    e: ColumnOrName, fmt: Optional["Column"] = None, _emit_ast: bool = True
+    e: ColumnOrName,
+    fmt: Optional[Union[ColumnOrLiteralStr, int]] = None,
+    _emit_ast: bool = True,
 ) -> Column:
     """Converts an input expression into the corresponding timestamp.
+
+    ``fmt`` can be a str literal, an int scale or a Column.
 
     Per default fmt is set to auto, which makes Snowflake detect the format automatically. With `to_timestamp` strings
     can be converted to timestamps. The format has to be specified according to the rules set forth in
@@ -4247,11 +4253,22 @@ def to_timestamp(
         >>> df.select(to_timestamp(col("a")).as_("ans")).collect()
         [Row(ANS=datetime.datetime(1970, 1, 1, 0, 0, 20)), Row(ANS=datetime.datetime(1971, 1, 1, 0, 0)), Row(ANS=datetime.datetime(1971, 1, 1, 0, 0)), Row(ANS=datetime.datetime(1971, 1, 1, 0, 0))]
     """
+    ast = (
+        build_function_expr("to_timestamp", [e] if fmt is None else [e, fmt])
+        if _emit_ast
+        else None
+    )
     c = _to_col_if_str(e, "to_timestamp")
     return (
-        _call_function("to_timestamp", c, fmt, _emit_ast=_emit_ast)
+        _call_function(
+            "to_timestamp",
+            c,
+            _to_col_if_lit(fmt, "to_timestamp"),
+            _ast=ast,
+            _emit_ast=_emit_ast,
+        )
         if fmt is not None
-        else _call_function("to_timestamp", c, _emit_ast=_emit_ast)
+        else _call_function("to_timestamp", c, _ast=ast, _emit_ast=_emit_ast)
     )
 
 
@@ -7987,6 +8004,141 @@ def vector_inner_product(
 
 
 @publicapi
+def vector_cosine_similarity(
+    v1: ColumnOrName, v2: ColumnOrName, _emit_ast: bool = True
+) -> Column:
+    """Returns the cosine similarity between two vectors of equal dimension and element type.
+    The result is a FLOAT in the range [-1, 1].
+
+    Example::
+        >>> from snowflake.snowpark.functions import vector_cosine_similarity, round as round_
+        >>> df = session.sql("select [1,2,3]::vector(int,3) as a, [2,3,4]::vector(int,3) as b")
+        >>> df.select(round_(vector_cosine_similarity(df.a, df.b), 3).as_("sim")).collect()
+        [Row(SIM=0.993)]
+    """
+    v1 = _to_col_if_str(v1, "vector_cosine_similarity")
+    v2 = _to_col_if_str(v2, "vector_cosine_similarity")
+    return _call_function("vector_cosine_similarity", v1, v2, _emit_ast=_emit_ast)
+
+
+@publicapi
+def vector_l1_distance(
+    v1: ColumnOrName, v2: ColumnOrName, _emit_ast: bool = True
+) -> Column:
+    """Returns the L1 (Manhattan) distance between two vectors of equal dimension and element type.
+
+    Example::
+        >>> from snowflake.snowpark.functions import vector_l1_distance, round as round_
+        >>> df = session.sql("select [1,2,3]::vector(int,3) as a, [2,4,6]::vector(int,3) as b")
+        >>> df.select(round_(vector_l1_distance(df.a, df.b), 1).as_("dist")).collect()
+        [Row(DIST=6.0)]
+    """
+    v1 = _to_col_if_str(v1, "vector_l1_distance")
+    v2 = _to_col_if_str(v2, "vector_l1_distance")
+    return _call_function("vector_l1_distance", v1, v2, _emit_ast=_emit_ast)
+
+
+@publicapi
+def vector_normalize(v: ColumnOrName, _emit_ast: bool = True) -> Column:
+    """Normalizes a vector to unit length in the L2 space. The result is a vector
+    with FLOAT elements. Returns NULL if the input is NULL.
+
+    Example::
+        >>> df = session.sql("select [3,4]::vector(int,2) as a")
+        >>> df.select(vector_normalize(df.a).as_("n")).collect()  # doctest: +SKIP
+        [Row(N=[0.6, 0.8])]
+    """
+    v = _to_col_if_str(v, "vector_normalize")
+    return _call_function("vector_normalize", v, _emit_ast=_emit_ast)
+
+
+@publicapi
+def vector_truncate(
+    v: ColumnOrName, dimension: Union[ColumnOrName, int], _emit_ast: bool = True
+) -> Column:
+    """Truncates a vector to the first ``dimension`` elements. The element type is
+    preserved and the result is not normalized (see :func:`vector_normalize`).
+    Returns NULL if any input is NULL; a ``dimension`` larger than the dimension
+    of the vector causes an error.
+
+    Example::
+        >>> df = session.sql("select [1,2,3]::vector(int,3) as a")
+        >>> df.select(vector_truncate(df.a, 2).as_("t")).collect()  # doctest: +SKIP
+        [Row(T=[1, 2])]
+    """
+    ast = build_function_expr("vector_truncate", [v, dimension]) if _emit_ast else None
+    v_col = _to_col_if_str(v, "vector_truncate")
+    dim_col = (
+        lit(dimension, _emit_ast=False)
+        if isinstance(dimension, int)
+        else _to_col_if_str(dimension, "vector_truncate")
+    )
+    return _call_function(
+        "vector_truncate", v_col, dim_col, _ast=ast, _emit_ast=_emit_ast
+    )
+
+
+@publicapi
+def vector_avg(e: ColumnOrName, _emit_ast: bool = True) -> Column:
+    """Aggregate function. Returns the element-wise average of the vectors in a group.
+    The result is always a vector with FLOAT elements. NULL values are ignored; if
+    all values are NULL, the result is NULL.
+
+    Example::
+        >>> df = session.sql("select [1,3]::vector(int,2) as a union all select [2,4]::vector(int,2)")
+        >>> df.select(vector_avg("a").as_("r")).collect()  # doctest: +SKIP
+        [Row(R=[1.5, 3.5])]
+    """
+    c = _to_col_if_str(e, "vector_avg")
+    return _call_function("vector_avg", c, _emit_ast=_emit_ast)
+
+
+@publicapi
+def vector_sum(e: ColumnOrName, _emit_ast: bool = True) -> Column:
+    """Aggregate function. Returns the element-wise sum of the vectors in a group,
+    with the same element type and dimension as the input. NULL values are ignored;
+    if all values are NULL, the result is NULL.
+
+    Example::
+        >>> df = session.sql("select [1,3]::vector(int,2) as a union all select [2,4]::vector(int,2)")
+        >>> df.select(vector_sum("a").as_("r")).collect()  # doctest: +SKIP
+        [Row(R=[3, 7])]
+    """
+    c = _to_col_if_str(e, "vector_sum")
+    return _call_function("vector_sum", c, _emit_ast=_emit_ast)
+
+
+@publicapi
+def vector_min(e: ColumnOrName, _emit_ast: bool = True) -> Column:
+    """Aggregate function. Returns the element-wise minimum of the vectors in a group,
+    with the same element type and dimension as the input. NULL values are ignored;
+    if all values are NULL, the result is NULL.
+
+    Example::
+        >>> df = session.sql("select [1,4]::vector(int,2) as a union all select [2,3]::vector(int,2)")
+        >>> df.select(vector_min("a").as_("r")).collect()  # doctest: +SKIP
+        [Row(R=[1, 3])]
+    """
+    c = _to_col_if_str(e, "vector_min")
+    return _call_function("vector_min", c, _emit_ast=_emit_ast)
+
+
+@publicapi
+def vector_max(e: ColumnOrName, _emit_ast: bool = True) -> Column:
+    """Aggregate function. Returns the element-wise maximum of the vectors in a group,
+    with the same element type and dimension as the input. NULL values are ignored;
+    if all values are NULL, the result is NULL.
+
+    Example::
+        >>> df = session.sql("select [1,4]::vector(int,2) as a union all select [2,3]::vector(int,2)")
+        >>> df.select(vector_max("a").as_("r")).collect()  # doctest: +SKIP
+        [Row(R=[2, 4])]
+    """
+    c = _to_col_if_str(e, "vector_max")
+    return _call_function("vector_max", c, _emit_ast=_emit_ast)
+
+
+@publicapi
 def ln(c: ColumnOrLiteral, _emit_ast: bool = True) -> Column:
     """Returns the natrual logarithm of given column expression.
 
@@ -8486,9 +8638,10 @@ def as_timestamp_tz(variant: ColumnOrName, _emit_ast: bool = True) -> Column:
 
 @publicapi
 def to_binary(
-    e: ColumnOrName, fmt: Optional[str] = None, _emit_ast: bool = True
+    e: ColumnOrName, fmt: Optional[ColumnOrLiteralStr] = None, _emit_ast: bool = True
 ) -> Column:
     """Converts the input expression to a binary value. For NULL input, the output is NULL.
+    ``fmt`` can be a literal str or a Column.
 
     Example::
 
@@ -8502,12 +8655,26 @@ def to_binary(
 
         >>> df.select(to_binary(col('a'), 'UTF-8').as_('ans')).collect()
         [Row(ANS=bytearray(b'aGVsbG8=')), Row(ANS=bytearray(b'd29ybGQ=')), Row(ANS=bytearray(b'IQ=='))]
+
+        >>> df.select(to_binary(col('a'), lit('BASE64')).as_('ans')).collect()
+        [Row(ANS=bytearray(b'hello')), Row(ANS=bytearray(b'world')), Row(ANS=bytearray(b'!'))]
     """
+    ast = (
+        build_function_expr("to_binary", [e] if fmt is None else [e, fmt])
+        if _emit_ast
+        else None
+    )
     c = _to_col_if_str(e, "to_binary")
     return (
-        _call_function("to_binary", c, fmt, _emit_ast=_emit_ast)
-        if fmt
-        else _call_function("to_binary", c, _emit_ast=_emit_ast)
+        _call_function(
+            "to_binary",
+            c,
+            _to_col_if_lit(fmt, "to_binary"),
+            _ast=ast,
+            _emit_ast=_emit_ast,
+        )
+        if fmt is not None
+        else _call_function("to_binary", c, _ast=ast, _emit_ast=_emit_ast)
     )
 
 
@@ -12065,25 +12232,277 @@ def regr_syy(y: ColumnOrName, x: ColumnOrName, _emit_ast: bool = True) -> Column
 
 @publicapi
 def try_to_binary(
-    e: ColumnOrName, fmt: Optional[str] = None, _emit_ast: bool = True
+    e: ColumnOrName, fmt: Optional[ColumnOrLiteralStr] = None, _emit_ast: bool = True
 ) -> Column:
     """
     A special version of TO_BINARY that performs the same operation (i.e. converts an input expression to
     a binary value), but with error handling support (i.e. if the conversion cannot be performed,
-    it returns a NULL value instead of raising an error).
+    it returns a NULL value instead of raising an error). ``fmt`` can be a literal str or a Column.
 
     Example::
 
         >>> df = session.create_dataframe(["01", "A B", "Hello", None], schema=["hex_encoded_string"])
         >>> df.select(try_to_binary(df["hex_encoded_string"], 'HEX').alias("b")).collect()
         [Row(B=bytearray(b'\\x01')), Row(B=None), Row(B=None), Row(B=None)]
+        >>> df.select(try_to_binary(df["hex_encoded_string"], lit('HEX')).alias("b")).collect()
+        [Row(B=bytearray(b'\\x01')), Row(B=None), Row(B=None), Row(B=None)]
     """
+    ast = (
+        build_function_expr("try_to_binary", [e] if fmt is None else [e, fmt])
+        if _emit_ast
+        else None
+    )
     c = _to_col_if_str(e, "try_to_binary")
     return (
-        _call_function("try_to_binary", c, fmt, _emit_ast=_emit_ast)
-        if fmt
-        else _call_function("try_to_binary", c, _emit_ast=_emit_ast)
+        _call_function(
+            "try_to_binary",
+            c,
+            _to_col_if_lit(fmt, "try_to_binary"),
+            _ast=ast,
+            _emit_ast=_emit_ast,
+        )
+        if fmt is not None
+        else _call_function("try_to_binary", c, _ast=ast, _emit_ast=_emit_ast)
     )
+
+
+def _try_to_with_fmt(
+    name: str,
+    e: ColumnOrName,
+    fmt: Optional[ColumnOrLiteralStr],
+    _emit_ast: bool,
+) -> Column:
+    # Build AST here so that `fmt` is recorded the same way as in the `to_*` counterparts.
+    ast = (
+        build_function_expr(name, [e] if fmt is None else [e, fmt])
+        if _emit_ast
+        else None
+    )
+    c = _to_col_if_str(e, name)
+    if fmt is None:
+        return _call_function(name, c, _ast=ast, _emit_ast=_emit_ast)
+    return _call_function(
+        name, c, _to_col_if_lit(fmt, name), _ast=ast, _emit_ast=_emit_ast
+    )
+
+
+@publicapi
+def try_to_boolean(e: ColumnOrName, _emit_ast: bool = True) -> Column:
+    """
+    A special version of TO_BOOLEAN that returns NULL instead of raising an error if the conversion
+    cannot be performed. Snowflake's TRY_TO_BOOLEAN only accepts string input.
+
+    Example::
+
+        >>> df = session.create_dataframe(['yes', 'no', 'maybe'], schema=['a'])
+        >>> df.select(try_to_boolean(col('a')).as_('ans')).collect()
+        [Row(ANS=True), Row(ANS=False), Row(ANS=None)]
+    """
+    c = _to_col_if_str(e, "try_to_boolean")
+    return _call_function("try_to_boolean", c, _emit_ast=_emit_ast)
+
+
+@publicapi
+def try_to_date(
+    e: ColumnOrName, fmt: Optional[ColumnOrLiteralStr] = None, _emit_ast: bool = True
+) -> Column:
+    """
+    A special version of TO_DATE that returns NULL instead of raising an error if the conversion
+    cannot be performed. Snowflake's TRY_TO_DATE only accepts string input.
+
+    Example::
+
+        >>> df = session.create_dataframe(['2013-05-17', 'not a date'], schema=['a'])
+        >>> df.select(try_to_date(col('a')).as_('ans')).collect()
+        [Row(ANS=datetime.date(2013, 5, 17)), Row(ANS=None)]
+        >>> df.select(try_to_date(col('a'), 'YYYY-MM-DD').as_('ans')).collect()
+        [Row(ANS=datetime.date(2013, 5, 17)), Row(ANS=None)]
+    """
+    return _try_to_with_fmt("try_to_date", e, fmt, _emit_ast)
+
+
+@publicapi
+def try_to_time(
+    e: ColumnOrName, fmt: Optional[ColumnOrLiteralStr] = None, _emit_ast: bool = True
+) -> Column:
+    """
+    A special version of TO_TIME that returns NULL instead of raising an error if the conversion
+    cannot be performed. Snowflake's TRY_TO_TIME only accepts string input.
+
+    Example::
+
+        >>> df = session.create_dataframe(['04:15:29.999', 'not a time'], schema=['a'])
+        >>> df.select(try_to_time(col('a')).as_('ans')).collect()
+        [Row(ANS=datetime.time(4, 15, 29, 999000)), Row(ANS=None)]
+    """
+    return _try_to_with_fmt("try_to_time", e, fmt, _emit_ast)
+
+
+@publicapi
+def try_to_timestamp(
+    e: ColumnOrName, fmt: Optional[ColumnOrLiteralStr] = None, _emit_ast: bool = True
+) -> Column:
+    """
+    A special version of TO_TIMESTAMP that returns NULL instead of raising an error if the conversion
+    cannot be performed. Snowflake's TRY_TO_TIMESTAMP only accepts string input. The format has to be
+    specified according to the rules set forth in
+    <https://docs.snowflake.com/en/sql-reference/functions-conversion#date-and-time-formats-in-conversion-functions>
+
+    Example::
+
+        >>> df = session.create_dataframe(['2019-01-31 01:02:03.004', 'not a timestamp'], schema=['a'])
+        >>> df.select(try_to_timestamp(col('a')).as_('ans')).collect()
+        [Row(ANS=datetime.datetime(2019, 1, 31, 1, 2, 3, 4000)), Row(ANS=None)]
+        >>> df.select(try_to_timestamp(col('a'), 'YYYY-MM-DD HH24:MI:SS.FF3').as_('ans')).collect()
+        [Row(ANS=datetime.datetime(2019, 1, 31, 1, 2, 3, 4000)), Row(ANS=None)]
+    """
+    return _try_to_with_fmt("try_to_timestamp", e, fmt, _emit_ast)
+
+
+@publicapi
+def try_to_timestamp_ltz(
+    e: ColumnOrName, fmt: Optional[ColumnOrLiteralStr] = None, _emit_ast: bool = True
+) -> Column:
+    """
+    A special version of TO_TIMESTAMP_LTZ that returns NULL instead of raising an error if the conversion
+    cannot be performed. Snowflake's TRY_TO_TIMESTAMP_LTZ only accepts string input. The format has to be
+    specified according to the rules set forth in
+    <https://docs.snowflake.com/en/sql-reference/functions-conversion#date-and-time-formats-in-conversion-functions>
+
+    Example::
+
+        >>> df = session.create_dataframe(['2019-01-31 01:02:03.004', 'not a timestamp'], schema=['a'])
+        >>> result = df.select(try_to_timestamp_ltz(col('a')).as_('ans')).collect()
+        >>> result[0]["ANS"].replace(tzinfo=None)
+        datetime.datetime(2019, 1, 31, 1, 2, 3, 4000)
+        >>> result[1]["ANS"] is None
+        True
+    """
+    return _try_to_with_fmt("try_to_timestamp_ltz", e, fmt, _emit_ast)
+
+
+@publicapi
+def try_to_timestamp_ntz(
+    e: ColumnOrName, fmt: Optional[ColumnOrLiteralStr] = None, _emit_ast: bool = True
+) -> Column:
+    """
+    A special version of TO_TIMESTAMP_NTZ that returns NULL instead of raising an error if the conversion
+    cannot be performed. Snowflake's TRY_TO_TIMESTAMP_NTZ only accepts string input. The format has to be
+    specified according to the rules set forth in
+    <https://docs.snowflake.com/en/sql-reference/functions-conversion#date-and-time-formats-in-conversion-functions>
+
+    Example::
+
+        >>> df = session.create_dataframe(['2019-01-31 01:02:03.004', 'not a timestamp'], schema=['a'])
+        >>> df.select(try_to_timestamp_ntz(col('a')).as_('ans')).collect()
+        [Row(ANS=datetime.datetime(2019, 1, 31, 1, 2, 3, 4000)), Row(ANS=None)]
+    """
+    return _try_to_with_fmt("try_to_timestamp_ntz", e, fmt, _emit_ast)
+
+
+@publicapi
+def try_to_timestamp_tz(
+    e: ColumnOrName, fmt: Optional[ColumnOrLiteralStr] = None, _emit_ast: bool = True
+) -> Column:
+    """
+    A special version of TO_TIMESTAMP_TZ that returns NULL instead of raising an error if the conversion
+    cannot be performed. Snowflake's TRY_TO_TIMESTAMP_TZ only accepts string input. The format has to be
+    specified according to the rules set forth in
+    <https://docs.snowflake.com/en/sql-reference/functions-conversion#date-and-time-formats-in-conversion-functions>
+
+    Example::
+
+        >>> df = session.create_dataframe(['2019-01-31 01:02:03.004 +0000', 'not a timestamp'], schema=['a'])
+        >>> result = df.select(try_to_timestamp_tz(col('a')).as_('ans')).collect()
+        >>> result[0]["ANS"].utcoffset()
+        datetime.timedelta(0)
+        >>> result[1]["ANS"] is None
+        True
+    """
+    return _try_to_with_fmt("try_to_timestamp_tz", e, fmt, _emit_ast)
+
+
+@publicapi
+def try_to_double(
+    e: ColumnOrName, fmt: Optional[ColumnOrLiteralStr] = None, _emit_ast: bool = True
+) -> Column:
+    """
+    A special version of TO_DOUBLE that returns NULL instead of raising an error if the conversion
+    cannot be performed. Snowflake's TRY_TO_DOUBLE only accepts string input.
+
+    Example::
+
+        >>> df = session.create_dataframe(['12', '11.3', 'abc'], schema=['a'])
+        >>> df.select(try_to_double(col('a')).as_('ans')).collect()
+        [Row(ANS=12.0), Row(ANS=11.3), Row(ANS=None)]
+        >>> df = session.create_dataframe(['12+', '11.3+', 'abc'], schema=['a'])
+        >>> df.select(try_to_double(col('a'), '999.99MI').as_('ans')).collect()
+        [Row(ANS=12.0), Row(ANS=11.3), Row(ANS=None)]
+    """
+    return _try_to_with_fmt("try_to_double", e, fmt, _emit_ast)
+
+
+@publicapi
+def try_to_decfloat(
+    e: ColumnOrName, fmt: Optional[ColumnOrLiteralStr] = None, _emit_ast: bool = True
+) -> Column:
+    """
+    A special version of TO_DECFLOAT that returns NULL instead of raising an error if the conversion
+    cannot be performed. Unlike the other TRY_TO_* functions, TRY_TO_DECFLOAT also accepts numeric
+    and boolean input.
+
+    Example::
+
+        >>> df = session.create_dataframe(['12', '-90.12345', 'abc'], schema=['a'])
+        >>> df.select(try_to_decfloat(col('a')).as_('ans')).collect()
+        [Row(ANS=Decimal('12')), Row(ANS=Decimal('-90.12345')), Row(ANS=None)]
+    """
+    return _try_to_with_fmt("try_to_decfloat", e, fmt, _emit_ast)
+
+
+@publicapi
+def try_to_decimal(
+    e: ColumnOrName,
+    precision: Optional[int] = None,
+    scale: Optional[int] = None,
+    fmt: Optional[ColumnOrLiteralStr] = None,
+    _emit_ast: bool = True,
+) -> Column:
+    """
+    A special version of TO_DECIMAL that returns NULL instead of raising an error if the conversion
+    cannot be performed. Snowflake's TRY_TO_DECIMAL only accepts string input. If ``scale`` is given
+    without ``precision``, the default precision of 38 is used. Also available as ``try_to_number``
+    and ``try_to_numeric``.
+
+    Example::
+
+        >>> df = session.create_dataframe(['12', '11.3', 'abc'], schema=['a'])
+        >>> df.select(try_to_decimal(col('a'), 38, 0).as_('ans')).collect()
+        [Row(ANS=12), Row(ANS=11), Row(ANS=None)]
+        >>> df.select(try_to_decimal(col('a'), 38, 2).as_('ans')).collect()
+        [Row(ANS=Decimal('12.00')), Row(ANS=Decimal('11.30')), Row(ANS=None)]
+    """
+    # Build AST here to prevent `precision` and `scale` from being recorded as a literal instead of int.
+    # The AST follows the Python signature (e, precision, scale, fmt), not the SQL argument order.
+    ast_args = [e, precision, scale, fmt]
+    while ast_args[-1] is None:
+        ast_args.pop()
+    ast = build_function_expr("try_to_decimal", ast_args) if _emit_ast else None
+
+    # SQL argument order is (e [, fmt] [, precision [, scale]]).
+    if scale is not None and precision is None:
+        precision = 38
+    cols = [_to_col_if_str(e, "try_to_decimal")]
+    if fmt is not None:
+        cols.append(_to_col_if_lit(fmt, "try_to_decimal"))
+    cols.extend(
+        lit(arg, _emit_ast=False) for arg in (precision, scale) if arg is not None
+    )
+    return _call_function("try_to_decimal", *cols, _ast=ast, _emit_ast=_emit_ast)
+
+
+try_to_number = try_to_decimal
+try_to_numeric = try_to_decimal
 
 
 @publicapi
@@ -13093,11 +13512,18 @@ def ai_extract(
         ------------------------------------------------------------
         <BLANKLINE>
 
-        >>> # Extract lists using List: prefix
+        >>> # Extract a list using a JSON Schema array
         >>> df = session.range(1).select(
         ...     ai_extract(
         ...         'Python, Java, and JavaScript are popular programming languages',
-        ...         [['languages', 'List: What programming languages are mentioned?']]
+        ...         {
+        ...             "schema": {
+        ...                 "type": "object",
+        ...                 "properties": {
+        ...                     "languages": {"description": "What programming languages are mentioned?", "type": "array"},
+        ...                 },
+        ...             }
+        ...         }
         ...     ).alias("extracted")
         ... )
         >>> df.show()
@@ -13985,7 +14411,8 @@ def ai_complete(
         model: A string specifying the model to be used. Different input types have different supported models.
             See details in `AI_COMPLETE <https://docs.snowflake.com/en/sql-reference/functions/ai_complete>`_.
         prompt: A string prompt, or a Column object from :func:`prompt()`.
-        file: The FILE type column representing an image. When provided, prompt should be a string.
+        file: The FILE type column representing an image or a document, such as a PDF. When provided,
+            prompt should be a string.
         model_parameters: Optional object containing model hyperparameters:
 
             - temperature: A value from 0 to 1 controlling randomness (default: ``0``)
@@ -13999,11 +14426,13 @@ def ai_complete(
             of returning NULL on failure.
 
     Returns:
-        ``response_format`` and ``show_details`` are only supported for single string.
+        ``response_format`` and ``show_details`` are supported with a string prompt, and with a string prompt
+        and a ``file``.
         When ``show_details`` is ``FALSE`` and ``response_format`` is not specified: Returns a string containing the response.
         When ``show_details`` is ``FALSE`` and ``response_format`` is specified: Returns an object following the provided format.
         When ``show_details`` is ``TRUE``: Returns a JSON object with detailed inference information including
-        choices, created timestamp, model name, and token usage statistics.
+        choices (or ``structured_output`` when ``response_format`` is specified), created timestamp, model name,
+        and token usage statistics.
         See details in `AI_COMPLETE Returns <https://docs.snowflake.com/en/sql-reference/functions/ai_complete-single-string#returns>`_.
 
     Examples::

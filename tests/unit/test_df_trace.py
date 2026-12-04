@@ -28,6 +28,16 @@ from snowflake.snowpark._internal.df_trace import (
 SRC_DIR = Path(snowflake.snowpark.__file__).parent
 
 
+@pytest.fixture(autouse=True)
+def reset_features(monkeypatch):
+    for flag in (
+        "_debug_eager_schema_validation",
+        "_enable_dataframe_trace_on_error",
+        "_enable_trace_sql_errors_to_dataframe",
+    ):
+        monkeypatch.setattr(context, flag, False)
+
+
 # ------------------------------------------------------------------ capture
 def _capture_both():
     lite = capture_user_src_position(2)
@@ -53,6 +63,51 @@ def test_capture_steps_out_of_the_library():
     pos = user_function()
     assert pos.filename == __file__
     assert pos.start_line == inspect.currentframe().f_lineno - 2 or pos.filename
+
+
+_SYMLINKED_IMPORT_SCRIPT = """
+import sys
+from pathlib import Path
+
+sys.path.insert(0, sys.argv[1])
+import snowflake.snowpark._internal.df_trace as df_trace
+
+# a library frame whose filename goes through the symlink, like the frames of an installed package
+lib_file = Path(df_trace.__file__).parent / "fake_library_module.py"
+code = compile(
+    "def outer():\\n    return inner()\\n"
+    "def inner():\\n    return capture_user_src_position()\\n",
+    str(lib_file),
+    "exec",
+)
+namespace = {"capture_user_src_position": df_trace.capture_user_src_position}
+exec(code, namespace)
+
+
+def user_code():
+    return namespace["outer"]()
+
+
+print(user_code().filename)
+"""
+
+
+def test_capture_steps_out_of_the_library_imported_through_a_symlink(tmp_path):
+    # e.g. the lib64 -> lib symlink of a venv on Linux: the frames report the unresolved path
+    import subprocess
+    import sys
+
+    link = tmp_path / "lib64"
+    link.symlink_to(SRC_DIR.parent.parent, target_is_directory=True)
+    script = tmp_path / "user_script.py"
+    script.write_text(_SYMLINKED_IMPORT_SCRIPT)
+    out = subprocess.run(
+        [sys.executable, str(script), str(link)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert out.stdout.strip() == str(script)
 
 
 # ------------------------------------------------------------------ graph basics
@@ -187,11 +242,42 @@ def _imports(path):
     return names
 
 
+def test_debug_utils_does_not_use_the_ast():
+    path = SRC_DIR / "_internal" / "debug_utils.py"
+    assert not [n for n in _imports(path) if "_internal.ast" in n or "ast_pb2" in n]
+    text = path.read_text()
+    for forbidden in (
+        "_ast_batch",
+        "_bind_stmt_cache",
+        "df_ast_ids",
+        "get_dependent_bind_ids",
+    ):
+        assert forbidden not in text
+
+
 def test_df_trace_module_does_not_use_the_ast():
     path = SRC_DIR / "_internal" / "df_trace.py"
     assert not [n for n in _imports(path) if "_internal.ast" in n or "ast_pb2" in n]
 
 
+def test_configure_development_features_does_not_use_the_ast():
+    source = inspect.getsource(context.configure_development_features)
+    assert (
+        "ast"
+        not in source.replace("last", "").replace("fast", "").lower().split('"""')[-1]
+    )
+
+
+def test_wrap_exception_reads_trace_nodes_not_ast_ids():
+    from snowflake.snowpark._internal.analyzer import snowflake_plan
+
+    source = inspect.getsource(snowflake_plan.SnowflakePlan.Decorator.wrap_exception)
+    assert "df_trace_nodes" in source
+    assert "df_ast_ids" not in source
+    assert "_ast_batch" not in source
+
+
+# ------------------------------------------------------------------ expression inputs (GAP-1, GAP-2)
 def _plan_with(node):
     class Plan:
         def __init__(self) -> None:
@@ -419,3 +505,64 @@ def test_registration_node_only_when_tracing_is_on():
         context.configure_development_features()
     assert node.kind == "udf"
     assert node.src.filename == __file__
+
+
+def test_tracing_flags_on_follows_the_tracing_flags():
+    from snowflake.snowpark._internal.df_trace import tracing_flags_on
+
+    context.configure_development_features()
+    try:
+        assert tracing_flags_on() is False
+        context.configure_development_features(enable_dataframe_trace_on_error=True)
+        assert tracing_flags_on() is True
+        context.configure_development_features(
+            enable_dataframe_trace_on_error=False,
+            enable_trace_sql_errors_to_dataframe=True,
+        )
+        assert tracing_flags_on() is True
+        context.configure_development_features(enable_eager_schema_validation=True)
+        context.configure_development_features(
+            enable_trace_sql_errors_to_dataframe=False
+        )
+        assert tracing_flags_on() is False
+    finally:
+        context.configure_development_features()
+
+
+@pytest.mark.parametrize(
+    "feature",
+    ["enable_dataframe_trace_on_error", "enable_trace_sql_errors_to_dataframe"],
+)
+def test_tracing_configuration_applies_to_existing_and_later_sessions(feature):
+    from unittest import mock
+
+    from snowflake.snowpark._internal.df_trace import is_tracing_enabled
+
+    first = mock.Mock(_conn=mock.Mock())
+    second = mock.Mock(_conn=mock.Mock())
+    assert not is_tracing_enabled(first)
+    assert not is_tracing_enabled(second)
+    context.configure_development_features(**{feature: True})
+    later = mock.Mock(_conn=mock.Mock())
+    for session in (first, second, later):
+        assert is_tracing_enabled(session)
+    context.configure_development_features(**{feature: False})
+    for session in (first, second, later):
+        assert not is_tracing_enabled(session)
+
+
+def test_local_testing_sessions_are_not_tracing():
+    from unittest import mock
+
+    from snowflake.snowpark._internal.df_trace import is_tracing_enabled
+    from snowflake.snowpark.mock._connection import MockServerConnection
+
+    local = mock.Mock(_conn=mock.create_autospec(MockServerConnection))
+    remote = mock.Mock(_conn=mock.Mock())
+    context.configure_development_features(enable_trace_sql_errors_to_dataframe=True)
+    try:
+        assert is_tracing_enabled(local) is False
+        assert is_tracing_enabled(remote) is True
+    finally:
+        context.configure_development_features()
+    assert is_tracing_enabled(remote) is False

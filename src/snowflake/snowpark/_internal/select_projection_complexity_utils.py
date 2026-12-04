@@ -208,8 +208,12 @@ VALID_PROJECTION_MERGE_FUNCTIONS = (
     "typeof",
     "upper",
     "vector_cosine_distance",
+    "vector_cosine_similarity",
     "vector_inner_product",
+    "vector_l1_distance",
     "vector_l2_distance",
+    "vector_normalize",
+    "vector_truncate",
     "weekofyear",
     "year",
 )

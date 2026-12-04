@@ -10,16 +10,18 @@ import decimal
 import functools
 import hashlib
 import heapq
-import importlib
+import importlib.metadata
 import io
 import itertools
 import logging
+import numbers
 import os
 import platform
 import random
 import re
 import string
 import sys
+import sysconfig
 import time
 import threading
 import traceback
@@ -31,6 +33,7 @@ from itertools import count
 from json import JSONEncoder
 from time import perf_counter
 from random import Random
+from types import ModuleType
 from typing import (
     IO,
     TYPE_CHECKING,
@@ -57,11 +60,7 @@ from snowflake.connector.cursor import ResultMetadata, SnowflakeCursor
 from snowflake.connector.description import OPERATING_SYSTEM, PLATFORM
 from snowflake.connector.version import VERSION as connector_version
 from snowflake.snowpark._internal.error_message import SnowparkClientExceptionMessages
-from snowflake.snowpark._internal.options import (
-    MissingOptionalDependency,
-    ModuleLikeObject,
-    installed_pandas,
-)
+from snowflake.snowpark._internal.options import installed_pandas
 from snowflake.snowpark.row import Row
 from snowflake.snowpark.version import VERSION as snowpark_version
 
@@ -72,6 +71,7 @@ IS_V5_DRIVER = snowpark_options.IS_V5_DRIVER
 if TYPE_CHECKING:
     from snowflake.snowpark._internal.analyzer.snowflake_plan import (
         SnowflakePlan,
+        Query,
         QueryLineInterval,
     )
     from snowflake.snowpark._internal.analyzer.select_statement import Selectable
@@ -174,6 +174,13 @@ PACKAGE_NAME_TO_MODULE_NAME_MAP = {
 MODULE_NAME_TO_PACKAGE_NAME_MAP = {
     v: k for k, v in PACKAGE_NAME_TO_MODULE_NAME_MAP.items()
 }
+
+
+def module_to_requirement(module: ModuleType) -> str:
+    """The requirement that pins the locally installed version of an imported module."""
+    package_name = MODULE_NAME_TO_PACKAGE_NAME_MAP.get(module.__name__, module.__name__)
+    return f"{package_name}=={importlib.metadata.version(package_name)}"
+
 
 GENERATED_PY_FILE_EXT = (".pyc", ".pyo", ".pyd", ".pyi")
 
@@ -351,6 +358,16 @@ def get_version() -> str:
 @lru_cache
 def get_python_version() -> str:
     return platform.python_version()
+
+
+@lru_cache
+def get_python_runtime_version() -> str:
+    """Returns the Snowflake ``RUNTIME_VERSION`` matching this interpreter, e.g. ``3.13``, or ``3.14t`` for a
+    free-threaded build."""
+    # Keyed on the build rather than sys._is_gil_enabled(), which flips to True once any extension that is
+    # not marked free-threading safe is imported.
+    free_threaded_suffix = "t" if sysconfig.get_config_var("Py_GIL_DISABLED") else ""
+    return f"{sys.version_info[0]}.{sys.version_info[1]}{free_threaded_suffix}"
 
 
 @lru_cache
@@ -1210,6 +1227,7 @@ def publicapi(func: CallableT) -> CallableT:
         state.depth = depth + 1
         if depth == 0:
             state.created, state.seeds = [], []
+            state.trace_call_id = df_trace._next_node_id()
         try:
             result = func(*args, **kwargs)
         except BaseException:
@@ -1218,6 +1236,8 @@ def publicapi(func: CallableT) -> CallableT:
             raise
         finally:
             state.depth = depth
+            if depth == 0:
+                state.trace_call_id = None
         if depth > 0:
             return result
         created, seeds = state.created or [], state.seeds
@@ -1353,7 +1373,17 @@ def func_decorator(
             f"{extra_warning_text}"
         )
         doc_string_text = f"This function or method is {decorator_type} since {version}. {extra_doc_string} \n\n"
-        func.__doc__ = f"{func.__doc__ or ''}\n\n{' '*8}{doc_string_text}\n"
+        doc = func.__doc__ or ""
+        # Indented like the docstring body, or Sphinx renders the note as part of its last section.
+        indent = min(
+            (
+                len(line) - len(line.lstrip())
+                for line in doc.splitlines()[1:]
+                if line.strip()
+            ),
+            default=0,
+        )
+        func.__doc__ = f"{doc}\n\n{' ' * indent}{doc_string_text}\n"
 
         @functools.wraps(func)
         def func_call_wrapper(*args, **kwargs):
@@ -1809,24 +1839,6 @@ def check_agg_exprs(
                 )
 
 
-class MissingModin(MissingOptionalDependency):
-    """The class is specifically for modin optional dependency."""
-
-    _dep_name = "modin"
-
-
-def import_or_missing_modin_pandas() -> Tuple[ModuleLikeObject, bool]:
-    """This function tries importing the following packages: modin.pandas
-
-    If available it returns modin package with a flag of whether it was imported.
-    """
-    try:
-        modin = importlib.import_module("modin.pandas")
-        return modin, True
-    except ImportError:
-        return MissingModin(), False
-
-
 class GlobalCounter:
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -2128,18 +2140,52 @@ def ttl_cache(ttl_seconds: float):
     return decorator
 
 
-def remove_comments(sql_query: str, uuids: List[str]) -> str:
-    """Removes comments associated with child uuids in a query"""
+def _split_uuid_comments(
+    sql_query: str, uuids: List[str]
+) -> List[Tuple[str, Optional[str]]]:
+    """Splits a query at the comments associated with uuids. Returns (text, uuid)
+    pairs where text is the query before the comment, with the comment removed,
+    and uuid is the uuid of the comment, or None for the text after the last one."""
     from snowflake.snowpark._internal.analyzer import analyzer_utils
 
     comment_placeholders = {
-        analyzer_utils.format_uuid(uuid, with_new_line=False) for uuid in uuids
+        analyzer_utils.format_uuid(uuid, with_new_line=False): uuid
+        for uuid in uuids
+        if uuid
     }
-    return "\n".join(
-        line
-        for line in sql_query.split("\n")
-        if line not in comment_placeholders and line != ""
-    )
+    if not comment_placeholders:
+        return [(sql_query, None)]
+    pieces = []
+    last_end = 0
+    prev_char = ""
+    # Scan candidate comment lines once instead of trying every child UUID.
+    # Leave the trailing newline for the next candidate: an unknown comment must
+    # not consume the leading newline of an adjacent known marker.
+    pattern = re.compile(r"(?:^|\n)(-- [^\n]*)(?=\n|$)")
+    for match in pattern.finditer(sql_query):
+        child_uuid = comment_placeholders.get(match.group(1))
+        if child_uuid is None or match.start() < last_end:
+            continue
+        # Consume the same newline envelope that format_uuid adds, but only for
+        # known markers. Adjacent generated envelopes have two newlines.
+        end = match.end() + (match.end() < len(sql_query))
+        text = sql_query[last_end : match.start()]
+        prev_char = text[-1:] or prev_char
+        next_char = sql_query[end : end + 1]
+        # Remove the comment with the new lines that format_uuid added; keep a new
+        # line only if the comment separates two parts of the query on one line.
+        if prev_char not in ("", "\n") and next_char not in ("", "\n"):
+            text += "\n"
+            prev_char = "\n"
+        pieces.append((text, child_uuid))
+        last_end = end
+    pieces.append((sql_query[last_end:], None))
+    return pieces
+
+
+def remove_comments(sql_query: str, uuids: List[str]) -> str:
+    """Removes comments associated with child uuids in a query"""
+    return "".join(text for text, _ in _split_uuid_comments(sql_query, uuids))
 
 
 def _validate_iceberg_named_version_ref(
@@ -2172,6 +2218,65 @@ class TimeTravelConfig(NamedTuple):
     version_tag: Optional[str] = None
     version_ref: Optional[str] = None
     branch: Optional[str] = None
+    changes: Optional[str] = None  # 'DEFAULT' or 'APPEND_ONLY'
+    end_statement: Optional[str] = None
+    end_offset: Optional[int] = None
+    end_timestamp: Optional[str] = None
+    end_timestamp_type: Optional[str] = None
+
+    @staticmethod
+    def _normalize_end_offset(end_offset: Optional[Union[int, str]]) -> Optional[int]:
+        """Returns ``end_offset`` as an int, accepting integer strings."""
+        if end_offset is None:
+            return None
+        if isinstance(end_offset, numbers.Integral) and not isinstance(
+            end_offset, bool
+        ):
+            normalized = int(end_offset)
+        elif isinstance(end_offset, str) and re.fullmatch(
+            r"[-+]?[0-9]+", end_offset.strip()
+        ):
+            normalized = int(end_offset.strip())
+        else:
+            raise ValueError(
+                f"'end_offset' must be an integer number of seconds, got {end_offset!r}."
+            )
+        if normalized > 0:
+            raise ValueError(
+                "'end_offset' must be zero or a negative number of seconds in the "
+                f"past, got {normalized}."
+            )
+        return normalized
+
+    @staticmethod
+    def _normalize_timestamp(
+        timestamp: Optional[Union[str, datetime.datetime]],
+        timestamp_type: Optional[Union[str, "TimestampTimeZone"]],
+        type_param_name: str,
+    ) -> Tuple[Optional[str], Optional[str]]:
+        """Returns the normalized ``(timestamp, timestamp_type)`` pair."""
+        normalized_timestamp = None
+        if timestamp is not None:
+            normalized_timestamp = str(timestamp).strip()
+            if isinstance(timestamp, datetime.datetime):
+                if timestamp.tzinfo is not None and timestamp_type is None:
+                    timestamp_type = "TZ"
+
+        if timestamp_type is not None:
+            if hasattr(timestamp_type, "value"):
+                timestamp_type = (
+                    timestamp_type.value.upper()
+                    if timestamp_type.value != "default"
+                    else "NTZ"
+                )
+            else:
+                timestamp_type = timestamp_type.upper()
+
+            if timestamp_type not in ["NTZ", "LTZ", "TZ"]:
+                raise ValueError(
+                    f"'{type_param_name}' value {timestamp_type} must be None or one of 'NTZ', 'LTZ', or 'TZ'."
+                )
+        return normalized_timestamp, timestamp_type
 
     @staticmethod
     def validate_and_normalize_params(
@@ -2185,6 +2290,11 @@ class TimeTravelConfig(NamedTuple):
         version_tag: Optional[str] = None,
         version_ref: Optional[str] = None,
         branch: Optional[str] = None,
+        changes: Optional[Literal["default", "append_only"]] = None,
+        end_statement: Optional[str] = None,
+        end_offset: Optional[int] = None,
+        end_timestamp: Optional[Union[str, datetime.datetime]] = None,
+        end_timestamp_type: Optional[Union[str, "TimestampTimeZone"]] = None,
     ) -> Optional["TimeTravelConfig"]:
         """
         Validates and normalizes time travel parameters.
@@ -2200,6 +2310,13 @@ class TimeTravelConfig(NamedTuple):
         This behavior preserves timezone information for datetime objects, provides sensible defaults
         for naive datetime objects, and lets Snowflake handle string timestamp formats natively unless
         explicit casting is requested.
+
+        ``end_timestamp``/``end_timestamp_type`` are normalized the same way.
+
+        ``changes`` ('default' or 'append_only', case-insensitive) adds a CHANGES clause
+        and requires a time travel mode with exactly one of ``statement``, ``offset``,
+        ``timestamp`` or ``stream``; the Iceberg selectors are rejected. The ``end_*``
+        arguments add an END clause, require ``changes`` and are mutually exclusive.
 
         Returns:
             TimeTravelConfig if time travel is specified, None otherwise.
@@ -2233,8 +2350,48 @@ class TimeTravelConfig(NamedTuple):
             )
         )
 
+        if changes is not None:
+            if not isinstance(changes, str) or changes.upper() not in (
+                "DEFAULT",
+                "APPEND_ONLY",
+            ):
+                raise ValueError(
+                    f"Invalid 'changes' value: {changes!r}. Must be 'default' or 'append_only'."
+                )
+            changes = changes.upper()
+            if any(
+                arg is not None for arg in (version, version_tag, version_ref, branch)
+            ):
+                raise ValueError(
+                    "'changes' cannot be used with 'version', 'version_tag', "
+                    "'version_ref' or 'branch'. It requires exactly one of "
+                    "'statement', 'offset', 'timestamp' or 'stream'."
+                )
+
+        end_arg_count = sum(
+            arg is not None for arg in (end_statement, end_offset, end_timestamp)
+        )
+        if end_arg_count > 1:
+            raise ValueError(
+                "At most one of 'end_statement', 'end_offset', or 'end_timestamp' "
+                "may be provided."
+            )
+        if end_arg_count == 1 and changes is None:
+            raise ValueError(
+                "'end_statement', 'end_offset' and 'end_timestamp' can only be used "
+                "together with 'changes'."
+            )
+        if end_timestamp_type is not None and end_timestamp is None:
+            raise ValueError("'end_timestamp_type' requires 'end_timestamp'.")
+        end_offset = TimeTravelConfig._normalize_end_offset(end_offset)
+
         # Validate mode
         if time_travel_mode is None:
+            if changes is not None:
+                raise ValueError(
+                    "'changes' requires time travel mode 'at' or 'before' with exactly "
+                    "one of 'statement', 'offset', 'timestamp' or 'stream'."
+                )
             if time_travel_arg_count == 0:
                 return None
             else:
@@ -2279,6 +2436,11 @@ class TimeTravelConfig(NamedTuple):
                 )
 
         # Validate exactly one parameter is provided
+        if time_travel_arg_count != 1 and changes is not None:
+            raise ValueError(
+                "'changes' requires time travel mode 'at' or 'before' with exactly "
+                "one of 'statement', 'offset', 'timestamp' or 'stream'."
+            )
         if time_travel_arg_count != 1:
             raise ValueError(
                 "Exactly one of 'statement', 'offset', 'timestamp', 'stream', "
@@ -2286,29 +2448,15 @@ class TimeTravelConfig(NamedTuple):
                 "provided."
             )
 
-        # Normalize timestamp
-        normalized_timestamp = None
-        if timestamp is not None:
-            normalized_timestamp = str(timestamp).strip()
-            if isinstance(timestamp, datetime.datetime):
-                if timestamp.tzinfo is not None and timestamp_type is None:
-                    timestamp_type = "TZ"
-
-        # Normalize timestamp_type
-        if timestamp_type is not None:
-            if hasattr(timestamp_type, "value"):
-                timestamp_type = (
-                    timestamp_type.value.upper()
-                    if timestamp_type.value != "default"
-                    else "NTZ"
-                )
-            else:
-                timestamp_type = timestamp_type.upper()
-
-            if timestamp_type not in ["NTZ", "LTZ", "TZ"]:
-                raise ValueError(
-                    f"'timestamp_type' value {timestamp_type} must be None or one of 'NTZ', 'LTZ', or 'TZ'."
-                )
+        normalized_timestamp, timestamp_type = TimeTravelConfig._normalize_timestamp(
+            timestamp, timestamp_type, "timestamp_type"
+        )
+        (
+            normalized_end_timestamp,
+            end_timestamp_type,
+        ) = TimeTravelConfig._normalize_timestamp(
+            end_timestamp, end_timestamp_type, "end_timestamp_type"
+        )
 
         return TimeTravelConfig(
             time_travel_mode=time_travel_mode,
@@ -2321,6 +2469,11 @@ class TimeTravelConfig(NamedTuple):
             version_tag=version_tag,
             version_ref=version_ref,
             branch=branch,
+            changes=changes,
+            end_statement=end_statement,
+            end_offset=end_offset,
+            end_timestamp=normalized_end_timestamp,
+            end_timestamp_type=end_timestamp_type,
         )
 
     def generate_sql_clause(self) -> str:
@@ -2330,6 +2483,8 @@ class TimeTravelConfig(NamedTuple):
             config: Time travel configuration.
         Returns:
             SQL clause like " AT (TIMESTAMP => TO_TIMESTAMP_NTZ('...'))",
+            " CHANGES (INFORMATION => DEFAULT) AT (STATEMENT => '...') END (OFFSET => -1)"
+            for change-tracking reads,
             " AT (VERSION => 1234567890)" for Iceberg snapshot id time travel,
             or " AT (VERSION_REF => 'audit-branch')" for Iceberg tag/branch
             time travel.
@@ -2353,7 +2508,22 @@ class TimeTravelConfig(NamedTuple):
         """
         from snowflake.snowpark._internal.analyzer.datatype_mapper import str_to_sql
 
-        clause = f" {self.time_travel_mode.upper()} "
+        def timestamp_to_sql(timestamp: str, timestamp_type: Optional[str]) -> str:
+            if timestamp_type is None:
+                return str_to_sql(timestamp)
+            func_name = {
+                "NTZ": "TO_TIMESTAMP_NTZ",
+                "LTZ": "TO_TIMESTAMP_LTZ",
+                "TZ": "TO_TIMESTAMP_TZ",
+            }.get(timestamp_type.upper(), "TO_TIMESTAMP")
+            return f"{func_name}({str_to_sql(timestamp)})"
+
+        clause = (
+            f" CHANGES (INFORMATION => {self.changes})"
+            if self.changes is not None
+            else ""
+        )
+        clause += f" {self.time_travel_mode.upper()} "
 
         if self.statement is not None:
             clause += f"(STATEMENT => {str_to_sql(self.statement)})"
@@ -2370,19 +2540,14 @@ class TimeTravelConfig(NamedTuple):
         elif self.version_tag is not None:
             clause += f"(VERSION_REF => {str_to_sql(self.version_tag)})"
         elif self.timestamp is not None:
-            if self.timestamp_type is not None:
-                timestamp_type = self.timestamp_type.upper()
-                if timestamp_type == "NTZ":
-                    func_name = "TO_TIMESTAMP_NTZ"
-                elif timestamp_type == "LTZ":
-                    func_name = "TO_TIMESTAMP_LTZ"
-                elif timestamp_type == "TZ":
-                    func_name = "TO_TIMESTAMP_TZ"
-                else:
-                    func_name = "TO_TIMESTAMP"
-                clause += f"(TIMESTAMP => {func_name}({str_to_sql(self.timestamp)}))"
-            else:
-                clause += f"(TIMESTAMP => {str_to_sql(self.timestamp)})"
+            clause += f"(TIMESTAMP => {timestamp_to_sql(self.timestamp, self.timestamp_type)})"
+
+        if self.end_statement is not None:
+            clause += f" END (STATEMENT => {str_to_sql(self.end_statement)})"
+        elif self.end_offset is not None:
+            clause += f" END (OFFSET => {self.end_offset})"
+        elif self.end_timestamp is not None:
+            clause += f" END (TIMESTAMP => {timestamp_to_sql(self.end_timestamp, self.end_timestamp_type)})"
 
         return clause
 
@@ -2503,38 +2668,40 @@ def get_line_numbers(
         - (3, 3, "parent-uuid")
         - (4, 4, "child-uuid-2")
 
-        To do so, we split the commented_sql_query into lines and check for comments associated with child uuids. We find all
+        To do so, we locate the comments associated with child uuids and count lines on the sql with them removed. We find all
         intervals associated with child uuids and associate the remaining lines with the parent uuid.
     """
     from snowflake.snowpark._internal.analyzer.snowflake_plan import QueryLineInterval
-    from snowflake.snowpark._internal.analyzer import analyzer_utils
 
-    sql_lines = commented_sql_query.split("\n")
-    comment_placeholders = {
-        analyzer_utils.format_uuid(uuid, with_new_line=False): uuid
-        for uuid in child_uuids
-    }
-
+    # Line numbers are counted on the sql with the comments removed, the same way
+    # the server counts them (every new line, including those inside literals).
     idx = 0
+    ends_with_new_line = False
     child_intervals = []
     child_start = -1
     found_start = False
     current_child_uuid = None
 
-    for line in sql_lines:
-        if line in comment_placeholders:
-            if found_start and current_child_uuid:
-                child_intervals.append(
-                    QueryLineInterval(child_start, idx - 1, current_child_uuid)
+    for text, child_uuid in _split_uuid_comments(commented_sql_query, child_uuids):
+        idx += text.count("\n")
+        if text:
+            ends_with_new_line = text.endswith("\n")
+        if child_uuid is None:
+            break
+        if found_start and current_child_uuid:
+            child_end = idx - 1 if ends_with_new_line else idx
+            child_intervals.append(
+                QueryLineInterval(
+                    child_start, max(child_start, child_end), current_child_uuid
                 )
-                found_start = False
-                current_child_uuid = None
-            elif not found_start:
-                found_start = True
-                child_start = idx
-                current_child_uuid = comment_placeholders[line]
-        elif line != "":
-            idx += 1
+            )
+            found_start = False
+            current_child_uuid = None
+        elif not found_start:
+            found_start = True
+            child_start = idx
+            current_child_uuid = child_uuid
+    idx += 1
 
     current_pos = 0
     new_intervals = []
@@ -2676,21 +2843,23 @@ def get_plan_from_line_numbers(
         return -1
 
     # traverse the plan tree to find the plan that contains the line number
-    stack = [(plan_node, line_number, None, None)]
+    stack = [(plan_node, line_number, None)]
     while stack:
-        node, line_number, df_ast_ids, df_trace_nodes = stack.pop()
+        node, line_number, df_trace_nodes = stack.pop()
         if isinstance(node, Selectable):
             node = node.get_snowflake_plan(skip_schema_query=False)
-        if node.df_ast_ids is not None:
-            df_ast_ids = node.df_ast_ids
         if node.df_trace_nodes:
             df_trace_nodes = node.df_trace_nodes
         query_line_intervals = node.queries[-1].query_line_intervals
         idx = find_interval_containing_line(query_line_intervals, line_number)
         if idx >= 0:
             uuid = query_line_intervals[idx].uuid
-            if node.uuid == uuid:
-                node.df_ast_ids = df_ast_ids
+            # When the plan compiler regenerates a plan from its source selectable, the plan
+            # takes the queries of the selectable, so its own lines carry the selectable's uuid.
+            source_plan = getattr(node, "source_plan", None)
+            if node.uuid == uuid or (
+                isinstance(source_plan, Selectable) and source_plan.uuid == uuid
+            ):
                 node.df_trace_nodes = df_trace_nodes
                 return node
             else:
@@ -2700,7 +2869,6 @@ def get_plan_from_line_numbers(
                             (
                                 child,
                                 line_number - query_line_intervals[idx].start,
-                                df_ast_ids,
                                 df_trace_nodes,
                             )
                         )
@@ -2713,6 +2881,56 @@ def get_plan_from_line_numbers(
     raise ValueError(f"Line number {line_number} does not fall within any interval")
 
 
+def get_plan_from_pre_query_line_number(
+    plan_node: Union["SnowflakePlan", "Selectable"],
+    query: "Query",
+    line_number: int,
+) -> Optional["SnowflakePlan"]:
+    """
+    Like get_plan_from_line_numbers, but for a line of ``query``, a query that runs before
+    the last query of ``plan_node`` (e.g. the statement of ``session.sql(<non-select>)``
+    or the temp table creation of a large local relation). The plan node that owns the
+    line can be anywhere below ``plan_node``, so we search the whole tree for it. The
+    returned plan inherits the df trace nodes of its closest ancestor if it has none.
+    Returns None if the line or its owner is not found, e.g. for a query generated by
+    large query breakdown, which is not owned by a node of the original plan.
+    """
+    from snowflake.snowpark._internal.analyzer.select_statement import Selectable
+
+    uuid = next(
+        (
+            interval.uuid
+            for interval in query.query_line_intervals
+            if interval.start <= line_number <= interval.end
+        ),
+        None,
+    )
+    if uuid is None:
+        return None
+    stack = [(plan_node, None)]
+    visited = set()
+    while stack:
+        node, df_trace_nodes = stack.pop()
+        if id(node) in visited:
+            continue
+        visited.add(id(node))
+        if node.df_trace_nodes:
+            df_trace_nodes = node.df_trace_nodes
+        # A selectable wrapping a snowflake plan (e.g. a large local relation) owns the
+        # queries of that plan, which have the uuid of the wrapped plan.
+        wrapped_plan = getattr(node, "_snowflake_plan", None)
+        if node.uuid == uuid or (
+            wrapped_plan is not None and wrapped_plan.uuid == uuid
+        ):
+            if isinstance(node, Selectable):
+                node = node.get_snowflake_plan(skip_schema_query=False)
+            if not node.df_trace_nodes:
+                node.df_trace_nodes = df_trace_nodes
+            return node
+        stack.extend((child, df_trace_nodes) for child in node.children_plan_nodes)
+    return None
+
+
 @contextlib.contextmanager
 def measure_time() -> Callable[[], float]:
     """
@@ -2721,3 +2939,32 @@ def measure_time() -> Callable[[], float]:
     start_time = end_time = perf_counter()
     yield lambda: end_time - start_time
     end_time = perf_counter()
+
+
+def validate_sample_seed(seed: Optional[Any]) -> Optional[int]:
+    """Returns ``seed`` as an ``int`` (or ``None`` if unset) after checking that Snowflake accepts it.
+
+    The seed is embedded into the SAMPLE clause of the generated SQL, so it must be an
+    integer in [0, 2147483647]. Integral floats (e.g. ``1.0``) and strings of ASCII digits
+    (e.g. ``"7"``) are converted to ``int`` because they were accepted before this validation.
+    ``bool`` is rejected even though it is an ``int`` subclass.
+    """
+    if seed is None:
+        return None
+    value = None
+    if isinstance(seed, bool):
+        pass
+    elif isinstance(seed, numbers.Integral):
+        value = int(seed)
+    elif isinstance(seed, numbers.Real):
+        if float(seed).is_integer():
+            value = int(seed)
+    elif isinstance(seed, str):
+        stripped = seed.strip()
+        if stripped.isascii() and stripped.isdigit():
+            value = int(stripped)
+    if value is None or not 0 <= value <= 2147483647:
+        raise ValueError(
+            f"'seed' must be an integer between 0 and 2147483647, got {seed!r}."
+        )
+    return value

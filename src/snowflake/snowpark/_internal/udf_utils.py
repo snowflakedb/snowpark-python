@@ -7,7 +7,6 @@ import inspect
 import io
 import os
 import pickle
-import sys
 import typing
 import zipfile
 from copy import deepcopy
@@ -53,8 +52,10 @@ from snowflake.snowpark._internal.utils import (
     STAGE_PREFIX,
     TempObjectType,
     escape_single_quotes,
+    get_python_runtime_version,
     get_udf_upload_prefix,
     is_single_quoted,
+    module_to_requirement,
     normalize_remote_file_or_dir,
     random_name_for_temp_object,
     random_number,
@@ -638,10 +639,12 @@ def check_execute_as_arg(
 
 
 def check_python_runtime_version(runtime_version_from_requirement: Optional[str]):
-    system_version = f"{sys.version_info[0]}.{sys.version_info[1]}"
-    if (
-        runtime_version_from_requirement is not None
-        and runtime_version_from_requirement != system_version
+    system_version = get_python_runtime_version()
+    # A free-threaded build and its GIL counterpart share a bytecode format, so a function pickled on
+    # either loads on the other; only the major.minor version has to match.
+    if runtime_version_from_requirement is not None and (
+        runtime_version_from_requirement.removesuffix("t")
+        != system_version.removesuffix("t")
     ):
         raise ValueError(
             f"Cloudpickle can only be used to send objects between the exact same version of Python. "
@@ -1250,12 +1253,14 @@ def resolve_imports_and_packages(
 
     if artifact_repository != _ANACONDA_SHARED_REPOSITORY:
         # Non-conda artifact repository - skip conda-based package resolution
-        if packages is not None and not all(
-            isinstance(package, str) for package in packages
-        ):
-            raise TypeError(
-                "Non-conda artifact repository requires that all packages be passed as str."
-            )
+        if packages is not None:
+            if not all(isinstance(p, (str, ModuleType)) for p in packages):
+                raise TypeError(
+                    "Non-conda artifact repository requires that all packages be passed as str or module."
+                )
+            packages = [
+                p if isinstance(p, str) else module_to_requirement(p) for p in packages
+            ]
         if session is None:
             resolved_packages = []
             if packages is not None:
@@ -1512,7 +1517,7 @@ def create_python_udf_or_sp(
     artifact_repository: Optional[str] = None,
     resource_constraint: Optional[Dict[str, str]] = None,
 ) -> None:
-    runtime_version = runtime_version or f"{sys.version_info[0]}.{sys.version_info[1]}"
+    runtime_version = runtime_version or get_python_runtime_version()
     check_resource_constraint(resource_constraint)
 
     if replace and if_not_exists:
@@ -1631,7 +1636,7 @@ CREATE{" OR REPLACE " if replace else ""}
 {return_sql}
 LANGUAGE PYTHON {strict_as_sql}
 {mutability}
-RUNTIME_VERSION={runtime_version}
+RUNTIME_VERSION='{runtime_version}'
 {imports_in_sql}
 {artifact_repository_in_sql}
 {packages_in_sql}
@@ -1680,11 +1685,7 @@ def generate_anonymous_python_sp_sql(
     secrets: Optional[Dict[str, str]] = None,
     native_app_params: Optional[Dict[str, Any]] = None,
 ) -> str:
-    runtime_version = (
-        f"{sys.version_info[0]}.{sys.version_info[1]}"
-        if not runtime_version
-        else runtime_version
-    )
+    runtime_version = runtime_version or get_python_runtime_version()
     if isinstance(return_type, StructType):
         return_sql = f'RETURNS TABLE ({",".join(f"{field.name} {convert_sp_to_sf_type(field.datatype)}" for field in return_type.fields)})'
     else:
@@ -1745,7 +1746,7 @@ $$
 WITH {object_name} AS PROCEDURE ({sql_func_args})
 {return_sql}
 LANGUAGE PYTHON {strict_as_sql}
-RUNTIME_VERSION={runtime_version}
+RUNTIME_VERSION='{runtime_version}'
 {imports_in_sql}
 {packages_in_sql}
 {external_access_integrations_in_sql}

@@ -8,7 +8,9 @@ from collections import defaultdict
 from enum import Enum
 from functools import cached_property
 from typing import Optional, Union, List, TYPE_CHECKING
+from urllib.parse import unquote_plus
 
+from snowflake.snowpark._internal.analyzer.datatype_mapper import str_to_sql
 from snowflake.snowpark._internal.data_source import DataSourcePartitioner
 from snowflake.snowpark._internal.data_source.drivers import BaseDriver
 from snowflake.snowpark._internal.utils import (
@@ -135,6 +137,252 @@ JDBC_TYPE_TO_SNOWFLAKE_TYPE = {
 
 PARTITION_TABLE_COLUMN_NAME = "partition"
 
+# Exact credential option names, not substrings of arbitrary option values.
+_JDBC_SECRET_KEYS = {
+    "user",
+    "username",
+    "password",
+    "pwd",
+    "token",
+    "accesskey",
+    "secret",
+    "apikey",
+    "sslpassword",
+    "password1",
+    "password2",
+    "password3",
+    "certkeystorepass",
+    "clientcertificatekeystorepassword",
+    "trustcertificatekeystorepassword",
+    "accesstoken",
+    "truststorepassword",
+    "keystoresecret",
+    "clientkeypassword",
+    "keyvaultproviderclientkey",
+    "aadsecureprincipalsecret",
+    "oracle.jdbc.password",
+    "oracle.jdbc.user",
+    "oracle.jdbc.accesstoken",
+    "newpassword",
+    "oracle.jdbc.newpassword",
+    "clientsecret",
+    "oracle.jdbc.clientsecret",
+    "clientcertificatepassword",
+    "oracle.jdbc.clientcertificatepassword",
+    "oracle.net.wallet_password",
+    "websocketpassword",
+    "oracle.net.websocketpassword",
+    "javax.net.ssl.keystorepassword",
+    "javax.net.ssl.truststorepassword",
+    "oracle.net.ldap.ssl.keystorepassword",
+    "oracle.net.ldap.ssl.truststorepassword",
+    "oracle.net.ldap.ssl.walletpassword",
+    "oracle.net.ldap.security.credentials",
+    "oracle.jdbc.ons.walletpassword",
+}
+_JDBC_URL_ERROR = "Unsupported or malformed JDBC URL; use a supported connection URL and the secret for credentials"
+
+
+def _java_string_literal(value: str) -> str:
+    # Octal escapes avoid both Java's pre-lexing Unicode escapes and the SQL $$
+    # delimiter. In particular, a literal backslash-u must stay literal at runtime.
+    escapes = {
+        "\\": r"\\",
+        '"': r"\"",
+        "\n": r"\n",
+        "\r": r"\r",
+        "\t": r"\t",
+        "$": r"\044",
+    }
+    return (
+        '"'
+        + "".join(
+            escapes.get(char, f"\\{ord(char):03o}" if ord(char) < 32 else char)
+            for char in value
+        )
+        + '"'
+    )
+
+
+def _validate_jdbc_percent_encoding(value: str) -> None:
+    if re.search(r"%(?![0-9a-fA-F]{2})", value):
+        raise ValueError(_JDBC_URL_ERROR)
+
+
+def _jdbc_option_name(key: str) -> str:
+    _validate_jdbc_percent_encoding(key)
+    # MySQL decodes names. Apply that conservative interpretation to properties
+    # and other drivers too, without changing the retained spelling or values.
+    name = unquote_plus(key).strip().lower()
+    if not re.fullmatch(r"[a-z][a-z0-9_.$-]*", name):
+        raise ValueError("Unsupported JDBC option name; use the secret for credentials")
+    return name
+
+
+def _strip_jdbc_query_credentials(url: str) -> str:
+    base, separator, query = url.partition("?")
+    if not separator:
+        return url
+    retained = []
+    for option in query.split("&"):
+        if not option:
+            continue
+        key, equals, _ = option.partition("=")
+        if not equals:
+            # PostgreSQL alone accepts the exact bare ssl flag. Other bare
+            # names could be malformed credential tails and must still reject.
+            if url.startswith("jdbc:postgresql://") and option == "ssl":
+                retained.append(option)
+                continue
+            raise ValueError(_JDBC_URL_ERROR)
+        if _jdbc_option_name(key) not in _JDBC_SECRET_KEYS:
+            retained.append(option)
+    return base + ("?" + "&".join(retained) if retained else "")
+
+
+def _strip_network_jdbc_credentials(url: str, prefix: str) -> str:
+    base, separator, query = url.partition("?")
+    authority, slash, path = base[len(prefix) :].partition("/")
+    # Host-specific MySQL properties and userinfo on individual hosts need a
+    # different grammar. Reject rather than dropping hosts or partial passwords.
+    if any(char in authority for char in "()=;\\\"'") or any(
+        char in path for char in "@;="
+    ):
+        raise ValueError(_JDBC_URL_ERROR)
+    if "@" in authority:
+        if authority.count("@") != 1 or "," in authority:
+            raise ValueError(_JDBC_URL_ERROR)
+        userinfo, authority = authority.split("@")
+        if not userinfo or any(char in userinfo for char in "[]"):
+            raise ValueError(_JDBC_URL_ERROR)
+    # Simple comma-separated hosts and bracketed IPv6 are supported. Encoded
+    # authority syntax is deliberately not decoded into a different host grammar.
+    host = r"(?:\[[0-9a-fA-F:.%]+\]|[a-zA-Z0-9_.-]+)(?::[0-9]+)?"
+    if not re.fullmatch(host + r"(?:," + host + r")*", authority):
+        raise ValueError(_JDBC_URL_ERROR)
+    clean = prefix + authority + slash + path
+    return _strip_jdbc_query_credentials(
+        clean + (separator + query if separator else "")
+    )
+
+
+def _strip_sqlserver_credentials(url: str) -> str:
+    # SQL Server braces quote semicolons; doubled closing braces are literal.
+    prefix, _, properties = url.partition(";")
+    if not re.fullmatch(r"jdbc:sqlserver://[a-zA-Z0-9_.:\[\]\\-]*", prefix):
+        raise ValueError(_JDBC_URL_ERROR)
+    retained = []
+    position = 0
+    while position < len(properties):
+        if properties[position] == ";":
+            position += 1
+            continue
+        start = position
+        match = re.match(r"([^;=]+)=\s*", properties[position:])
+        if match is None:
+            raise ValueError(_JDBC_URL_ERROR)
+        key = _jdbc_option_name(match.group(1))
+        position += match.end()
+        if position < len(properties) and properties[position] == "{":
+            position += 1
+            while position < len(properties):
+                if properties[position] == "}":
+                    if properties[position : position + 2] == "}}":
+                        position += 2
+                        continue
+                    position += 1
+                    break
+                position += 1
+            else:
+                raise ValueError(_JDBC_URL_ERROR)
+            while position < len(properties) and properties[position].isspace():
+                position += 1
+            if position < len(properties) and properties[position] != ";":
+                raise ValueError(_JDBC_URL_ERROR)
+        else:
+            end = properties.find(";", position)
+            position = len(properties) if end < 0 else end
+            if any(char in properties[match.end() + start : position] for char in "{}"):
+                raise ValueError(_JDBC_URL_ERROR)
+        if key not in _JDBC_SECRET_KEYS:
+            retained.append(properties[start:position])
+        position += 1
+    return ";".join([prefix, *retained])
+
+
+def _validate_oracle_descriptor(descriptor: str) -> None:
+    # Validate nested (KEY=value) / (KEY=(...)(...)) nodes without interpreting
+    # arbitrary descriptor text as a URL. Credential nodes are not supported.
+    position = 0
+    depth = 0
+    while position < len(descriptor):
+        if descriptor[position].isspace():
+            position += 1
+        elif descriptor[position] == "(":
+            match = re.match(
+                r"\(\s*([a-zA-Z][a-zA-Z0-9_.]*)\s*=\s*", descriptor[position:]
+            )
+            if match is None or _jdbc_option_name(match.group(1)) in _JDBC_SECRET_KEYS:
+                raise ValueError(_JDBC_URL_ERROR)
+            depth += 1
+            position += match.end()
+            if position < len(descriptor) and descriptor[position] == '"':
+                # A quoted leaf (for example SSL_SERVER_CERT_DN) may contain
+                # parentheses and equals signs, but is never another option.
+                position += 1
+                while position < len(descriptor):
+                    if descriptor[position] == '"':
+                        position += 1
+                        break
+                    if descriptor[position] == "\\":
+                        raise ValueError(_JDBC_URL_ERROR)
+                    position += 1
+                else:
+                    raise ValueError(_JDBC_URL_ERROR)
+                while position < len(descriptor) and descriptor[position].isspace():
+                    position += 1
+                if position >= len(descriptor) or descriptor[position] != ")":
+                    raise ValueError(_JDBC_URL_ERROR)
+            elif position < len(descriptor) and descriptor[position] != "(":
+                end = descriptor.find(")", position)
+                if end < 0 or any(
+                    char in descriptor[position:end] for char in "(=\"'@?\\"
+                ):
+                    raise ValueError(_JDBC_URL_ERROR)
+                position = end
+        elif descriptor[position] == ")" and depth:
+            depth -= 1
+            position += 1
+            if depth == 0 and descriptor[position:].strip():
+                raise ValueError(_JDBC_URL_ERROR)
+        else:
+            raise ValueError(_JDBC_URL_ERROR)
+    if depth:
+        raise ValueError(_JDBC_URL_ERROR)
+
+
+def _strip_oracle_credentials(url: str) -> str:
+    prefix = "jdbc:oracle:thin:"
+    # A descriptor is a separate grammar, not an Easy Connect query string.
+    if url.startswith(prefix + "@("):
+        _validate_oracle_descriptor(url[len(prefix) + 1 :])
+        return url
+    # Quoted authentication and Easy Connect query values can contain delimiters.
+    # Reject them whole until their full grammar is supported, never split them.
+    if any(char in url for char in "\"'\\"):
+        raise ValueError(_JDBC_URL_ERROR)
+    base, separator, query = url[len(prefix) :].partition("?")
+    if base.count("@") != 1:
+        raise ValueError(_JDBC_URL_ERROR)
+    credentials, target = base.split("@")
+    if credentials and not re.fullmatch(r"[^\s/@:]+/[^\s/@]+", credentials):
+        raise ValueError(_JDBC_URL_ERROR)
+    if target.startswith("("):
+        _validate_oracle_descriptor(target)
+    elif not re.fullmatch(r"(?://)?[a-zA-Z0-9_.:\[\]-]+(?:/[a-zA-Z0-9_.:-]+)?", target):
+        raise ValueError(_JDBC_URL_ERROR)
+    return _strip_jdbc_query_credentials(prefix + "@" + target + separator + query)
+
 
 class JDBC:
     def __init__(
@@ -167,7 +415,7 @@ class JDBC:
 
         self.external_access_integration = external_access_integration
         self.imports = imports
-        self.packages = packages
+        self.packages = list(packages) if packages is not None else None
         self.java_version = java_version
         self.secret = secret
         self.properties = copy.deepcopy(properties)
@@ -189,10 +437,10 @@ class JDBC:
             if self.imports is not None
             else ""
         )
-        if (
-            self.packages is not None
-            and "com.snowflake:snowpark:latest" not in self.packages
-            and "com.snowflake:snowpark" not in self.packages
+        if self.packages is not None and not any(
+            pack == "com.snowflake:snowpark"
+            or pack.startswith("com.snowflake:snowpark:")
+            for pack in self.packages
         ):
             self.packages.append("com.snowflake:snowpark:latest")
         self.packages_sql = (
@@ -249,7 +497,8 @@ class JDBC:
                     try {{
                         {self.generate_create_connection()}
                     }} catch (Exception e) {{
-                        throw new RuntimeException("Failed to create JDBC connection: " + e.getMessage());
+                        // Driver messages and causes can contain credentials.
+                        throw new RuntimeException("Failed to create JDBC connection");
                     }}
                 }}
                 public static Class<?> getOutputClass() {{
@@ -263,6 +512,10 @@ class JDBC:
                 public Stream<OutputRow> process(String query) {{
                     try {{
                         Statement stmt = this.conn.createStatement();
+                        // Same timeout and session setup as the read UDTF, so inference
+                        // resolves names and settings the way the read will.
+                        stmt.setQueryTimeout({str(self.query_timeout)});
+                        {self.generate_session_init_statement()}
                         ResultSet rs = stmt.executeQuery(query);
                         ResultSetMetaData meta = rs.getMetaData();
                         int columnCount = meta.getColumnCount();
@@ -289,13 +542,13 @@ class JDBC:
                                     this.conn.close();
                                     return null;
                                 }}
-                            }} catch (SQLException e) {{
-                                throw new RuntimeException("Ingestion error: " + e.getMessage(), e);
+                            }} catch (Exception e) {{
+                                throw new RuntimeException("Ingestion error: JDBC schema metadata failed");
                             }}
                         }}).takeWhile(Objects::nonNull);
                         return resultStream;
                     }} catch (Exception e) {{
-                        throw new RuntimeException("Ingestion error: " + e.getMessage(), e);
+                        throw new RuntimeException("Ingestion error: JDBC schema inference failed");
                     }}
 
                 }}
@@ -311,8 +564,10 @@ class JDBC:
         self.session.sql(
             infer_schema_udtf_registration, _emit_ast=self._emit_ast
         ).collect()
+        # The inference query is passed as a SQL string literal, so it must be escaped:
+        # otherwise quotes, backslashes or newlines in a user `query` break or alter it.
         self.raw_schema = self.session.sql(
-            f"SELECT * FROM TABLE({infer_schema_udtf_name}('{self.infer_schema_sql()}'))",
+            f"SELECT * FROM TABLE({infer_schema_udtf_name}({str_to_sql(self.infer_schema_sql())}))",
             _emit_ast=self._emit_ast,
         ).collect()
 
@@ -362,8 +617,14 @@ class JDBC:
 
     def read(self, partition_table: str) -> "DataFrame":
         jdbc_ingestion_name = random_name_for_temp_object(TempObjectType.FUNCTION)
+        # Source column names can be anything (spaces, quotes, unicode, SQL or Java
+        # keywords, names differing only by case), so the UDTF returns positional
+        # columns C0..CN and the real names are restored by alias afterwards.
         udtf_table_return_type = ", ".join(
-            [f"{field.name} VARCHAR" for field in self.schema.fields]
+            [
+                f"{self._udtf_column_name(i)} VARCHAR"
+                for i in range(len(self.schema.fields))
+            ]
         )
 
         jdbc_udtf_registration = f"""
@@ -396,13 +657,48 @@ class JDBC:
             }}
 
             public class DataLoader{{
-            private final Connection conn;
+            // Snowflake may call process() several times on one handler instance (one call
+            // per partition row it routes here), so the connection is shared across calls,
+            // opened on first use. Each call owns its Statement and ResultSet. A failed
+            // or explicitly closed stream releases the connection only when no other
+            // stream is using it; endPartition() also cleans up abandoned streams.
+            private Connection conn;
+            private final List<AutoCloseable> openResources = new ArrayList<>();
 
             private static Connection createConnection() {{
                 try {{
                     {self.generate_create_connection()}
                 }} catch (Exception e) {{
-                    throw new RuntimeException("Failed to create JDBC connection: " + e.getMessage());
+                    // Driver messages and causes can contain credentials.
+                    throw new RuntimeException("Failed to create JDBC connection");
+                }}
+            }}
+
+            private Connection getConnection() throws SQLException {{
+                if (this.conn == null || this.conn.isClosed()) {{
+                    this.conn = createConnection();
+                }}
+                return this.conn;
+            }}
+
+            private void closeQuietly(AutoCloseable resource) {{
+                if (resource == null) {{
+                    return;
+                }}
+                try {{
+                    openResources.remove(resource);
+                    resource.close();
+                }} catch (Exception ignored) {{
+                }}
+            }}
+
+            private void closeStream(Statement stmt, ResultSet rs) {{
+                closeQuietly(rs);
+                closeQuietly(stmt);
+                // Do not invalidate another process() stream on this handler.
+                if (openResources.isEmpty()) {{
+                    closeQuietly(this.conn);
+                    this.conn = null;
                 }}
             }}
 
@@ -411,7 +707,6 @@ class JDBC:
             }}
 
             public DataLoader() {{
-                this.conn = createConnection();
             }}
 
             public Stream<OutputRow> process(String query) {{
@@ -424,12 +719,14 @@ class JDBC:
                 return Stream.generate(() -> {{
                     try {{
                         if (rsRef[0] == null) {{
-                            Statement stmt = this.conn.createStatement();
+                            Statement stmt = getConnection().createStatement();
+                            openResources.add(stmt);
+                            stmtRef[0] = stmt;
                             stmt.setQueryTimeout({str(self.query_timeout)});
                             stmt.setFetchSize({str(self.fetch_size)});
                             {self.generate_session_init_statement()}
-                            stmtRef[0] = stmt;
                             rsRef[0] = stmt.executeQuery(query);
+                            openResources.add(rsRef[0]);
                         }}
                         ResultSet rs = rsRef[0];
                         if (rs.next()) {{
@@ -437,21 +734,27 @@ class JDBC:
                             {self.create_output_row_java_code()}
                             return row;
                         }} else {{
-                            rs.close();
-                            stmtRef[0].close();
-                            this.conn.close();
+                            closeQuietly(rs);
+                            closeQuietly(stmtRef[0]);
                             return null;
                         }}
                     }} catch (Exception e) {{
+                        closeStream(stmtRef[0], rsRef[0]);
                         // Exception rather than SQLException: this block now also covers
                         // connection and statement setup, whose failures are not always
                         // SQLException.
-                        throw new RuntimeException("Ingestion error: " + e.getMessage(), e);
+                        throw new RuntimeException("Ingestion error: JDBC read failed");
                     }}
-                }}).takeWhile(Objects::nonNull);
+                }}).takeWhile(Objects::nonNull)
+                  .onClose(() -> closeStream(stmtRef[0], rsRef[0]));
             }}
 
             public Stream<OutputRow> endPartition() {{
+                for (AutoCloseable resource : new ArrayList<>(openResources)) {{
+                    closeQuietly(resource);
+                }}
+                closeQuietly(this.conn);
+                this.conn = null;
                 return Stream.empty();
             }}
         }}
@@ -459,23 +762,32 @@ class JDBC:
         ;
         """
 
+        # Cast to VARCHAR to drop any collation the partition column inherits,
+        # which would otherwise fail to match the UDTF signature.
         jdbc_udtf = f"""
-            select result.* from {partition_table}, table({jdbc_ingestion_name}({PARTITION_TABLE_COLUMN_NAME})) AS result
+            select result.* from {partition_table}, table({jdbc_ingestion_name}({PARTITION_TABLE_COLUMN_NAME}::VARCHAR)) AS result
             """
 
         self.session.sql(jdbc_udtf_registration, _emit_ast=self._emit_ast).collect()
-        return BaseDriver.to_result_snowpark_df_udtf(
-            self.session.sql(jdbc_udtf, _emit_ast=self._emit_ast),
-            self.schema,
+        res_df = self.session.sql(jdbc_udtf, _emit_ast=self._emit_ast)
+        return res_df.select(
+            [
+                res_df[self._udtf_column_name(i)].cast(field.datatype).alias(field.name)
+                for i, field in enumerate(self.schema.fields)
+            ],
             _emit_ast=self._emit_ast,
         )
+
+    @staticmethod
+    def _udtf_column_name(index: int) -> str:
+        return f"C{index}"
 
     def generate_create_connection(self):
         user_properties_overwrite = ""
         if self.properties is not None:
             user_properties_overwrite = "\n".join(
                 [
-                    f'properties.put("{key}", "{value}");'
+                    f"properties.put({_java_string_literal(key)}, {_java_string_literal(str(value))});"
                     for key, value in self.properties.items()
                 ]
             )
@@ -486,7 +798,7 @@ class JDBC:
                     properties.put("password", up.getPassword());
         """
         return f"""
-                String url = "{self.url}";
+                String url = {_java_string_literal(self.url)};
                 java.util.Properties properties = new java.util.Properties();
                 {get_secret}
                 {user_properties_overwrite}
@@ -506,18 +818,24 @@ class JDBC:
     def create_output_row_java_code(self):
         return "".join(
             [
-                f"row.{field.name} = rs.getString({i+1});\n"
-                for i, field in enumerate(self.schema.fields)
+                f"row.{self._udtf_column_name(i)} = rs.getString({i+1});\n"
+                for i in range(len(self.schema.fields))
             ]
         )
 
     def create_output_row_class(self):
         return "".join(
-            [f"public String {field.name};\n" for field in self.schema.fields]
+            [
+                f"public String {self._udtf_column_name(i)};\n"
+                for i in range(len(self.schema.fields))
+            ]
         )
 
     def to_snow_type(self) -> StructType:
         fields = []
+        # Source names that differ only by case would both normalize to the same
+        # unquoted Snowflake name, so keep their exact case by quoting them.
+        lowered_names = [row[0].lower() for row in self.raw_schema]
         for (
             field_name,
             jdbc_type,
@@ -526,6 +844,9 @@ class JDBC:
             scale,
             nullable,
         ) in self.raw_schema:
+            # JDBC metadata contains literal names, not SQL-quoted identifiers.
+            if lowered_names.count(field_name.lower()) > 1 or '"' in field_name:
+                field_name = '"' + field_name.replace('"', '""') + '"'
             try:
                 jdbc_type = JDBCType(jdbc_type)
             except Exception:
@@ -569,36 +890,57 @@ class JDBC:
         select_sql_alias = (
             f"SNOWPARK_JDBC_SELECT_SQL_ALIAS_{generate_random_alphanumeric(5)}"
         )
-        cols = [col[0] for col in self.raw_schema]
         if self.is_query:
             return f"SELECT {select_sql_alias}.* FROM ({self.table_or_query}) {select_sql_alias}"
         else:
-            return f"SELECT {', '.join(cols)} FROM {self.table_or_query}"
+            # Columns are read by position, so SELECT * avoids quoting source column
+            # names in each dialect. Inference uses the same SELECT * column order.
+            return f"SELECT * FROM {self.table_or_query}"
 
     def secret_detector(self):
-        secret_keys = {
-            "password",
-            "pwd",
-            "token",
-            "accesskey",
-            "secret",
-            "apikey",
-            "user",
-            "username",
-        }
-        if self.properties is not None:
-            for key in list(self.properties.keys()):
-                if key.lower() in secret_keys:
-                    del self.properties[key]
+        """Sanitize URL/properties before either UDTF is registered.
 
-        self.url = re.sub(
-            r"(?<=://)([^:/]+)(:[^@]+)?@", "", self.url  # Matches user[:password]@
-        )
+        Supported URL grammars are simple PostgreSQL/MySQL network URLs,
+        SQL Server semicolon properties (including braced values), and Oracle
+        thin URLs with unquoted authentication or credential-free descriptors.
+        Ambiguous/unsupported forms are rejected.
+        This does not detect or rewrite credentials in arbitrary query or
+        session-initialization SQL; callers must keep secrets out of that SQL.
+        """
+        if not isinstance(self.url, str):
+            raise ValueError("JDBC URL must be a string")
+        if self.properties is not None:
+            if not isinstance(self.properties, dict) or any(
+                not isinstance(key, str) for key in self.properties
+            ):
+                raise ValueError(
+                    "JDBC properties must be a dictionary with string keys"
+                )
+            self.properties = {
+                key: value
+                for key, value in self.properties.items()
+                if _jdbc_option_name(key) not in _JDBC_SECRET_KEYS
+            }
+        if self.url.startswith(("jdbc:postgresql://", "jdbc:mysql://")):
+            # Validate even values that will be removed. SQL Server and Oracle
+            # values use literal percent signs rather than percent encoding.
+            _validate_jdbc_percent_encoding(self.url)
+            prefix = self.url[: self.url.index("://") + 3]
+            self.url = _strip_network_jdbc_credentials(self.url, prefix)
+        elif self.url.startswith("jdbc:sqlserver://"):
+            self.url = _strip_sqlserver_credentials(self.url)
+        elif self.url.startswith("jdbc:oracle:thin:"):
+            self.url = _strip_oracle_credentials(self.url)
+        else:
+            raise ValueError(_JDBC_URL_ERROR)
 
     def generate_session_init_statement(self):
         if self.session_init_statement is not None:
             return "\n".join(
-                [f'stmt.execute("{query}");' for query in self.session_init_statement]
+                [
+                    f"stmt.execute({_java_string_literal(query)});"
+                    for query in self.session_init_statement
+                ]
             )
         else:
             return ""

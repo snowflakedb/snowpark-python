@@ -28,6 +28,14 @@ from snowflake.snowpark.functions import (
     sha2,
     typeof,
     xmlget,
+    vector_avg,
+    vector_cosine_similarity,
+    vector_l1_distance,
+    vector_max,
+    vector_min,
+    vector_normalize,
+    vector_sum,
+    vector_truncate,
 )
 from snowflake.snowpark.table_function import _create_table_function_expression
 from snowflake.snowpark.functions import (
@@ -52,6 +60,13 @@ from snowflake.snowpark._internal.analyzer.analyzer_utils import function_expres
         corr,
         covar_pop,
         covar_samp,
+        vector_avg,
+        vector_cosine_similarity,
+        vector_l1_distance,
+        vector_max,
+        vector_min,
+        vector_normalize,
+        vector_sum,
     ],
 )
 def test_funcs_negative(func):
@@ -473,3 +488,28 @@ def test_ai_extract_scores_and_config_named_arg_sql():
     assert "scale_factor" in sql
     assert sql.index("<input>") < sql.index("scores =>")
     assert sql.index("<input>") < sql.index("config =>")
+
+
+@pytest.mark.parametrize(
+    "func, args, expected_name",
+    [
+        (vector_cosine_similarity, ("a", "b"), "vector_cosine_similarity"),
+        (vector_l1_distance, ("a", "b"), "vector_l1_distance"),
+        (vector_normalize, ("a",), "vector_normalize"),
+        (vector_truncate, ("a", 2), "vector_truncate"),
+        (vector_truncate, ("a", "d"), "vector_truncate"),
+        (vector_avg, ("a",), "vector_avg"),
+        (vector_sum, ("a",), "vector_sum"),
+        (vector_min, ("a",), "vector_min"),
+        (vector_max, ("a",), "vector_max"),
+    ],
+)
+def test_vector_functions_expression(func, args, expected_name):
+    expr = func(*args)._expression
+    assert expr.name == expected_name
+    assert len(expr.children) == len(args)
+
+
+def test_vector_truncate_negative():
+    with pytest.raises(TypeError, match="'VECTOR_TRUNCATE' expected Column or str"):
+        vector_truncate(1, 2)

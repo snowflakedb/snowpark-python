@@ -17,6 +17,7 @@ from snowflake.snowpark._internal.utils import (
     get_sorted_key_for_version,
     ttl_cache,
     remove_comments,
+    _split_uuid_comments,
     get_line_numbers,
     get_plan_from_line_numbers,
     TimeTravelConfig,
@@ -357,6 +358,168 @@ WHERE col1 > 0"""
     assert len(result) == len(expected)
     for i, a in enumerate(result):
         assert repr(a) == repr(expected[i])
+
+
+@pytest.mark.parametrize(
+    "child_sql",
+    [
+        "SELECT 'a\n\nb' AS s",
+        'SELECT 1 AS "x\n\ny"',
+        "SELECT 1\n",
+        "SELECT 1 -- trailing comment",
+    ],
+    ids=["literal", "quoted_identifier", "trailing_new_line", "ending_in_comment"],
+)
+def test_remove_comments_keeps_sql_without_comments(child_sql):
+    from snowflake.snowpark._internal.analyzer.analyzer_utils import format_uuid
+
+    def generate(uuid_1, uuid_2):
+        # Exercise nested and adjacent envelopes for SQL reconstruction.
+        nested = (
+            f"SELECT * FROM (\n{format_uuid(uuid_2)}{child_sql}\n{format_uuid(uuid_2)})"
+        )
+        return (
+            f"(\n{format_uuid(uuid_1)}{nested}\n{format_uuid(uuid_1)})"
+            f"\n{format_uuid(uuid_1)}{child_sql}\n{format_uuid(uuid_1)}"
+            f"{format_uuid(uuid_2)}{child_sql}\n{format_uuid(uuid_2)}"
+        )
+
+    sql = generate(None, None)
+    commented_sql = generate("uuid-1", "uuid-2")
+    assert remove_comments(commented_sql, ["uuid-1", "uuid-2"]) == sql
+
+    # The intervals count every new line of the sql, as the server does
+    result = get_line_numbers(commented_sql, ["uuid-1", "uuid-2"], "parent-uuid")
+    assert result[-1].end == sql.count("\n")
+
+
+def test_remove_comments_single_line_sql():
+    from snowflake.snowpark._internal.analyzer.analyzer_utils import format_uuid
+
+    child_sql = "SELECT 'a\n\nb' AS s"
+    commented_sql = (
+        f"SELECT * FROM ({format_uuid('uuid-1')}{child_sql}{format_uuid('uuid-1')})"
+    )
+    # A new line is kept where a comment separates two parts of a line
+    assert (
+        remove_comments(commented_sql, ["uuid-1"]) == f"SELECT * FROM (\n{child_sql}\n)"
+    )
+    result = get_line_numbers(commented_sql, ["uuid-1"], "parent-uuid")
+    expected = [
+        QueryLineInterval(0, 0, "parent-uuid"),
+        QueryLineInterval(1, 3, "uuid-1"),
+        QueryLineInterval(4, 4, "parent-uuid"),
+    ]
+    assert [repr(a) for a in result] == [repr(e) for e in expected]
+
+
+@pytest.mark.parametrize(
+    "prefix,suffix",
+    [("", ""), ("", "\n)"), ("(\n", ""), ("(\n", "\n)")],
+    ids=["both_boundaries", "start", "end", "interior"],
+)
+@pytest.mark.parametrize("child_sql", ["SELECT 1", "SELECT 'a\n\nb'", "SELECT 1\n"])
+def test_uuid_comments_at_query_boundaries(prefix, suffix, child_sql):
+    from snowflake.snowpark._internal.analyzer.analyzer_utils import format_uuid
+
+    marker = format_uuid("uuid-1")
+    commented_sql = f"{prefix}{marker}{child_sql}{marker}{suffix}"
+    assert remove_comments(commented_sql, ["uuid-1"]) == prefix + child_sql + suffix
+    start = prefix.count("\n")
+    end = start + child_sql.count("\n") - child_sql.endswith("\n")
+    expected = []
+    if prefix:
+        expected.append(QueryLineInterval(0, start - 1, "parent"))
+    expected.append(QueryLineInterval(start, end, "uuid-1"))
+    last_line = (prefix + child_sql + suffix).count("\n")
+    if end < last_line:
+        expected.append(QueryLineInterval(end + 1, last_line, "parent"))
+    result = get_line_numbers(commented_sql, ["uuid-1"], "parent")
+    assert [repr(interval) for interval in result] == [repr(i) for i in expected]
+
+
+@pytest.mark.parametrize("separator", ["", "\n"])
+def test_adjacent_uuid_comments_preserve_empty_piece_state(separator):
+    from snowflake.snowpark._internal.analyzer.analyzer_utils import format_uuid
+
+    first, second = format_uuid("uuid-1"), format_uuid("uuid-2")
+    commented_sql = f"{first}SELECT 1{separator}{first}{second}SELECT 2{second}"
+    # The empty piece at the next child's opening marker must not reset either
+    # the previous character or the line-counting state.
+    assert _split_uuid_comments(commented_sql, ["uuid-1", "uuid-2"]) == [
+        ("", "uuid-1"),
+        ("SELECT 1" + separator, "uuid-1"),
+        ("" if separator else "\n", "uuid-2"),
+        ("SELECT 2", "uuid-2"),
+        ("", None),
+    ]
+    assert remove_comments(commented_sql, ["uuid-1", "uuid-2"]) == "SELECT 1\nSELECT 2"
+    result = get_line_numbers(commented_sql, ["uuid-1", "uuid-2"], "parent")
+    assert [repr(interval) for interval in result] == [
+        repr(QueryLineInterval(0, 0, "uuid-1")),
+        repr(QueryLineInterval(1, 1, "uuid-2")),
+    ]
+
+
+@pytest.mark.parametrize(
+    "user_sql",
+    [
+        "-- 01234567-89ab-cdef-0123-456789abcdef\n\nSELECT 1",
+        "SELECT '\n-- 01234567-89ab-cdef-0123-456789abcdef\n\n'",
+        "-- uuid-1-extra\n-- uuid-1 \n -- uuid-1\nSELECT '-- uuid-1'",
+        "-- ordinary user comment\n\nSELECT 1\n-- uuid-2",
+    ],
+)
+def test_uuid_comments_preserve_unknown_comments_and_user_text(user_sql):
+    from snowflake.snowpark._internal.analyzer.analyzer_utils import format_uuid
+
+    marker = format_uuid("uuid-1")
+    assert remove_comments(user_sql, ["uuid-1"]) == user_sql
+    commented_sql = marker + user_sql + marker
+    assert remove_comments(commented_sql, ["uuid-1"]) == user_sql
+    result = get_line_numbers(commented_sql, ["uuid-1"], "parent")
+    assert [repr(interval) for interval in result] == [
+        repr(QueryLineInterval(0, user_sql.count("\n"), "uuid-1"))
+    ]
+
+
+@pytest.mark.parametrize(
+    "commented_sql,expected",
+    [
+        ("-- unknown\n-- uuid-1\nSELECT 1", "-- unknown\nSELECT 1"),
+        ("SELECT 1\n-- uuid-1\n-- unknown", "SELECT 1\n-- unknown"),
+        ("-- unknown\n\n-- uuid-1\nSELECT 1", "-- unknown\nSELECT 1"),
+        ("SELECT 1\n-- uuid-1\n\n-- unknown", "SELECT 1\n-- unknown"),
+        ("-- uuid-1\nSELECT 1\n-- uuid-1", "SELECT 1"),
+        ("\n-- uuid-1\n\n-- uuid-1\n", ""),
+    ],
+)
+def test_uuid_comment_envelopes(commented_sql, expected):
+    assert remove_comments(commented_sql, ["uuid-1"]) == expected
+
+
+@pytest.mark.parametrize("child_uuid", ["uuid-1", "child.[1]+(test)"])
+def test_uuid_comments_match_child_ids_literally(child_uuid):
+    from snowflake.snowpark._internal.analyzer.analyzer_utils import format_uuid
+
+    marker = format_uuid(child_uuid)
+    assert remove_comments(marker + "SELECT 1" + marker, [child_uuid]) == "SELECT 1"
+
+
+def test_get_line_numbers_counts_new_lines_in_literals():
+    from snowflake.snowpark._internal.analyzer.analyzer_utils import format_uuid
+
+    commented_sql = (
+        f"SELECT * FROM (\n{format_uuid('uuid-1')}SELECT 'a\n\nb' AS s"
+        f"\n{format_uuid('uuid-1')})"
+    )
+    result = get_line_numbers(commented_sql, ["uuid-1"], "parent-uuid")
+    expected = [
+        QueryLineInterval(0, 0, "parent-uuid"),
+        QueryLineInterval(1, 3, "uuid-1"),
+        QueryLineInterval(4, 4, "parent-uuid"),
+    ]
+    assert [repr(a) for a in result] == [repr(e) for e in expected]
 
 
 def test_get_plan_from_line_numbers():
@@ -748,6 +911,228 @@ def test_validate_and_normalize_time_travel_params():
     ):
         TimeTravelConfig.validate_and_normalize_params(
             time_travel_mode="at", timestamp="2023-01-01 12:00:00", timestamp_type="UTC"
+        )
+
+
+@pytest.mark.parametrize("info", ["default", "DEFAULT", "Default"])
+def test_changes_clause_default(info):
+    config = TimeTravelConfig.validate_and_normalize_params(
+        time_travel_mode="at", statement="q1", changes=info
+    )
+    assert (
+        config.generate_sql_clause()
+        == " CHANGES (INFORMATION => DEFAULT) AT (STATEMENT => 'q1')"
+    )
+
+
+@pytest.mark.parametrize("info", ["append_only", "APPEND_ONLY", "Append_Only"])
+def test_changes_clause_append_only(info):
+    config = TimeTravelConfig.validate_and_normalize_params(
+        time_travel_mode="before", offset=-60, changes=info
+    )
+    assert (
+        config.generate_sql_clause()
+        == " CHANGES (INFORMATION => APPEND_ONLY) BEFORE (OFFSET => -60)"
+    )
+
+
+def test_changes_clause_end_variants():
+    base = {"time_travel_mode": "at", "statement": "q1", "changes": "default"}
+    prefix = " CHANGES (INFORMATION => DEFAULT) AT (STATEMENT => 'q1')"
+
+    def clause(**kwargs):
+        config = TimeTravelConfig.validate_and_normalize_params(**base, **kwargs)
+        return config.generate_sql_clause()
+
+    assert clause(end_statement="q2") == prefix + " END (STATEMENT => 'q2')"
+    assert clause(end_offset=-5) == prefix + " END (OFFSET => -5)"
+    assert (
+        clause(end_timestamp="2023-01-01 12:00:00")
+        == prefix + " END (TIMESTAMP => '2023-01-01 12:00:00')"
+    )
+    assert (
+        clause(end_timestamp="2023-01-01 12:00:00", end_timestamp_type="ltz")
+        == prefix + " END (TIMESTAMP => TO_TIMESTAMP_LTZ('2023-01-01 12:00:00'))"
+    )
+    assert (
+        clause(end_timestamp=datetime(2023, 1, 1, 12, 0, 0))
+        == prefix + " END (TIMESTAMP => '2023-01-01 12:00:00')"
+    )
+    # tz-aware datetime defaults to TZ, like `timestamp`
+    from datetime import timezone
+
+    aware = datetime(2023, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+    config = TimeTravelConfig.validate_and_normalize_params(**base, end_timestamp=aware)
+    assert config.end_timestamp_type == "TZ"
+    assert config.generate_sql_clause().startswith(
+        prefix + " END (TIMESTAMP => TO_TIMESTAMP_TZ('2023-01-01 12:00:00+00:00'))"
+    )
+    # quotes are escaped
+    assert clause(end_statement="x'); DROP TABLE t; --") == (
+        prefix + " END (STATEMENT => 'x''); DROP TABLE t; --')"
+    )
+
+
+def test_changes_validation_errors():
+    with pytest.raises(ValueError, match="Invalid 'changes' value"):
+        TimeTravelConfig.validate_and_normalize_params(
+            time_travel_mode="at", statement="q1", changes="bogus"
+        )
+    # changes requires a time travel mode with exactly one argument
+    with pytest.raises(ValueError, match="'changes' requires time travel mode"):
+        TimeTravelConfig.validate_and_normalize_params(changes="default")
+    with pytest.raises(ValueError, match="'changes' requires time travel mode"):
+        TimeTravelConfig.validate_and_normalize_params(
+            time_travel_mode="at", changes="default"
+        )
+    with pytest.raises(ValueError, match="'changes' requires time travel mode"):
+        TimeTravelConfig.validate_and_normalize_params(
+            time_travel_mode="at", statement="q1", offset=-1, changes="default"
+        )
+    # END requires changes
+    for end_kwargs in (
+        {"end_statement": "q2"},
+        {"end_offset": -1},
+        {"end_timestamp": "2023-01-01 12:00:00"},
+    ):
+        with pytest.raises(
+            ValueError, match="can only be used together with 'changes'"
+        ):
+            TimeTravelConfig.validate_and_normalize_params(
+                time_travel_mode="at", statement="q1", **end_kwargs
+            )
+    # at most one END argument
+    with pytest.raises(ValueError, match="At most one of 'end_statement'"):
+        TimeTravelConfig.validate_and_normalize_params(
+            time_travel_mode="at",
+            statement="q1",
+            changes="default",
+            end_statement="q2",
+            end_offset=-1,
+        )
+    with pytest.raises(ValueError, match="At most one of 'end_statement'"):
+        TimeTravelConfig.validate_and_normalize_params(
+            time_travel_mode="at",
+            statement="q1",
+            changes="default",
+            end_offset=-1,
+            end_timestamp="2023-01-01 12:00:00",
+        )
+    # invalid end_timestamp_type
+    with pytest.raises(ValueError, match="timestamp_type"):
+        TimeTravelConfig.validate_and_normalize_params(
+            time_travel_mode="at",
+            statement="q1",
+            changes="default",
+            end_timestamp="2023-01-01 12:00:00",
+            end_timestamp_type="UTC",
+        )
+
+
+@pytest.mark.parametrize(
+    "iceberg_kwargs",
+    [
+        {"version": 123},
+        {"version_tag": "t1"},
+        {"version_ref": "r1"},
+        {"branch": "b1"},
+        {"statement": "q1", "version": 123},
+    ],
+)
+def test_changes_rejects_iceberg_selectors(iceberg_kwargs):
+    with pytest.raises(
+        ValueError,
+        match="'changes' cannot be used with 'version', 'version_tag', "
+        "'version_ref' or 'branch'",
+    ):
+        TimeTravelConfig.validate_and_normalize_params(
+            time_travel_mode="at", changes="default", **iceberg_kwargs
+        )
+
+
+def test_changes_requires_exactly_one_start_argument_message():
+    for kwargs in ({}, {"statement": "q1", "offset": -1}):
+        with pytest.raises(
+            ValueError,
+            match="exactly one of 'statement', 'offset', 'timestamp' or 'stream'\\.$",
+        ):
+            TimeTravelConfig.validate_and_normalize_params(
+                time_travel_mode="at", changes="default", **kwargs
+            )
+
+
+def test_changes_passes_through_other_combinations():
+    # BEFORE with TIMESTAMP is left for Snowflake to validate
+    config = TimeTravelConfig.validate_and_normalize_params(
+        time_travel_mode="before",
+        timestamp="2023-01-01 12:00:00",
+        changes="append_only",
+    )
+    assert config.generate_sql_clause() == (
+        " CHANGES (INFORMATION => APPEND_ONLY) BEFORE (TIMESTAMP => '2023-01-01 12:00:00')"
+    )
+
+
+@pytest.mark.parametrize("end_offset", [-1, "-1", " -1 "])
+def test_changes_end_offset_accepted(end_offset):
+    config = TimeTravelConfig.validate_and_normalize_params(
+        time_travel_mode="at", statement="q1", changes="default", end_offset=end_offset
+    )
+    assert type(config.end_offset) is int and config.end_offset == -1
+    assert config.generate_sql_clause().endswith(" END (OFFSET => -1)")
+
+
+def test_changes_end_offset_numpy_int():
+    np = pytest.importorskip("numpy")
+    config = TimeTravelConfig.validate_and_normalize_params(
+        time_travel_mode="at",
+        statement="q1",
+        changes="default",
+        end_offset=np.int64(-1),
+    )
+    assert type(config.end_offset) is int and config.end_offset == -1
+
+
+@pytest.mark.parametrize("end_offset", [-1.7, 1.0, "abc", "1.5", "", True, False])
+def test_changes_end_offset_rejected(end_offset):
+    with pytest.raises(ValueError, match="(?i)end_offset"):
+        TimeTravelConfig.validate_and_normalize_params(
+            time_travel_mode="at",
+            statement="q1",
+            changes="default",
+            end_offset=end_offset,
+        )
+
+
+@pytest.mark.parametrize("end_offset", [0, "0"])
+def test_changes_end_offset_zero_accepted(end_offset):
+    config = TimeTravelConfig.validate_and_normalize_params(
+        time_travel_mode="at", statement="q1", changes="default", end_offset=end_offset
+    )
+    assert config.generate_sql_clause().endswith(" END (OFFSET => 0)")
+
+
+@pytest.mark.parametrize("end_offset", [5, "5", "+5"])
+def test_changes_end_offset_positive_rejected(end_offset):
+    with pytest.raises(
+        ValueError, match="'end_offset' must be zero or a negative number"
+    ):
+        TimeTravelConfig.validate_and_normalize_params(
+            time_travel_mode="at",
+            statement="q1",
+            changes="default",
+            end_offset=end_offset,
+        )
+
+
+def test_changes_end_offset_rejects_numpy_bool():
+    np = pytest.importorskip("numpy")
+    with pytest.raises(ValueError, match="(?i)end_offset"):
+        TimeTravelConfig.validate_and_normalize_params(
+            time_travel_mode="at",
+            statement="q1",
+            changes="default",
+            end_offset=np.bool_(True),
         )
 
 
@@ -1334,3 +1719,26 @@ def test_time_travel_version_ref_validation():
         TimeTravelConfig.validate_and_normalize_params(
             time_travel_mode="at", branch=123
         )
+
+
+def test_get_plan_from_line_numbers_lines_of_the_source_selectable():
+    """The plan compiler regenerates a plan from its source selectable, so the plan's own lines
+    carry the uuid of the selectable."""
+    from snowflake.snowpark._internal.analyzer.select_statement import SelectStatement
+
+    selectable = mock.Mock(spec=SelectStatement)
+    selectable.uuid = "selectable-uuid"
+    query = mock.Mock()
+    query.query_line_intervals = [QueryLineInterval(0, 3, "selectable-uuid")]
+    plan = mock.Mock(spec=SnowflakePlan)
+    plan.uuid = "plan-uuid"
+    plan.source_plan = selectable
+    plan.children_plan_nodes = []
+    plan.queries = [query]
+    plan.df_trace_nodes = ["node"]
+    assert get_plan_from_line_numbers(plan, 2) is plan
+
+    # an interval of an unknown uuid is still not attributed to the plan
+    query.query_line_intervals = [QueryLineInterval(0, 3, "unknown-uuid")]
+    with pytest.raises(ValueError):
+        get_plan_from_line_numbers(plan, 2)

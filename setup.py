@@ -67,7 +67,7 @@ DEVELOPMENT_REQUIREMENTS = [
     "wrapt",  # used for functools.wraps(...) in testing.
     "coverage",
     "sphinx==5.0.2",
-    "cachetools",  # used in UDF doctest
+    "cachetools<8",  # used in UDF doctest; 8.x cached wrappers pickle by reference and break the doctest
     "pytest-timeout",
     "pytest-xdist",
     "openpyxl",  # used in read_excel test, not a requirement for distribution
@@ -211,6 +211,7 @@ setup(
         "snowflake.snowpark._internal.data_source.dbms_dialects",
         "snowflake.snowpark._internal.data_source.drivers",
         "snowflake.snowpark._internal.proto.generated",
+        "snowflake.snowpark.mcp",
         "snowflake.snowpark.mock",
         "snowflake.snowpark.modin",
         "snowflake.snowpark.modin.config",
@@ -268,6 +269,7 @@ setup(
         "Programming Language :: Python :: 3.11",
         "Programming Language :: Python :: 3.12",
         "Programming Language :: Python :: 3.13",
+        "Programming Language :: Python :: Free Threading :: 2 - Beta",
         "Topic :: Database",
         "Topic :: Software Development",
         "Topic :: Software Development :: Libraries",

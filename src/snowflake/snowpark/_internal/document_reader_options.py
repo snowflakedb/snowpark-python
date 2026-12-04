@@ -18,9 +18,6 @@ _PARSE_MODES = frozenset({"layout", "ocr", "text", "none"})
 _ROW_BOUNDARIES = frozenset({"document", "page"})
 _MODES = frozenset({"PERMISSIVE", "FAILFAST"})
 _EXTRACTION_ENGINES = frozenset({"ai_extract", "ai_complete"})
-# parse_mode values a user can choose; "none" (do not parse) is set by the reader itself
-# whenever a schema or prompt is given.
-_USER_PARSE_MODES = _PARSE_MODES - {"none"}
 
 # JSON Schema scalar types mapped to Snowpark equivalents; "array"/"object" are omitted since AI_EXTRACT/AI_COMPLETE already return them as structured VARIANT.
 _JSON_SCHEMA_SCALAR_TYPES: Dict[str, DataType] = {
@@ -39,6 +36,16 @@ CONTENT_COLUMN = "CONTENT"
 IMAGES_COLUMN = "IMAGES"
 EXTRACTION_SCORES_COLUMN = "EXTRACTION_SCORES"
 RESPONSE_COLUMN = "RESPONSE"
+# AI_COMPLETE's token usage per document, named like the billing views
+# (CORTEX_AI_FUNCTIONS_USAGE_HISTORY's input/output); each is read from the AI_COMPLETE
+# `usage` field in TOKEN_USAGE_FIELDS.
+INPUT_TOKENS_COLUMN = "INPUT_TOKENS"
+OUTPUT_TOKENS_COLUMN = "OUTPUT_TOKENS"
+TOKEN_COLUMNS = [INPUT_TOKENS_COLUMN, OUTPUT_TOKENS_COLUMN]
+TOKEN_USAGE_FIELDS = {
+    INPUT_TOKENS_COLUMN: "prompt_tokens",
+    OUTPUT_TOKENS_COLUMN: "completion_tokens",
+}
 
 _PARSE_ERROR_COLUMN = "_DOC_PARSE_ERROR"
 _EXTRACT_ERROR_COLUMN = "_DOC_EXTRACT_ERROR"
@@ -56,6 +63,7 @@ _RESERVED_OUTPUT_COLUMNS = frozenset(
         IMAGES_COLUMN,
         EXTRACTION_SCORES_COLUMN,
         RESPONSE_COLUMN,
+        *TOKEN_COLUMNS,
         _EXTRACTION_STATUS_FIELD,
     }
 )
@@ -163,6 +171,10 @@ class DocumentReaderOptions:
     extraction_engine: str = "ai_complete"
     extraction: Optional[ExtractionSpec] = None
     prompt: Optional[str] = None
+    # The session's PYTHON_SNOWPARK_DOCUMENTS_TOKEN_USAGE switch: False reads without
+    # asking AI_COMPLETE for its usage, with no TOKEN_COLUMNS, as reads did before they
+    # were added.
+    token_usage: bool = True
 
     @property
     def parse_enabled(self) -> bool:
@@ -184,6 +196,17 @@ class DocumentReaderOptions:
     @property
     def complete_enabled(self) -> bool:
         return self.extraction is not None or self.prompt is not None
+
+    @property
+    def tokens_enabled(self) -> bool:
+        """Whether the read asks AI_COMPLETE for its token usage and returns it in
+        TOKEN_COLUMNS: an AI_COMPLETE read does unless the session's switch turns it
+        off; AI_EXTRACT reports none, and a parse-only read is billed per page."""
+        return (
+            self.token_usage
+            and self.complete_enabled
+            and self.extraction_engine == "ai_complete"
+        )
 
     @property
     def read_type(self) -> str:
@@ -218,37 +241,33 @@ class DocumentReaderOptions:
 
     @classmethod
     def from_reader_options(
-        cls, cur_options: Dict[str, Any]
+        cls, cur_options: Dict[str, Any], token_usage: Any = True
     ) -> "DocumentReaderOptions":
-        """The user options are SCHEMA, PROMPT, PARSE_MODE, ROW_BOUNDARY and
-        EXTRACT_IMAGES; any other key is ignored, because everything else is chosen by
-        the reader. PARSE_MODE, ROW_BOUNDARY and EXTRACT_IMAGES only apply to a read with
-        neither a schema nor a prompt, and EXTRACT_IMAGES needs parse_mode "layout"."""
+        """The user options are SCHEMA and PROMPT; any other key is ignored, because
+        everything else is chosen by the reader. ``token_usage`` is the session's
+        PYTHON_SNOWPARK_DOCUMENTS_TOKEN_USAGE value, an internal switch, not a user
+        option (see ``_token_usage_on``)."""
         options = cls(
             extraction=ExtractionSpec.from_response_format(
                 cls._validated_schema(cur_options.get("SCHEMA"))
             ),
             prompt=cls._validated_prompt(cur_options),
+            token_usage=cls._token_usage_on(token_usage),
         )
         # With a schema or prompt the document goes to AI_COMPLETE as a FILE: parsing
         # flattens layout (table columns, printed section numbers) that the page image keeps.
         # With neither, the parsed text is the read's only output, so parsing stays on.
         if options.complete_enabled:
             options.parse_mode = "none"
-        else:
-            options.parse_mode = cls.user_choice(
-                cur_options, "PARSE_MODE", "layout", _USER_PARSE_MODES
-            )
-            options.row_boundary = cls.user_choice(
-                cur_options, "ROW_BOUNDARY", "document", _ROW_BOUNDARIES
-            )
-            options.extract_images = cls.user_bool(cur_options, "EXTRACT_IMAGES")
-            if options.extract_images and options.parse_mode != "layout":
-                raise SnowparkClientExceptionMessages.DF_DOCUMENTS_EXTRACT_IMAGES_NEEDS_LAYOUT(
-                    options.parse_mode
-                )
         options.validate()
         return options
+
+    @staticmethod
+    def _token_usage_on(value: Any) -> bool:
+        """Whether the session's PYTHON_SNOWPARK_DOCUMENTS_TOKEN_USAGE value leaves the
+        token columns on: anything but False, or the string "false" in any case, as a
+        session parameter given in the connection config can arrive as text."""
+        return value is not False and str(value).strip().lower() != "false"
 
     @staticmethod
     def _validated_schema(value: Any) -> Any:
@@ -272,37 +291,6 @@ class DocumentReaderOptions:
                 "prompt", value, "a non-empty string"
             )
         return value
-
-    @staticmethod
-    def user_choice(
-        cur_options: Dict[str, Any], key: str, default: str, valid_values: Iterable[str]
-    ) -> str:
-        """The lower-cased value the user set for ``key``, or ``default`` when it is not
-        set; a value outside ``valid_values`` raises."""
-        if key not in cur_options:
-            return default
-        value = str(cur_options[key]).lower()
-        if value not in valid_values:
-            raise SnowparkClientExceptionMessages.DF_DOCUMENTS_INVALID_OPTION_VALUE(
-                key.lower(), cur_options[key], valid_values
-            )
-        return value
-
-    @staticmethod
-    def user_bool(cur_options: Dict[str, Any], key: str) -> bool:
-        """The boolean the user set for ``key`` (a bool, or "true"/"false" in any case),
-        or False when it is not set; any other value raises."""
-        if key not in cur_options:
-            return False
-        value = cur_options[key]
-        if isinstance(value, bool):
-            return value
-        text = str(value).lower()
-        if text not in ("true", "false"):
-            raise SnowparkClientExceptionMessages.DF_DOCUMENTS_INVALID_OPTION_VALUE(
-                key.lower(), value, ("true", "false")
-            )
-        return text == "true"
 
     def validate(self) -> None:
         # parse_mode/row_boundary/mode/extraction_engine drive our own Python routing

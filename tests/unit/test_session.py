@@ -1,6 +1,7 @@
 #
 # Copyright (c) 2012-2025 Snowflake Computing Inc. All rights reserved.
 #
+import importlib.abc
 import json
 import logging
 import os
@@ -380,6 +381,44 @@ def test_write_pandas_wrong_table_type(mock_server_connection):
         session.write_pandas(
             mock.create_autospec(pandas.DataFrame), table_name="t", table_type="aaa"
         )
+
+
+@pytest.mark.skipif(not is_pandas_available, reason="requires pandas for write_pandas")
+def test_write_pandas_with_unimportable_modin(mock_server_connection, monkeypatch):
+    # modin 0.37 is installable next to pandas 3.0 but raises AttributeError on import.
+    class UnimportableModin(importlib.abc.MetaPathFinder):
+        def find_spec(self, name, path, target=None):
+            if name.split(".")[0] == "modin":
+                raise AttributeError("module 'pandas' has no attribute 'read_gbq'")
+
+    for name in [m for m in sys.modules if m.split(".")[0] == "modin"]:
+        monkeypatch.delitem(sys.modules, name)
+    monkeypatch.setattr(sys, "meta_path", [UnimportableModin(), *sys.meta_path])
+
+    session = Session(mock_server_connection)
+    with mock.patch(
+        "snowflake.snowpark.session.write_pandas", return_value=(True, 1, 1, [])
+    ) as write_pandas:
+        session.write_pandas(pandas.DataFrame({"A": [1]}), table_name="t")
+    write_pandas.assert_called_once()
+    assert "modin" not in sys.modules
+
+
+def test_write_pandas_snowpark_pandas_object(mock_server_connection, monkeypatch):
+    modin_pandas = types.ModuleType("modin.pandas")
+    modin_pandas.DataFrame = type("DataFrame", (), {"columns": ["A"]})
+    modin_pandas.Series = type("Series", (), {})
+    monkeypatch.setitem(sys.modules, "modin.pandas", modin_pandas)
+
+    session = Session(mock_server_connection)
+    with mock.patch.object(
+        session, "_write_modin_pandas_helper"
+    ) as modin_helper, mock.patch(
+        "snowflake.snowpark.session.write_pandas"
+    ) as write_pandas:
+        session.write_pandas(modin_pandas.DataFrame(), table_name="t")
+    modin_helper.assert_called_once()
+    write_pandas.assert_not_called()
 
 
 def test_create_dataframe_empty_schema(mock_server_connection):
@@ -779,6 +818,28 @@ def test_get_default_artifact_repository():
         assert result == _DEFAULT_ARTIFACT_REPOSITORY
 
         assert mocked_run_query.call_count == 1
+
+
+def test_get_default_artifact_repository_passes_free_threaded_runtime_version():
+    fake_server_connection = mock.create_autospec(ServerConnection)
+    fake_server_connection._thread_safe_session_enabled = True
+    session = Session(fake_server_connection)
+
+    with mock.patch(
+        "snowflake.snowpark.session.get_python_runtime_version", return_value="3.14t"
+    ), mock.patch.object(
+        session,
+        "_run_query",
+        return_value=[["snowflake.snowpark.pypi_shared_repository"]],
+    ) as mocked_run_query, mock.patch.object(
+        session, "get_current_database", return_value="DB1"
+    ), mock.patch.object(
+        session, "get_current_schema", return_value="SCHEMA1"
+    ):
+        session._get_default_artifact_repository()
+        mocked_run_query.assert_called_once_with(
+            "SELECT SYSTEM$GET_DEFAULT_PYTHON_ARTIFACT_REPOSITORY('3.14t', 'schema', 'SCHEMA1')"
+        )
 
 
 def test_infer_is_return_table_uses_internal_describe():

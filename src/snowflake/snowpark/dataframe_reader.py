@@ -58,11 +58,6 @@ from snowflake.snowpark._internal.type_utils import (
     _parse_structured_type_str,
 )
 from snowflake.snowpark._internal.udf_utils import get_types_from_type_hints
-from snowflake.snowpark._internal.xml_reader import DEFAULT_CHUNK_SIZE
-from snowflake.snowpark._internal.xml_schema_inference import (
-    merge_struct_types,
-    canonicalize_type,
-)
 from snowflake.snowpark._internal.utils import (
     SNOWURL_PREFIX,
     STAGE_PREFIX,
@@ -85,6 +80,7 @@ from snowflake.snowpark._internal.utils import (
     warning,
     experimental,
     IcebergChangesConfig,
+    TimeTravelConfig,
 )
 from snowflake.snowpark.column import METADATA_COLUMN_TYPES, Column, _to_col_if_str
 from snowflake.snowpark.dataframe import DataFrame
@@ -107,10 +103,20 @@ from snowflake.snowpark.types import (
 
 logger = getLogger(__name__)
 
+
 _NOT_NULL_RE = re.compile(r"\s+NOT\s+NULL", re.IGNORECASE)
 
 
 LOCAL_TESTING_SUPPORTED_FILE_FORMAT = ("JSON",)
+
+# Time travel parameters that make a read a change-tracking (CHANGES) read.
+_CHANGES_PARAMS = (
+    "changes",
+    "end_statement",
+    "end_offset",
+    "end_timestamp",
+    "end_timestamp_type",
+)
 
 _TIME_TRAVEL_OPTIONS_PARAMS_MAP = {
     "TIME_TRAVEL_MODE": "time_travel_mode",
@@ -119,6 +125,7 @@ _TIME_TRAVEL_OPTIONS_PARAMS_MAP = {
     "TIMESTAMP": "timestamp",
     "TIMESTAMP_TYPE": "timestamp_type",
     "STREAM": "stream",
+    **{param.upper(): param for param in _CHANGES_PARAMS},
 }
 
 READER_OPTIONS_ALIAS_MAP = {
@@ -324,35 +331,37 @@ def _extract_iceberg_changes_from_options(options: dict) -> dict:
     return {"start_snapshot_id": start_id, "end_snapshot_id": end_id}
 
 
-def _reader_options_conflict_with_incremental_read(options: dict) -> list[str]:
-    """Return reader option keys that cannot coexist with incremental read."""
-    incremental_keys = {
-        "start-snapshot-id",
-        "start_snapshot_id",
-        "end-snapshot-id",
-        "end_snapshot_id",
-    }
-    if not any(
-        k.upper().replace("_", "-") in {x.replace("_", "-") for x in incremental_keys}
-        for k in options
-    ):
-        return []
-    blocked = []
-    for key in options:
-        upper = key.upper()
-        if upper in incremental_keys or upper.replace("_", "-") in {
-            x.replace("_", "-") for x in incremental_keys
-        }:
-            continue
-        if upper in _TIME_TRAVEL_OPTIONS_PARAMS_MAP or upper in (
-            "SNAPSHOT-ID",
-            "SNAPSHOT_ID",
-            "AS-OF-TIMESTAMP",
-            "VERSION_TAG",
-            "VERSION-TAG",
-        ):
-            blocked.append(key)
-    return blocked
+_CHANGES_OPTION_KEYS = {param.upper() for param in _CHANGES_PARAMS}
+
+# Iceberg selectors that default the time travel mode to 'at'.
+_ICEBERG_TIME_TRAVEL_PARAMS = {"version", "version_tag", "version_ref", "branch"}
+
+# Direct time travel arguments that do not select the direct-argument path of
+# DataFrameReader.table on their own; without a mode they fall through to the
+# reader options.
+_POINT_IN_TIME_PARAMS = {"statement", "offset", "timestamp", "timestamp_type", "stream"}
+
+_OTHER_TIME_TRAVEL_OPTION_KEYS = (
+    "AS-OF-TIMESTAMP",
+    "SNAPSHOT-ID",
+    "SNAPSHOT_ID",
+    "VERSION_TAG",
+    "VERSION-TAG",
+    "TAG",
+    "VERSION_REF",
+    "VERSION-REF",
+    "BRANCH",
+)
+
+
+def _time_travel_option_keys(options: dict) -> list[str]:
+    """Return reader option keys that configure time travel."""
+    return [
+        key
+        for key in options
+        if key.upper() in _TIME_TRAVEL_OPTIONS_PARAMS_MAP
+        or key.upper() in _OTHER_TIME_TRAVEL_OPTION_KEYS
+    ]
 
 
 class DataFrameReader:
@@ -714,6 +723,11 @@ class DataFrameReader:
         timestamp: Optional[Union[str, datetime]] = None,
         timestamp_type: Optional[Union[str, TimestampTimeZone]] = None,
         stream: Optional[str] = None,
+        changes: Optional[Literal["default", "append_only"]] = None,
+        end_statement: Optional[str] = None,
+        end_offset: Optional[int] = None,
+        end_timestamp: Optional[Union[str, datetime]] = None,
+        end_timestamp_type: Optional[Union[str, TimestampTimeZone]] = None,
         **kwargs,
     ) -> Table:
         """Returns a Table that points to the specified table.
@@ -734,11 +748,28 @@ class DataFrameReader:
             timestamp_type: Type of timestamp interpretation ('NTZ', 'LTZ', or 'TZ').
                 Can also be set via ``option("timestamp_type", "LTZ")``.
             stream: Stream name for time travel. Can also be set via ``option("stream", "stream_name")``.
+            changes: ``'default'`` or ``'append_only'`` to read the changes of a table with change tracking
+                enabled (``CHANGES (INFORMATION => ...)``). Requires ``time_travel_mode`` and exactly one of
+                statement, offset, timestamp or stream. Can also be set via ``option("changes", "default")``.
+                See :meth:`Session.table`.
+            end_statement: Query ID that sets the end of the changes. Requires ``changes``.
+                At most one of ``end_statement``, ``end_offset`` and ``end_timestamp`` can be given.
+                Can also be set via ``option("end_statement", "query_id")``.
+            end_offset: Zero or a negative integer representing seconds in the past that sets the end of the changes.
+                Requires ``changes``. Can also be set via ``option("end_offset", -60)``.
+            end_timestamp: Timestamp string or datetime object that sets the end of the changes.
+                Requires ``changes``. Can also be set via ``option("end_timestamp", "2023-01-01 12:00:00")``.
+                A string or naive datetime is not interpreted in the session time zone, so pass
+                ``end_timestamp_type`` or a tz-aware datetime to be explicit.
+            end_timestamp_type: Type of ``end_timestamp`` interpretation ('NTZ', 'LTZ', or 'TZ').
+                Can also be set via ``option("end_timestamp_type", "LTZ")``.
 
         Note:
             Time travel options can be set either as direct parameters or via the
             :meth:`option` method, but NOT both. If any direct time travel parameter
             is provided, all time travel options will be ignored to avoid conflicts.
+            The exception is ``changes`` and the ``end_*`` parameters: if any of them is
+            used, mixing direct parameters and options raises a ``ValueError``.
 
             PySpark Compatibility: The ``as-of-timestamp`` option automatically sets
             ``time_travel_mode="at"`` and cannot be used with ``time_travel_mode="before"``.
@@ -756,6 +787,14 @@ class DataFrameReader:
 
             # PySpark-style as-of-timestamp (automatically sets mode to "at")
             >>> table = session.read.option("as-of-timestamp", "2023-01-01 12:00:00").table("my_table")  # doctest: +SKIP
+
+            # Read the changes of a table with change tracking enabled
+            >>> table = (session.read  # doctest: +SKIP
+            ...     .option("changes", "default")
+            ...     .option("time_travel_mode", "at")
+            ...     .option("statement", "01234567-abcd-1234-5678-123456789012")
+            ...     .option("end_offset", -60)
+            ...     .table("my_table"))
 
             # timestamp_type automatically set to "TZ" due to timezone info
             >>> import datetime, pytz  # doctest: +SKIP
@@ -787,25 +826,85 @@ class DataFrameReader:
                 f"table() got unexpected keyword arguments: {sorted(kwargs)}"
             )
 
-        changes_from_options = _extract_iceberg_changes_from_options(self._cur_options)
-        if changes_from_options:
-            conflicting = _reader_options_conflict_with_incremental_read(
-                self._cur_options
-            )
+        # Reader options set to None count as unset.
+        options = {k: v for k, v in self._cur_options.items() if v is not None}
+        direct_time_travel_params = {
+            "time_travel_mode": time_travel_mode,
+            "statement": statement,
+            "offset": offset,
+            "timestamp": timestamp,
+            "timestamp_type": timestamp_type,
+            "stream": stream,
+            "version": version,
+            "version_tag": version_tag,
+            "version_ref": version_ref,
+            "branch": branch,
+            "changes": changes,
+            "end_statement": end_statement,
+            "end_offset": end_offset,
+            "end_timestamp": end_timestamp,
+            "end_timestamp_type": end_timestamp_type,
+        }
+        direct_time_travel_args = [
+            param
+            for param, value in direct_time_travel_params.items()
+            if value is not None
+        ]
+        time_travel_option_keys = _time_travel_option_keys(options)
+
+        incremental_read_options = _extract_iceberg_changes_from_options(options)
+        if (
+            start_snapshot_id is not None
+            or end_snapshot_id is not None
+            or incremental_read_options
+        ):
+            # The incremental read path ignores time travel settings. Plain time
+            # travel has always been ignored there, but dropping `changes` or an
+            # `end_*` setting would silently turn a CHANGES read into a different
+            # read, so reject those.
+            conflicting = [
+                arg for arg in direct_time_travel_args if arg in _CHANGES_PARAMS
+            ] + [
+                key.lower()
+                for key in time_travel_option_keys
+                if key.upper() in _CHANGES_OPTION_KEYS
+            ]
             if conflicting:
                 raise ValueError(
-                    "Cannot combine Iceberg incremental read "
-                    "('start-snapshot-id' / 'end-snapshot-id') with time travel "
-                    f"options on the same read; found {conflicting!r}."
+                    "Cannot combine an Iceberg incremental read (start/end snapshot "
+                    "id) with 'changes' or 'end_*' time travel settings on the same "
+                    f"read; found {conflicting!r}."
                 )
             if start_snapshot_id is None:
-                start_snapshot_id = changes_from_options["start_snapshot_id"]
+                start_snapshot_id = incremental_read_options.get("start_snapshot_id")
             if end_snapshot_id is None:
-                end_snapshot_id = changes_from_options.get("end_snapshot_id")
+                end_snapshot_id = incremental_read_options.get("end_snapshot_id")
+
+        # Direct time travel arguments override reader options. For a CHANGES
+        # read that would silently drop part of the settings, so all of them
+        # must come from one source.
+        if (
+            direct_time_travel_args
+            and time_travel_option_keys
+            and any(
+                arg_name.upper() in _CHANGES_OPTION_KEYS
+                for arg_name in direct_time_travel_args + time_travel_option_keys
+            )
+        ):
+            raise ValueError(
+                "Cannot mix time travel arguments of table() "
+                f"({', '.join(direct_time_travel_args)}) with time travel reader "
+                f"options ({', '.join(k.lower() for k in time_travel_option_keys)}) "
+                "when 'changes' or an 'end_*' setting is used. Pass all time travel "
+                "settings either as arguments to table() or as reader options."
+            )
 
         # AST.
         stmt = None
         if _emit_ast and self._ast is not None:
+            # The AST stores end_offset as an int, so normalize integer strings
+            # first. Invalid values raise the usual ValueError.
+            end_offset = TimeTravelConfig._normalize_end_offset(end_offset)
             stmt = self._session._ast_batch.bind()
             ast = with_src_position(stmt.expr.read_table, stmt)
             ast.reader.CopyFrom(self._ast)
@@ -822,11 +921,21 @@ class DataFrameReader:
                 ast.timestamp_type.value = str(timestamp_type)
             if stream is not None:
                 ast.stream.value = stream
+            if changes is not None:
+                ast.changes.value = changes
+            if end_statement is not None:
+                ast.end_statement.value = end_statement
+            if end_offset is not None:
+                ast.end_offset.value = end_offset
+            if end_timestamp is not None:
+                build_expr_from_python_val(ast.end_timestamp, end_timestamp)
+            if end_timestamp_type is not None:
+                ast.end_timestamp_type.value = str(end_timestamp_type)
 
         if (
             start_snapshot_id is not None
             or end_snapshot_id is not None
-            or changes_from_options
+            or incremental_read_options
         ):
             table = self._session.table(
                 name,
@@ -834,13 +943,7 @@ class DataFrameReader:
                 start_snapshot_id=start_snapshot_id,
                 end_snapshot_id=end_snapshot_id,
             )
-        elif (
-            time_travel_mode is not None
-            or version is not None
-            or version_tag is not None
-            or version_ref is not None
-            or branch is not None
-        ):
+        elif set(direct_time_travel_args) - _POINT_IN_TIME_PARAMS:
             # If version / named-ref params are provided without mode,
             # default to 'at'.
             effective_mode = (
@@ -848,31 +951,18 @@ class DataFrameReader:
                 if time_travel_mode
                 else (
                     "at"
-                    if (
-                        version is not None
-                        or version_tag is not None
-                        or version_ref is not None
-                        or branch is not None
-                    )
+                    if _ICEBERG_TIME_TRAVEL_PARAMS.intersection(direct_time_travel_args)
                     else None
                 )
             )
             time_travel_params = {
+                **direct_time_travel_params,
                 "time_travel_mode": effective_mode,
-                "statement": statement,
-                "offset": offset,
-                "timestamp": timestamp,
-                "timestamp_type": timestamp_type,
-                "stream": stream,
-                "version": version,
-                "version_tag": version_tag,
-                "version_ref": version_ref,
-                "branch": branch,
             }
             table = self._session.table(name, _emit_ast=False, **time_travel_params)
         else:
             # if time_travel_mode is not provided, extract time travel config from options
-            time_travel_params = _extract_time_travel_from_options(self._cur_options)
+            time_travel_params = _extract_time_travel_from_options(options)
             table = self._session.table(name, _emit_ast=False, **time_travel_params)
 
         if _emit_ast and stmt is not None:
@@ -881,15 +971,37 @@ class DataFrameReader:
         return table
 
     @publicapi
-    def schema(self, schema: StructType, _emit_ast: bool = True) -> "DataFrameReader":
+    def schema(
+        self, schema: Union[StructType, str], _emit_ast: bool = True
+    ) -> "DataFrameReader":
         """Define the schema for CSV, JSON, Parquet, or XML files that you want to read.
 
         Args:
-            schema: Schema configuration for the file to be read.
+            schema: Schema configuration for the file to be read. A DDL string such as
+                ``"id INT, name STRING"`` is also accepted. It uses Snowflake data types and
+                identifier rules, like the names passed to ``StructField``: a double-quoted name
+                is case-sensitive, and an unquoted name is case-insensitive, except that JSON,
+                Parquet and XML reads match it exactly as written. ``TIMESTAMP`` follows the
+                ``TIMESTAMP_TYPE_MAPPING`` of the session, and ``COMMENT '...'`` after a
+                column is accepted.
+
+                The type names in a DDL string map to Snowpark types as follows:
+
+                - ``INT``, ``INTEGER``: :class:`~snowflake.snowpark.types.IntegerType`
+                - ``SMALLINT``: :class:`~snowflake.snowpark.types.ShortType`
+                - ``TINYINT``, ``BYTEINT``: :class:`~snowflake.snowpark.types.ByteType`
+                - ``BIGINT``: :class:`~snowflake.snowpark.types.LongType`
+                - ``NUMBER``, ``NUMERIC``, ``DECIMAL``, ``DEC``: :class:`~snowflake.snowpark.types.DecimalType`, ``(38, 0)`` by default
+                - ``FLOAT``, ``FLOAT4``: :class:`~snowflake.snowpark.types.FloatType`. Snowflake defines these as 64-bit floating-point numbers, the same as ``DOUBLE``.
+                - ``FLOAT8``, ``DOUBLE``, ``REAL``: :class:`~snowflake.snowpark.types.DoubleType`
+                - ``CHAR``, ``CHARACTER``: :class:`~snowflake.snowpark.types.StringType` of length 1, unless a length is given
+                - ``VARCHAR``, ``STRING``: :class:`~snowflake.snowpark.types.StringType`
 
         Returns:
             a :class:`DataFrameReader` instance with the specified schema configuration for the data to be read.
         """
+        if isinstance(schema, str):
+            schema = DataSourcePartitioner.formatting_custom_schema(schema)
 
         # AST.
         if _emit_ast and self._ast is not None:
@@ -1402,74 +1514,70 @@ class DataFrameReader:
     @private_preview(version="1.56.0")
     @publicapi
     def documents(self, path: str, _emit_ast: bool = True) -> DataFrame:
-        """Specify the path of the document(s) to read: the files are parsed to text, or
-        a schema or a prompt turns the read into an extraction of structured values.
+        """Specify the path of the document(s) to read. Each document is read as text,
+        or, with a ``schema`` or a ``prompt``, structured values or an answer are
+        extracted from it.
 
-        The reader chooses the model and how a long document is split across model calls;
-        none of that is configurable. Options set with :meth:`option` or :meth:`options`
-        (names are case-insensitive, any other option is ignored):
+        Options set with :meth:`option` or :meth:`options` (names are case-insensitive,
+        any other option is ignored):
 
             - ``schema``: the fields to extract. A JSON Schema dict (with a ``properties``
               dict), a dict of ``{field: question}``, or a list of field names or
               ``"field: question"`` strings. The result has one column per field,
               named in upper case.
-            - ``prompt``: instructions for the model. With a ``schema`` it guides the
-              extraction. Without one the model's answer is returned as text.
-            - ``parse_mode``: how files are parsed when there is no ``schema`` or ``prompt``:
-              ``"layout"`` (the default), ``"ocr"`` or ``"text"``.
-            - ``row_boundary``: ``"document"`` (the default) returns one row per file;
-              ``"page"`` returns one row per page. Used with ``parse_mode`` only.
-            - ``extract_images``: ``True`` or ``False`` (the default). When ``True`` the
-              images embedded in the documents are extracted too. It needs
-              ``parse_mode`` ``"layout"`` and raises an error with any other mode.
+            - ``prompt``: instructions for the extraction. With a ``schema`` it guides
+              how the fields are extracted. Without one, the answer to the prompt is
+              returned as text.
 
-        ``parse_mode``, ``row_boundary`` and ``extract_images`` are ignored when a
-        ``schema`` or ``prompt`` is set: the file is then sent to the model directly, which keeps layout such as table
-        columns that parsing would flatten.
-
-        The returned DataFrame has these columns:
+        The returned DataFrame has one row per document, with these columns:
 
             - no ``schema`` or ``prompt``: ``SOURCE_FILE``, ``TOTAL_PAGES`` and
-              ``CONTENT`` (the parsed text); ``PAGE_INDEX`` is added when ``row_boundary``
-              is ``"page"``. ``IMAGES`` is added when ``extract_images`` is ``True``: an
-              array of objects with an ``id``, the bounding-box coordinates of the image
-              and its data as base64 text, so rows of image-heavy documents can be large.
+              ``CONTENT`` (the text of the whole document).
             - ``schema``: ``SOURCE_FILE``, one column per schema field, and
               ``EXTRACTION_SCORES``. ``EXTRACTION_SCORES`` is an object that maps each
               top-level schema field to a confidence score between 0 and 1 for its
-              extracted value (one score for a whole array or object field). The model
-              reports the scores itself, so they are not calibrated probabilities, and
-              a field without a score is left out.
+              extracted value (one score for a whole array or object field). The
+              scores are not calibrated probabilities, and a field without a score is
+              left out.
             - ``prompt`` only: ``SOURCE_FILE`` and ``RESPONSE``.
 
+        A read with a ``schema`` or a ``prompt`` also has ``INPUT_TOKENS`` and
+        ``OUTPUT_TOKENS``: the token usage AI_COMPLETE reports for the document. Input
+        tokens cover everything sent to the model for it (the document, the prompt and
+        the schema). Use them as a cost estimate: billing can be higher, for example when
+        Snowflake retries a model call internally, and the billed usage is in
+        ``SNOWFLAKE.ACCOUNT_USAGE.CORTEX_AI_FUNCTIONS_USAGE_HISTORY``. The counts are
+        ``NULL`` when no usage was reported for the document, for example when its file
+        type is not supported. Parsing is billed per page, which ``TOTAL_PAGES``
+        reports. A schema field cannot be named like one of these columns.
+
         Every read also has a case-sensitive ``"_document_error"`` column (quote the name
-        when you select it). A document that fails does not
-        fail the read: its row holds an array of ``{stage, message}`` entries describing
-        what went wrong, and ``NULL`` when the document succeeded. A read stops early with
-        an error when most of its documents fail, or when no supported model is available
-        to the account.
+        when you select it). A document that fails does not fail the read: its row holds
+        an array of ``{stage, message}`` entries describing what went wrong, and
+        ``NULL`` when the document succeeded. A read stops early with an error when most
+        of its documents fail, or when document extraction is not available to the
+        account.
 
         Note:
-            The reader registers temporary procedures and functions in the current
-            session. When ``documents()`` is called from inside a stored procedure, that
-            procedure must run with caller's rights (``execute_as="caller"``): an
-            owner's-rights procedure cannot create temporary objects, and the read fails
-            with "Unsupported statement type 'temporary FUNCTION'".
+            When ``documents()`` is called from inside a stored procedure, that
+            procedure must run with caller's rights (``execute_as="caller"``).
 
         Note:
-            The read is lazy: the documents are read (and the model calls are made, and
-            billed) when an action such as ``collect()`` or ``show()`` runs, and every
-            action runs the whole read again. To use the result more than once, call
-            ``df.cache_result()`` or write the DataFrame to a table first.
+            The read is lazy: the documents are read (and billed) when an action such as
+            ``collect()`` or ``show()`` runs, and every action runs the whole read again.
+            To use the result more than once, call ``df.cache_result()`` or write the
+            DataFrame to a table first.
 
         Note:
             With a ``schema``, the supported file types are ``.txt``, ``.md``, ``.pdf``,
-            ``.doc``, ``.docx``, ``.xls``, ``.xlsx``, ``.csv`` and ``.xhtml``. Other files
-            in the path are not sent to the model; each gets an error in its
-            ``_document_error``. Only PDFs are split into page ranges, so a large file of
-            another type can exceed the model's input size and fail as a whole. With a
-            ``prompt`` only, every file in the path is sent to the model, and a file it
-            cannot read gets an error in its ``_document_error``.
+            ``.doc``, ``.docx``, ``.xls``, ``.xlsx``, ``.csv`` and ``.xhtml``, and the
+            images ``.jpg``, ``.jpeg``, ``.png``, ``.gif`` and ``.webp``. Other files
+            in the path are not read; each gets an error in its ``_document_error``. A
+            very large file of a type other than PDF can fail as a whole, and an image
+            over the model's size limit gets an error. With a ``prompt`` only, or with
+            neither, every file in the path is read, and a file that cannot be read gets
+            an error in its ``_document_error``. A read with neither also parses
+            ``.jpg``, ``.jpeg``, ``.png`` and ``.tiff`` images.
 
         Args:
             path: The stage location of a document, or a stage location that has documents.
@@ -1490,13 +1598,6 @@ class DataFrameReader:
             ... }
             >>> df = session.read.option("schema", schema).documents("@mystage/invoices/")  # doctest: +SKIP
             >>> df.select("SOURCE_FILE", "INVOICE_NUMBER", "TOTAL", '"_document_error"').show()  # doctest: +SKIP
-
-            >>> # Read one row per page.
-            >>> df = session.read.option("row_boundary", "page").documents("@mystage/docs/")  # doctest: +SKIP
-
-            >>> # Also extract the images embedded in the documents.
-            >>> df = session.read.option("extract_images", True).documents("@mystage/docs/")  # doctest: +SKIP
-            >>> df.select("SOURCE_FILE", "IMAGES").show()  # doctest: +SKIP
         """
         if isinstance(self._session._conn, MockServerConnection):
             self._session._conn.log_not_supported_error(
@@ -1505,7 +1606,8 @@ class DataFrameReader:
             )
         path = _validate_stage_path(path)
         options = document_reader.DocumentReaderOptions.from_reader_options(
-            self._cur_options
+            self._cur_options,
+            token_usage=getattr(self._session, "_documents_token_usage", True),
         )
         df = document_reader.read_documents(self._session, path, options)
 
@@ -1539,6 +1641,12 @@ class DataFrameReader:
             - ``timestamp``: Specific timestamp for time travel
             - ``timestamp_type``: Type of timestamp interpretation ('NTZ', 'LTZ', or 'TZ').
             - ``stream``: Stream name for time travel.
+            - ``changes``: ``'default'`` or ``'append_only'`` to read the changes of a table with
+              change tracking enabled.
+            - ``end_statement``: Query ID that sets the end of the changes.
+            - ``end_offset``: Seconds to go back in time that set the end of the changes (zero or a negative integer).
+            - ``end_timestamp``: Timestamp that sets the end of the changes.
+            - ``end_timestamp_type``: Type of ``end_timestamp`` interpretation ('NTZ', 'LTZ', or 'TZ').
 
         Special PySpark compatibility option:
             - ``as-of-timestamp``: Automatically sets ``time_travel_mode`` to "at" and uses the
@@ -1936,6 +2044,13 @@ class DataFrameReader:
     def _infer_schema_for_xml(
         self, path: str, string_types_only: bool = False
     ) -> Optional[StructType]:
+        # Imported here because these modules import lxml, which re-enables the GIL on free-threaded builds.
+        from snowflake.snowpark._internal.xml_reader import DEFAULT_CHUNK_SIZE
+        from snowflake.snowpark._internal.xml_schema_inference import (
+            merge_struct_types,
+            canonicalize_type,
+        )
+
         schema_udtf = self._register_xml_udtf(
             XML_SCHEMA_INFERENCE_FILE_PATH,
             "XMLSchemaInference",
@@ -2241,6 +2356,9 @@ class DataFrameReader:
         Reads data from a database table or query into a DataFrame using a JDBC connection string,
         with support for optional partitioning, parallel processing, and query customization.
 
+        The result may contain at most 500 columns (the Snowflake UDTF limit).
+        For wider tables, use ``query`` to select fewer columns.
+
         There are multiple methods to partition data and accelerate ingestion.
         These methods can be combined to achieve optimal performance:
 
@@ -2292,8 +2410,9 @@ class DataFrameReader:
                 This parameter does not filter out data. It must be provided when `column` is specified.
             num_partitions: number of partitions to create when reading in parallel from multiple processes and threads.
                 It must be provided when `column` is specified.
-            query_timeout: The timeout (in seconds) for each query execution. A default value of `0` means
-                the query will never time out. The timeout behavior can also be configured within
+            query_timeout: The timeout (in seconds) for each query execution. Must be a non-boolean
+                integer between 0 and 2147483647, or ``None``. A value of ``0`` (the default) or
+                ``None`` means the query will never time out. The timeout behavior can also be configured within
                 the `create_connection` method when establishing the database connection, depending on the capabilities
                 of the DBMS and its driver.
             fetch_size: The number of rows to fetch per batch from the external data source.
@@ -2351,21 +2470,40 @@ class DataFrameReader:
             "external_access_integration", None
         )
         imports = udtf_configs.get("imports", None)
+        # JDBC copies the list before adding the required Snowpark package.
         packages = udtf_configs.get("packages", ["com.snowflake:snowpark:latest"])
         java_version = udtf_configs.get("java_version", 17)
         secret = udtf_configs.get("secret", None)
-
-        telemetry_json_string = defaultdict()
-        telemetry_json_string["function_name"] = DATA_SOURCE_JDBC_SIGNATURE
-        telemetry_json_string["ingestion_mode"] = "udtf_ingestion"
-        telemetry_json_string["dbms_type"] = get_jdbc_dbms(url)
-        telemetry_json_string["imports"] = udtf_configs["imports"]
-        statements_params_for_telemetry = {STATEMENT_PARAMS_DATA_SOURCE_JDBC: "1"}
 
         if external_access_integration is None or imports is None or secret is None:
             raise ValueError(
                 "external_access_integration, secret and imports must be specified in udtf configs"
             )
+        partition_options = (column, lower_bound, upper_bound, num_partitions)
+        if any(value is not None for value in partition_options) and any(
+            value is None for value in partition_options
+        ):
+            raise ValueError(
+                "column, lower_bound, upper_bound and num_partitions must be specified together"
+            )
+        if query_timeout is None:
+            query_timeout = 0
+        if (
+            isinstance(query_timeout, bool)
+            or not isinstance(query_timeout, int)
+            or not 0 <= query_timeout <= 2147483647
+        ):
+            raise ValueError(
+                "query_timeout must be an integer between 0 and 2147483647, or None"
+            )
+        query_timeout = int(query_timeout)
+
+        telemetry_json_string = defaultdict()
+        telemetry_json_string["function_name"] = DATA_SOURCE_JDBC_SIGNATURE
+        telemetry_json_string["ingestion_mode"] = "udtf_ingestion"
+        telemetry_json_string["dbms_type"] = get_jdbc_dbms(url)
+        telemetry_json_string["imports"] = imports
+        statements_params_for_telemetry = {STATEMENT_PARAMS_DATA_SOURCE_JDBC: "1"}
 
         start_time = time.perf_counter()
         logger.debug(f"ingestion start at: {start_time}")

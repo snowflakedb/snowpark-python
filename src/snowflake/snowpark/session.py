@@ -111,13 +111,13 @@ from snowflake.snowpark._internal.type_utils import (
 )
 from snowflake.snowpark._internal.udf_utils import generate_call_python_sp_sql
 from snowflake.snowpark._internal.utils import (
-    MODULE_NAME_TO_PACKAGE_NAME_MAP,
     STAGE_PREFIX,
     SUPPORTED_TABLE_TYPES,
     XPATH_HANDLERS_FILE_PATH,
     XPATH_HANDLER_MAP,
     PythonObjJSONEncoder,
     TempObjectType,
+    TimeTravelConfig,
     calculate_checksum,
     check_flatten_mode,
     create_rlock,
@@ -128,12 +128,13 @@ from snowflake.snowpark._internal.utils import (
     experimental_parameter,
     get_connector_version,
     get_os_name,
+    get_python_runtime_version,
     get_python_version,
     get_stage_file_prefix_length,
     get_temp_type_for_object,
     get_version,
-    import_or_missing_modin_pandas,
     is_in_stored_procedure,
+    module_to_requirement,
     normalize_local_file,
     normalize_remote_file_or_dir,
     parse_positional_args_to_list,
@@ -265,6 +266,10 @@ _PYTHON_SNOWPARK_USE_LOGICAL_TYPE_FOR_CREATE_DATAFRAME_STRING = (
 _PYTHON_SNOWPARK_ENABLE_QUERY_COMPILATION_STAGE = (
     "PYTHON_SNOWPARK_COMPILATION_STAGE_ENABLED"
 )
+# parameter used to turn off the token columns of DataFrameReader.documents() reads. If
+# turned off, AI_COMPLETE is called without show_details and no token columns are
+# returned, as before the columns were added.
+_PYTHON_SNOWPARK_DOCUMENTS_TOKEN_USAGE = "PYTHON_SNOWPARK_DOCUMENTS_TOKEN_USAGE"
 _PYTHON_SNOWPARK_USE_CTE_OPTIMIZATION_VERSION = (
     "PYTHON_SNOWPARK_USE_CTE_OPTIMIZATION_VERSION"
 )
@@ -811,6 +816,11 @@ class Session:
                 _PYTHON_SNOWPARK_ENABLE_QUERY_COMPILATION_STAGE, False
             )
         )
+        self._documents_token_usage: bool = (
+            self._conn._get_client_side_session_parameter(
+                _PYTHON_SNOWPARK_DOCUMENTS_TOKEN_USAGE, True
+            )
+        )
         self._generate_multiline_queries: bool = (
             self._conn._get_client_side_session_parameter(
                 _PYTHON_SNOWPARK_GENERATE_MULTILINE_QUERIES, False
@@ -880,15 +890,6 @@ class Session:
                     ast_enabled = False
 
         set_ast_state(AstFlagSource.SERVER, ast_enabled)
-
-        # development features require AST to be enabled
-        from snowflake.snowpark.context import (
-            _enable_trace_sql_errors_to_dataframe,
-            _enable_dataframe_trace_on_error,
-        )
-
-        if _enable_trace_sql_errors_to_dataframe or _enable_dataframe_trace_on_error:
-            self._set_ast_enabled_internal(True)
 
         # The complexity score lower bound is set to match COMPILATION_MEMORY_LIMIT
         # in Snowflake. This is the limit where we start seeing compilation errors.
@@ -2134,10 +2135,7 @@ class Session:
         package_dict = dict()
         for package in packages:
             if isinstance(package, ModuleType):
-                package_name = MODULE_NAME_TO_PACKAGE_NAME_MAP.get(
-                    package.__name__, package.__name__
-                )
-                package = f"{package_name}=={importlib.metadata.version(package_name)}"
+                package = module_to_requirement(package)
                 use_local_version = True
             else:
                 package = package.strip().lower()
@@ -2671,7 +2669,7 @@ class Session:
                 return self._default_artifact_repository_cache[1]
 
             try:
-                python_version = f"{sys.version_info.major}.{sys.version_info.minor}"
+                python_version = get_python_runtime_version()
                 entity_selector_args = (
                     f"'schema', '{schema}'"
                     if schema
@@ -2946,6 +2944,11 @@ class Session:
         timestamp: Optional[Union[str, datetime.datetime]] = None,
         timestamp_type: Optional[Union[str, TimestampTimeZone]] = None,
         stream: Optional[str] = None,
+        changes: Optional[Literal["default", "append_only"]] = None,
+        end_statement: Optional[str] = None,
+        end_offset: Optional[int] = None,
+        end_timestamp: Optional[Union[str, datetime.datetime]] = None,
+        end_timestamp_type: Optional[Union[str, TimestampTimeZone]] = None,
         **kwargs,
     ) -> Table:
         """
@@ -2964,6 +2967,19 @@ class Session:
             timestamp: Timestamp string or datetime object.
             timestamp_type: Type of timestamp interpretation ('NTZ', 'LTZ', or 'TZ').
             stream: Stream name for time travel.
+            changes: Reads the changes made to a table with change tracking enabled, instead of the table itself:
+                ``'default'`` or ``'append_only'``. Emits ``CHANGES (INFORMATION => ...)``. Requires ``time_travel_mode``
+                and exactly one of statement, offset, timestamp, or stream, which set the start of the changes.
+                The result has the extra columns ``METADATA$ACTION``, ``METADATA$ISUPDATE`` and ``METADATA$ROW_ID``.
+                See `CHANGES <https://docs.snowflake.com/en/sql-reference/constructs/changes>`_.
+            end_statement: Query ID that sets the end of the changes. Requires ``changes``.
+                At most one of ``end_statement``, ``end_offset`` and ``end_timestamp`` can be given.
+            end_offset: Zero or a negative integer representing seconds in the past that sets the end of the changes.
+                Requires ``changes``.
+            end_timestamp: Timestamp string or datetime object that sets the end of the changes. Requires ``changes``.
+                Handled like ``timestamp``. A string or naive datetime is not interpreted in the session time zone,
+                so pass ``end_timestamp_type`` or a tz-aware datetime to be explicit.
+            end_timestamp_type: Type of ``end_timestamp`` interpretation ('NTZ', 'LTZ', or 'TZ').
 
             Note:
                 If your table name contains special characters, use double quotes to mark it like this, ``session.table('"my table"')``.
@@ -2985,6 +3001,10 @@ class Session:
             >>> df_before = session.table("my_table", time_travel_mode="before", statement="01234567-abcd-1234-5678-123456789012") # doctest: +SKIP
             >>> df_offset = session.table("my_table", time_travel_mode="at", offset=-3600) # doctest: +SKIP
             >>> df_stream = session.table("my_table", time_travel_mode="at", stream="my_stream") # doctest: +SKIP
+
+            # Read the changes of a table with change tracking enabled, since a statement and until another one
+            >>> df_changes = session.table("my_table", changes="default", time_travel_mode="at", statement="01234567-abcd-1234-5678-123456789012", end_statement="01234567-abcd-1234-5678-123456789013") # doctest: +SKIP
+            >>> df_changes.select("a", "METADATA$ACTION", "METADATA$ISUPDATE").show() # doctest: +SKIP
 
             # timestamp_type automatically set to "TZ" due to timezone info
             >>> import datetime, pytz  # doctest: +SKIP
@@ -3011,6 +3031,9 @@ class Session:
             )
 
         if _emit_ast:
+            # The AST stores end_offset as an int, so normalize integer strings
+            # first. Invalid values raise the usual ValueError.
+            end_offset = TimeTravelConfig._normalize_end_offset(end_offset)
             stmt = self._ast_batch.bind()
             ast = with_src_position(stmt.expr.table, stmt)
             build_table_name(ast.name, name)
@@ -3028,6 +3051,16 @@ class Session:
                 ast.timestamp_type.value = str(timestamp_type)
             if stream is not None:
                 ast.stream.value = stream
+            if changes is not None:
+                ast.changes.value = changes
+            if end_statement is not None:
+                ast.end_statement.value = end_statement
+            if end_offset is not None:
+                ast.end_offset.value = end_offset
+            if end_timestamp is not None:
+                build_expr_from_python_val(ast.end_timestamp, end_timestamp)
+            if end_timestamp_type is not None:
+                ast.end_timestamp_type.value = str(end_timestamp_type)
         else:
             stmt = None
 
@@ -3046,6 +3079,11 @@ class Session:
             timestamp=timestamp,
             timestamp_type=timestamp_type,
             stream=stream,
+            changes=changes,
+            end_statement=end_statement,
+            end_offset=end_offset,
+            end_timestamp=end_timestamp,
+            end_timestamp_type=end_timestamp_type,
             version=version,
             version_tag=version_tag,
             start_snapshot_id=start_snapshot_id,
@@ -3128,7 +3166,6 @@ class Session:
             self._conn, NopConnection
         ):
             if self._conn._suppress_not_implemented_error:
-
                 # TODO: Snowpark does not allow empty dataframes (no schema, no data). Have a dummy schema here.
                 ans = self.createDataFrame(
                     [],
@@ -3470,10 +3507,12 @@ class Session:
                     "name should be a string, or a sequence of name parts, not "
                     f"{type(name).__name__}."
                 )
-            name = ".".join(name)
-        validate_object_name(name)
+            qualified_name = ".".join(name)
+        else:
+            qualified_name = name
+        validate_object_name(qualified_name)
 
-        parts = [name]
+        parts = [qualified_name]
         for keyword, value in (
             ("DIMENSIONS", dimensions),
             ("METRICS", metrics),
@@ -3484,8 +3523,31 @@ class Session:
         if where is not None:
             parts.append(_render_semantic_view_where(where))
 
+        stmt = None
+        if _emit_ast:
+            stmt = self._ast_batch.bind()
+            ast = with_src_position(stmt.expr.semantic_view, stmt)
+            build_table_name(ast.name, name)
+            for field, value in (
+                ("dimensions", dimensions),
+                ("metrics", metrics),
+                ("facts", facts),
+                ("where", where),
+            ):
+                if value is None:
+                    continue
+                clause = getattr(ast, field)
+                if isinstance(value, str):
+                    clause.variadic = True
+                    build_expr_from_python_val(clause.args.add(), value)
+                else:
+                    for member in value:
+                        build_expr_from_python_val(clause.args.add(), member)
+
         df = self.sql(
-            f"SELECT * FROM SEMANTIC_VIEW({' '.join(parts)})", _emit_ast=_emit_ast
+            f"SELECT * FROM SEMANTIC_VIEW({' '.join(parts)})",
+            _ast_stmt=stmt,
+            _emit_ast=_emit_ast,
         )
         set_api_call_source(df, "Session.semantic_view")
         return df
@@ -3934,8 +3996,8 @@ class Session:
                         stacklevel=1,
                     )
 
-            modin_pandas, modin_is_imported = import_or_missing_modin_pandas()
-            if modin_is_imported and isinstance(
+            modin_pandas = sys.modules.get("modin.pandas")
+            if modin_pandas is not None and isinstance(
                 df, (modin_pandas.DataFrame, modin_pandas.Series)
             ):
                 # use_logical_type should be ignored for Snowpark pandas

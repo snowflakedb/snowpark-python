@@ -8,6 +8,7 @@ import pytest
 
 from snowflake.snowpark._internal.data_source import JDBC
 from snowflake.snowpark._internal.utils import (
+    generate_random_alphanumeric,
     random_name_for_temp_object,
     TempObjectType,
 )
@@ -329,11 +330,17 @@ def test_jdbc_connection_error(session, udtf_configs, jar_path):
         "imports": [jar_path],
     }
 
-    # Invalid URL
-    with pytest.raises(SnowparkSQLException, match="Failed to create JDBC connection"):
-        session.read.jdbc(
-            url="jdbc:invalid:url", udtf_configs=udtf_configs, query=SELECT_QUERY
-        ).collect()
+    # Unsupported URLs must be rejected before submitting any SQL.
+    with session.query_history(include_error=True, include_describe=True) as history:
+        with pytest.raises(
+            ValueError,
+            match="^Unsupported or malformed JDBC URL; use a supported connection URL "
+            "and the secret for credentials$",
+        ):
+            session.read.jdbc(
+                url="jdbc:invalid:url", udtf_configs=udtf_configs, query=SELECT_QUERY
+            ).collect()
+    assert history.queries == []
 
     # secret not in EAI
     with pytest.raises(
@@ -371,9 +378,9 @@ def test_empty_query(session, udtf_configs):
 def test_postgres_multiple_partitions_execute(session, postgres_udtf_configs):
     """Actually execute a partitioned read, not just check the generated SQL.
 
-    Each partition is a separate ``process()`` invocation on its own handler
-    instance, so this covers the repeated-invocation path that only renders as
-    SQL strings in ``test_partitions``.
+    Each partition is a separate ``process()`` invocation, so this covers the
+    repeated-invocation path that only renders as SQL strings in
+    ``test_partitions``.
     """
     row_count = 100
     df = session.read.jdbc(
@@ -390,6 +397,24 @@ def test_postgres_multiple_partitions_execute(session, postgres_udtf_configs):
     assert ids == list(range(1, row_count + 1))
 
 
+def test_postgres_many_partitions_share_handler(session, postgres_udtf_configs):
+    """SNOW-4537762: with many partitions Snowflake routes several partition rows
+    to one handler instance, so ``process()`` runs more than once per handler and
+    must not reuse a connection closed by the previous call."""
+    row_count = 2000
+    df = session.read.jdbc(
+        url=POSTGRES_URL,
+        udtf_configs=postgres_udtf_configs,
+        query=f"select i as id from generate_series(1,{row_count}) i",
+        column="ID",
+        lower_bound=1,
+        upper_bound=row_count,
+        num_partitions=200,
+    )
+    ids = sorted(int(row["ID"]) for row in df.collect())
+    assert ids == list(range(1, row_count + 1))
+
+
 def test_postgres_invalid_query_reports_ingestion_error(session, postgres_udtf_configs):
     """A source-side query failure must keep the ``Ingestion error: `` prefix.
 
@@ -397,12 +422,15 @@ def test_postgres_invalid_query_reports_ingestion_error(session, postgres_udtf_c
     guards the in-lambda handler catching ``Exception`` rather than only
     ``SQLException``.
     """
+    # A predicate is used only during ingestion, so inference must succeed first.
+    df = session.read.jdbc(
+        url=POSTGRES_URL,
+        udtf_configs=postgres_udtf_configs,
+        query="SELECT 1 AS id",
+        predicates=["missing_ingestion_column = 1"],
+    )
     with pytest.raises(SnowparkSQLException, match="Ingestion error: "):
-        session.read.jdbc(
-            url=POSTGRES_URL,
-            udtf_configs=postgres_udtf_configs,
-            query="select no_such_column from no_such_table",
-        ).collect()
+        df.collect()
 
 
 def test_connect_postgres(session, postgres_udtf_configs):
@@ -420,17 +448,31 @@ def test_connect_postgres(session, postgres_udtf_configs):
 def test_postgres_session_init_statement(
     session, postgres_udtf_configs, session_init_statement
 ):
+    # Inference must time out inside jdbc(), before a DataFrame can be returned.
     with pytest.raises(
         SnowparkSQLException,
-        match="canceling statement due to user request",
-    ):
+        match="Ingestion error: JDBC schema inference failed",
+    ) as exc_info:
         session.read.jdbc(
             url=POSTGRES_URL,
             udtf_configs=postgres_udtf_configs,
             query=POSTGRES_SELECT_QUERY,
             query_timeout=1,
             session_init_statement=session_init_statement,
-        ).collect()
+        )
+    error_message = str(exc_info.value)
+    assert "canceling statement due to user request" not in error_message
+    assert "org.postgresql.util.PSQLException" not in error_message
+
+    # The same initialization and query must succeed when the timeout permits it.
+    df = session.read.jdbc(
+        url=POSTGRES_URL,
+        udtf_configs=postgres_udtf_configs,
+        query=POSTGRES_SELECT_QUERY,
+        query_timeout=30,
+        session_init_statement=session_init_statement,
+    ).order_by("BIGSERIAL_COL")
+    assert df.collect() == postgres_expected_data
 
 
 def test_telemetry(session, udtf_configs):
@@ -463,3 +505,171 @@ def test_connect_sql_server(session, sql_server_udtf_configs):
         query=SQL_SERVER_QUERY,
     ).order_by("ID")
     assert df.collect() == sql_sever_expected_data
+
+
+def _with_string_literals(query):
+    """Wrap a query in an always-true filter that uses string literals, an escaped
+    quote, a backslash and a newline (SNOW-4522827)."""
+    return (
+        f"SELECT * FROM ({query}) LITERAL_Q\n"
+        "WHERE 'O''Brien' = 'O''Brien' AND 'a\\b' <> 'x'"
+    )
+
+
+def test_query_with_string_literals_oracle(session, udtf_configs):
+    df = session.read.jdbc(
+        url=URL, udtf_configs=udtf_configs, query=_with_string_literals(SELECT_QUERY)
+    ).order_by("ID")
+    assert df.collect() == expected_data
+
+
+def test_query_with_string_literal_filter_oracle(session, udtf_configs):
+    # A literal that actually filters rows, compared with the same filter as a predicate.
+    query = f"SELECT * FROM ({SELECT_QUERY}) Q WHERE VARCHAR2_COL <> 'no such value'"
+    df = session.read.jdbc(url=URL, udtf_configs=udtf_configs, query=query)
+    df_predicate = session.read.jdbc(
+        url=URL,
+        udtf_configs=udtf_configs,
+        table=TABLE_NAME,
+        predicates=["VARCHAR2_COL <> 'no such value'"],
+    )
+    assert df.order_by("ID").collect() == df_predicate.order_by("ID").collect()
+
+
+def test_query_with_string_literals_postgres(session, postgres_udtf_configs):
+    df = session.read.jdbc(
+        url=POSTGRES_URL,
+        udtf_configs=postgres_udtf_configs,
+        query=_with_string_literals(POSTGRES_SELECT_QUERY),
+    ).order_by("BIGSERIAL_COL")
+    assert df.collect() == postgres_expected_data
+
+
+def test_query_with_string_literals_mysql(session, mysql_udtf_configs):
+    df = session.read.jdbc(
+        url=MYSQL_URL,
+        udtf_configs=mysql_udtf_configs,
+        query=_with_string_literals(MYSQL_SELECT_QUERY),
+    ).order_by("ID")
+    assert df.collect() == mysql_expected_data
+
+
+def test_query_with_string_literals_sql_server(session, sql_server_udtf_configs):
+    df = session.read.jdbc(
+        url=SQL_SERVER_URL,
+        udtf_configs=sql_server_udtf_configs,
+        query=_with_string_literals(SQL_SERVER_QUERY),
+    ).order_by("ID")
+    assert df.collect() == sql_sever_expected_data
+
+
+def test_postgres_with_default_ddl_collation(session, postgres_udtf_configs):
+    """The partition table inherits DEFAULT_DDL_COLLATION from the current schema;
+    passing that collated column to the read UDTF used to fail with
+    "Invalid argument types for function ...: (VARCHAR(134217728))"."""
+    original_schema = session.get_fully_qualified_current_schema()
+    schema = f"JDBC_COLLATION_{generate_random_alphanumeric(8)}"
+    session.sql(f"create schema {schema} DEFAULT_DDL_COLLATION = 'en-ci'").collect()
+    try:
+        session.use_schema(schema)
+        df = session.read.jdbc(
+            url=POSTGRES_URL,
+            udtf_configs=postgres_udtf_configs,
+            query="select 1 as a, 2 as b",
+        )
+        assert [tuple(r) for r in df.collect()] == [(1, 2)]
+    finally:
+        session.use_schema(original_schema)
+        session.sql(f"drop schema if exists {schema}").collect()
+
+
+def test_postgres_java_escaped_user_strings(session, postgres_udtf_configs):
+    """SNOW-4537768: double quotes and $$ in properties and session_init_statement
+    used to break compilation of the generated Java UDTF."""
+    df = session.read.jdbc(
+        url=POSTGRES_URL,
+        udtf_configs=postgres_udtf_configs,
+        query="select current_setting('application_name') as app, "
+        "current_setting('search_path') as path",
+        properties={"ApplicationName": 'snow"park$$'},
+        session_init_statement=['SET search_path TO "public"'],
+    )
+    row = df.collect()[0]
+    assert row["APP"] == 'snow"park$$'
+    assert row["PATH"].strip('"') == "public"
+
+
+def test_postgres_session_init_statement_applies_to_schema_inference(
+    session, postgres_udtf_configs
+):
+    """SNOW-4537770: schema inference must see the session set up by
+    session_init_statement, here a temp table that only exists after it runs."""
+    df = session.read.jdbc(
+        url=POSTGRES_URL,
+        udtf_configs=postgres_udtf_configs,
+        query="select x from jdbc_session_init_tmp",
+        session_init_statement=[
+            "CREATE TEMP TABLE IF NOT EXISTS jdbc_session_init_tmp AS SELECT 1 AS x"
+        ],
+    )
+    assert [r["X"] for r in df.collect()] == [1]
+
+
+@pytest.mark.parametrize(
+    "alias, expected_name",
+    [
+        ('"my col"', '"my col"'),
+        ('"select"', "SELECT"),
+        ('"class"', "CLASS"),
+        ('"列名"', '"列名"'),
+        ('"a""b"', '"a""b"'),
+        ('"""quoted"""', '"""quoted"""'),
+        ('"""a""b"""', '"""a""b"""'),
+    ],
+)
+@pytest.mark.parametrize("table_mode", [False, True])
+def test_postgres_column_names_needing_quotes(
+    session, postgres_udtf_configs, alias, expected_name, table_mode
+):
+    """SNOW-4537772: column names used to be emitted raw as Java fields and UDTF
+    output columns, so spaces, quotes, unicode and keywords failed to compile."""
+    # Table mode reads SELECT * FROM <table>, so a derived table exercises it
+    # without depending on session_init_statement during schema inference.
+    source = (
+        {"table": f"(select 1 as {alias}) t"}
+        if table_mode
+        else {"query": f"select 1 as {alias}"}
+    )
+    df = session.read.jdbc(
+        url=POSTGRES_URL,
+        udtf_configs=postgres_udtf_configs,
+        **source,
+    )
+    assert df.schema.names == [expected_name]
+    assert df.collect()[0][0] == 1
+
+
+def test_postgres_column_names_differing_by_case(session, postgres_udtf_configs):
+    df = session.read.jdbc(
+        url=POSTGRES_URL,
+        udtf_configs=postgres_udtf_configs,
+        query='select 1 as "a", 2 as "A"',
+    )
+    # "A" quoted is the same Snowflake identifier as A, so it shows unquoted.
+    assert df.schema.names == ['"a"', "A"]
+    assert tuple(df.collect()[0]) == (1, 2)
+
+
+@pytest.mark.parametrize("column_count", [250, 500])
+def test_postgres_wide_result(session, postgres_udtf_configs, column_count):
+    """SNOW-4537761: 250 columns with 30-character names used to exceed the UDTF
+    signature length limit (090248)."""
+    cols = ", ".join(
+        f"{i} as column_name_padded_to_thirty_{i:03d}" for i in range(column_count)
+    )
+    df = session.read.jdbc(
+        url=POSTGRES_URL,
+        udtf_configs=postgres_udtf_configs,
+        query=f"select {cols}",
+    )
+    assert list(df.collect()[0]) == list(range(column_count))
