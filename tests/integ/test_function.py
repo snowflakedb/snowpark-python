@@ -3062,9 +3062,9 @@ def test_try_to_double_decfloat(session, local_testing_mode):
                 df.select(f("a", col("fmt"))).collect()
 
 
-_NO_LOCAL_TESTING_FILE = (
+_NO_LOCAL_TESTING_FILE = pytest.mark.skipif(
     "config.getoption('local_testing_mode', default=False)",
-    "FILE type functions are not supported in local testing",
+    reason="FILE type functions are not supported in local testing",
 )
 
 
@@ -3080,7 +3080,7 @@ def file_stage(session, resources_path):
     yield stage
 
 
-@pytest.mark.skipif(*_NO_LOCAL_TESTING_FILE)
+@_NO_LOCAL_TESTING_FILE
 @pytest.mark.parametrize("func", [to_file, try_to_file])
 def test_to_file_forms(session, file_stage, func):
 
@@ -3105,7 +3105,7 @@ def test_to_file_forms(session, file_stage, func):
     assert json.loads(meta_row[0])["RELATIVE_PATH"] == "doc.pdf"
 
 
-@pytest.mark.skipif(*_NO_LOCAL_TESTING_FILE)
+@_NO_LOCAL_TESTING_FILE
 def test_try_to_file_null_and_invalid(session, file_stage):
     row = (
         session.range(1)
@@ -3124,7 +3124,7 @@ def test_try_to_file_null_and_invalid(session, file_stage):
         session.range(1).select(to_file(f"@{file_stage}", "missing.pdf")).collect()
 
 
-@pytest.mark.skipif(*_NO_LOCAL_TESTING_FILE)
+@_NO_LOCAL_TESTING_FILE
 @pytest.mark.parametrize(
     "pages, expected",
     [
@@ -3148,7 +3148,7 @@ def test_fl_filter_pages(session, file_stage, pages, expected):
     assert metadata["processedPageCount"] == expected
 
 
-@pytest.mark.skipif(*_NO_LOCAL_TESTING_FILE)
+@_NO_LOCAL_TESTING_FILE
 def test_fl_filter_pages_columns(session, file_stage):
 
     df = session.create_dataframe(
