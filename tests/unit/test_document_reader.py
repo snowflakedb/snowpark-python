@@ -680,36 +680,36 @@ class TestExtractWithSplitProcedureUsageComment:
         assert query.startswith("CALL MY_PROC(")
         assert query.endswith(usage_comment(options))
 
-    @pytest.mark.parametrize("token_usage", [True, False])
-    def test_the_call_passes_whether_to_ask_for_token_usage(self, token_usage):
-        # The second-to-last CALL argument is run()'s show_details.
+    @pytest.mark.parametrize(
+        "token_usage, external_stages, heic_conversion",
+        [
+            (True, True, True),
+            (False, True, True),
+            (True, False, True),
+            (True, True, False),
+        ],
+    )
+    def test_the_call_ends_with_the_session_switches(
+        self, token_usage, external_stages, heic_conversion
+    ):
+        # The last CALL arguments are run()'s show_details, external_stages and
+        # heic_conversion, in that order.
         session = mock.MagicMock()
         session.get_session_stage.return_value = "@~/session_stage"
         options = DocumentReaderOptions(
             parse_mode="none",
             extraction=ExtractionSpec.from_response_format({"name": "What is it?"}),
             token_usage=token_usage,
-        )
-        with mock.patch(
-            "snowflake.snowpark._internal.document_reader.register_extract_proc",
-            return_value="MY_PROC",
-        ):
-            extract_with_split_procedure(session, "@stage/invoices/", options)
-        assert session.sql.call_args[1]["params"][-2] is token_usage
-
-    @pytest.mark.parametrize("external_stages", [True, False])
-    def test_the_call_passes_the_external_stage_switch(self, external_stages):
-        # The last CALL argument is run()'s external_stages.
-        session = mock.MagicMock()
-        session.get_session_stage.return_value = "@~/session_stage"
-        options = DocumentReaderOptions(
-            parse_mode="none",
-            extraction=ExtractionSpec.from_response_format({"name": "What is it?"}),
             external_stages=external_stages,
+            heic_conversion=heic_conversion,
         )
         with mock.patch(
             "snowflake.snowpark._internal.document_reader.register_extract_proc",
             return_value="MY_PROC",
         ):
             extract_with_split_procedure(session, "@stage/invoices/", options)
-        assert session.sql.call_args[1]["params"][-1] is external_stages
+        assert session.sql.call_args[1]["params"][-3:] == [
+            token_usage,
+            external_stages,
+            heic_conversion,
+        ]

@@ -696,6 +696,7 @@ def extract_with_split_procedure(
         session.get_session_stage(),
         options.tokens_enabled,
         options.external_stages,
+        options.heic_conversion,
     ]
     df = session.sql(
         f"CALL {proc_name}({', '.join(['?'] * len(args))}) {usage_comment(options)}",
@@ -863,6 +864,7 @@ def register_extract_proc(session: "Session") -> str:
             StringType(),  # work_stage: where page ranges are staged
             BooleanType(),  # show_details: ask AI_COMPLETE for each call's token usage
             BooleanType(),  # external_stages: name an external stage's files by its URL
+            BooleanType(),  # heic_conversion: convert HEIC images to JPEG
         ],
         name=name,
         # HEIC images are converted by a UDF the procedure registers only when it meets

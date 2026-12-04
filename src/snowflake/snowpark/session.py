@@ -274,6 +274,10 @@ _PYTHON_SNOWPARK_DOCUMENTS_TOKEN_USAGE = "PYTHON_SNOWPARK_DOCUMENTS_TOKEN_USAGE"
 # reads. If turned off, the stage is not described and every file is named by the
 # stage's own name, as before external stages were supported.
 _PYTHON_SNOWPARK_DOCUMENTS_EXTERNAL_STAGES = "PYTHON_SNOWPARK_DOCUMENTS_EXTERNAL_STAGES"
+# parameter used to turn off the HEIC conversion of DataFrameReader.documents() schema
+# reads. If turned off, a HEIC or HEIF image is rejected as an unsupported file type and
+# no converter UDF is registered, as before the conversion was added.
+_PYTHON_SNOWPARK_DOCUMENTS_HEIC_CONVERSION = "PYTHON_SNOWPARK_DOCUMENTS_HEIC_CONVERSION"
 _PYTHON_SNOWPARK_USE_CTE_OPTIMIZATION_VERSION = (
     "PYTHON_SNOWPARK_USE_CTE_OPTIMIZATION_VERSION"
 )
@@ -828,6 +832,11 @@ class Session:
         self._documents_external_stages: bool = (
             self._conn._get_client_side_session_parameter(
                 _PYTHON_SNOWPARK_DOCUMENTS_EXTERNAL_STAGES, True
+            )
+        )
+        self._documents_heic_conversion: bool = (
+            self._conn._get_client_side_session_parameter(
+                _PYTHON_SNOWPARK_DOCUMENTS_HEIC_CONVERSION, True
             )
         )
         self._generate_multiline_queries: bool = (

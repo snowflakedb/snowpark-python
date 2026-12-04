@@ -179,6 +179,10 @@ class DocumentReaderOptions:
     # listed file by the stage's own name, without describing the stage, as reads did
     # before external stages were supported.
     external_stages: bool = True
+    # The session's PYTHON_SNOWPARK_DOCUMENTS_HEIC_CONVERSION switch: False rejects HEIC
+    # and HEIF images as unsupported, without converting them, as reads did before the
+    # conversion was added.
+    heic_conversion: bool = True
 
     @property
     def parse_enabled(self) -> bool:
@@ -249,11 +253,14 @@ class DocumentReaderOptions:
         cur_options: Dict[str, Any],
         token_usage: Any = True,
         external_stages: Any = True,
+        heic_conversion: Any = True,
     ) -> "DocumentReaderOptions":
         """The user options are SCHEMA and PROMPT; any other key is ignored, because
-        everything else is chosen by the reader. ``token_usage`` and
-        ``external_stages`` are the session's PYTHON_SNOWPARK_DOCUMENTS_TOKEN_USAGE and
-        PYTHON_SNOWPARK_DOCUMENTS_EXTERNAL_STAGES values, internal switches, not user
+        everything else is chosen by the reader. ``token_usage``,
+        ``external_stages`` and ``heic_conversion`` are the session's
+        PYTHON_SNOWPARK_DOCUMENTS_TOKEN_USAGE,
+        PYTHON_SNOWPARK_DOCUMENTS_EXTERNAL_STAGES and
+        PYTHON_SNOWPARK_DOCUMENTS_HEIC_CONVERSION values, internal switches, not user
         options (see ``_switch_on``)."""
         options = cls(
             extraction=ExtractionSpec.from_response_format(
@@ -262,6 +269,7 @@ class DocumentReaderOptions:
             prompt=cls._validated_prompt(cur_options),
             token_usage=cls._token_usage_on(token_usage),
             external_stages=cls._switch_on(external_stages),
+            heic_conversion=cls._switch_on(heic_conversion),
         )
         # With a schema or prompt the document goes to AI_COMPLETE as a FILE: parsing
         # flattens layout (table columns, printed section numbers) that the page image keeps.

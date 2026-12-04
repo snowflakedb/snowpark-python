@@ -2,6 +2,7 @@
 # Copyright (c) 2012-2025 Snowflake Computing Inc. All rights reserved.
 #
 
+import io
 import json
 import os
 import uuid
@@ -458,6 +459,49 @@ def test_token_switch_off_returns_a_schema_read_without_tokens(
     assert row["INVOICE_NUMBER"]
     assert row["TOTAL_AMOUNT"]
     assert row["_document_error"] is None
+
+
+# PYTHON_SNOWPARK_DOCUMENTS_HEIC_CONVERSION -- an internal kill switch for the HEIC
+# conversion of schema reads, read from the session's parameters like the token switch.
+_HEIC_SWITCH = "PYTHON_SNOWPARK_DOCUMENTS_HEIC_CONVERSION"
+
+
+def test_the_heic_switch_is_read_from_the_session_parameters(db_parameters):
+    params = {
+        **db_parameters,
+        "session_parameters": {
+            **(db_parameters.get("session_parameters") or {}),
+            _HEIC_SWITCH: False,
+        },
+    }
+    off = Session.builder.configs(params).create()
+    try:
+        assert off._documents_heic_conversion is False
+    finally:
+        off.close()
+
+
+@pytest.mark.udf
+def test_heic_switch_off_rejects_heic_as_before(session):
+    # Off, a HEIC image is an unsupported file type again, refused before its bytes
+    # are read, so any bytes stand in for one.
+    stage_name = Utils.random_stage_name()
+    session.sql(f"CREATE OR REPLACE TEMP STAGE {stage_name}").collect()
+    session.file.put_stream(
+        io.BytesIO(b"not read"), f"@{stage_name}/photo.heic", auto_compress=False
+    )
+    session._documents_heic_conversion = False
+    try:
+        rows = (
+            session.read.option("schema", INVOICE_SCHEMA)
+            .documents(f"@{stage_name}/")
+            .collect()
+        )
+    finally:
+        session._documents_heic_conversion = True
+        Utils.drop_stage(session, stage_name)
+    assert len(rows) == 1
+    assert "file type .heic is not supported" in rows[0]["_document_error"]
 
 
 @pytest.mark.udf

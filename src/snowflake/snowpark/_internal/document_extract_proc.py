@@ -1479,15 +1479,23 @@ class DocumentExtraction:
         work_stage: str,
         show_details: bool = True,
         external_stages: bool = True,
+        heic_conversion: bool = True,
     ) -> None:
         """Precompute the schema sent to the model (with the status field added and
         every scalar made nullable) and its instruction text. ``models`` are the
         candidates in order of preference; calls use the first until AI_COMPLETE reports
         it unknown (see ``model_missing``). ``show_details`` says whether calls ask for
         their token usage (``ai_complete_sql``). ``external_stages`` says whether an
-        external stage's files are named by its URL (``list_files``)."""
+        external stage's files are named by its URL (``list_files``).
+        ``heic_conversion`` says whether HEIC images are converted to JPEG or
+        rejected as unsupported (``load_file``)."""
         self.session = session
         self.external_stages = external_stages
+        self.supported_extensions = (
+            SUPPORTED_FILE_EXTENSIONS
+            if heic_conversion
+            else SUPPORTED_FILE_EXTENSIONS - HEIC_EXTENSIONS
+        )
         self.call_sql = ai_complete_sql(show_details)
         self.schema = response_format["schema"]
         self.sent_schema = with_status(response_format)["schema"]
@@ -1597,13 +1605,13 @@ class DocumentExtraction:
                 f"of {MAX_FILE_READ_BYTES} bytes",
             )
         extension = os.path.splitext(name)[1].lower()
-        if extension not in SUPPORTED_FILE_EXTENSIONS:
+        if extension not in self.supported_extensions:
             return FileState.failed_with(
                 name,
                 0,
                 max_calls_per_file,
                 f"file type {extension or '(none)'} is not supported; supported "
-                f"types are {', '.join(sorted(SUPPORTED_FILE_EXTENSIONS))}",
+                f"types are {', '.join(sorted(self.supported_extensions))}",
             )
         try:
             content = self.read_bytes(name)
@@ -2064,6 +2072,7 @@ def run(
     work_stage: str,
     show_details: bool = True,
     external_stages: bool = True,
+    heic_conversion: bool = True,
 ) -> DataFrame:
     """Extract the schema's fields from every file under ``path``; one output row per
     file, however many AI_COMPLETE calls it took.
@@ -2085,6 +2094,9 @@ def run(
         external_stages: whether an external stage's files are named by its URL;
             False (the session's external-stage switch off) names every file by the
             stage's own name, without describing the stage.
+        heic_conversion: whether HEIC and HEIF images are converted to JPEG; False
+            (the session's HEIC switch off) rejects them as unsupported file types,
+            without registering the converter UDF.
 
     Raises:
         NoModelAvailable (a RuntimeError): AI_COMPLETE knows none of ``models`` (not
@@ -2114,6 +2126,7 @@ def run(
         work_stage,
         show_details,
         external_stages,
+        heic_conversion,
     )
     # 1. List the files under the path, with their sizes.
     listed = extraction.list_files(path)

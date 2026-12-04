@@ -557,6 +557,31 @@ class TestExternalStageSwitch:
         assert _build({"EXTERNAL_STAGES": False}).external_stages is True
 
 
+# The session's PYTHON_SNOWPARK_DOCUMENTS_HEIC_CONVERSION switch, read like the token
+# switch: on by default, and False (or the string "false") turns it off.
+class TestHeicConversionSwitch:
+    def test_on_by_default(self):
+        assert _build({"SCHEMA": FLAT_SCHEMA}).heic_conversion is True
+
+    @pytest.mark.parametrize("value", [False, "false", "FALSE", " False "])
+    def test_the_switch_off(self, value):
+        options = DocumentReaderOptions.from_reader_options(
+            {"SCHEMA": FLAT_SCHEMA}, heic_conversion=value
+        )
+        assert options.heic_conversion is False
+
+    @pytest.mark.parametrize("value", [True, "true", None, 1])
+    def test_anything_else_leaves_it_on(self, value):
+        options = DocumentReaderOptions.from_reader_options(
+            {"SCHEMA": FLAT_SCHEMA}, heic_conversion=value
+        )
+        assert options.heic_conversion is True
+
+    def test_a_heic_conversion_reader_option_is_ignored(self):
+        read = {"SCHEMA": FLAT_SCHEMA, "HEIC_CONVERSION": False}
+        assert _build(read).heic_conversion is True
+
+
 # ---------------------------------------------------------------------------
 # ExtractionSpec.ai_complete_format -- AI_COMPLETE only accepts a JSON Schema.
 # A bare JSON-Schema dict (has a "properties" dict) is wrapped as given;
