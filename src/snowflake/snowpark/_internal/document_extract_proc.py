@@ -267,6 +267,13 @@ SUPPORTED_FILE_EXTENSIONS = frozenset(
 HEIC_EXTENSIONS = frozenset({".heic", ".heif"})
 MAX_IMAGE_BYTES = 3_500_000
 MAX_IMAGE_SIDE = 8000
+# The conversion runs in a temporary UDF (``register_heic_converter``) that takes the
+# HEIC bytes as a BINARY argument; a larger file is not sent to it. Phone photos are 2-15
+# MB; BINARY values of 34 MB were checked to pass.
+MAX_HEIC_BYTES = 30_000_000
+# Packages only the converter UDF loads, so a read without HEIC images never asks the
+# account for them.
+HEIC_PACKAGES = ["pillow", "pi-heif"]
 
 
 def encode_jpeg(image: Any) -> bytes:
@@ -294,6 +301,28 @@ def heic_to_jpeg(content: bytes) -> bytes:
 
     pi_heif.register_heif_opener()
     return encode_jpeg(Image.open(io.BytesIO(content)))
+
+
+def register_heic_converter(session: Session) -> str:
+    """Register ``heic_to_jpeg`` as a temporary BINARY -> BINARY UDF with
+    ``HEIC_PACKAGES`` and return its name. The function and the ones it calls are
+    pickled by value: this file is the procedure's handler, which the UDF's own
+    environment cannot import."""
+    import sys
+
+    import cloudpickle
+
+    from snowflake.snowpark.types import BinaryType
+
+    cloudpickle.register_pickle_by_value(sys.modules[__name__])
+    converter = session.udf.register(
+        heic_to_jpeg,
+        return_type=BinaryType(),
+        input_types=[BinaryType()],
+        packages=HEIC_PACKAGES,
+        is_permanent=False,
+    )
+    return converter.name
 
 
 # Every file is read whole into the procedure's memory before it is cut into parts, so a
@@ -1432,6 +1461,26 @@ class DocumentExtraction:
         self.throttle_wait = 0
         # Bytes of the file or part last staged for each (file, start, end) range.
         self.sent_bytes: Dict[Tuple[int, int, int], int] = {}
+        # The HEIC converter UDF's name once registered, or why it could not be: it is
+        # registered at the first HEIC image, at most once per read (``convert_heic``).
+        self.heic_converter: Optional[str] = None
+        self.heic_converter_error: Optional[str] = None
+
+    def convert_heic(self, content: bytes) -> bytes:
+        """``content``, a HEIC image, converted to JPEG by the converter UDF, which is
+        registered on first use. A registration that failed is not retried: every HEIC
+        image of the read raises its error."""
+        if self.heic_converter is None and self.heic_converter_error is None:
+            try:
+                self.heic_converter = register_heic_converter(self.session)
+            except Exception as exc:
+                self.heic_converter_error = f"the HEIC converter is unavailable: {exc}"
+        if self.heic_converter_error is not None:
+            raise RuntimeError(self.heic_converter_error)
+        row = self.session.sql(
+            f"SELECT {self.heic_converter}(?)", params=[content]
+        ).collect()[0]
+        return bytes(row[0])
 
     def model_missing(
         self, file: FileState, submitted: Submitted, error: Optional[str]
@@ -1538,9 +1587,18 @@ class DocumentExtraction:
     ) -> FileState:
         """The HEIC image ``name`` (its bytes ``content``) as a one-page ``FileState``
         whose JPEG conversion is staged on the work stage, next to the page-range parts,
-        and sent in its place; a ``failed`` one when it cannot be converted or staged."""
+        and sent in its place; a ``failed`` one when it is over ``MAX_HEIC_BYTES`` or
+        cannot be converted or staged."""
+        if len(content) > MAX_HEIC_BYTES:
+            return FileState.failed_with(
+                name,
+                len(content),
+                max_calls_per_file,
+                f"HEIC image is {len(content)} bytes, larger than the supported maximum "
+                f"of {MAX_HEIC_BYTES} bytes",
+            )
         try:
-            jpeg = heic_to_jpeg(content)
+            jpeg = self.convert_heic(content)
         except Exception as exc:
             return FileState.failed_with(
                 name,
