@@ -17,6 +17,11 @@
 - Fixed a bug in `DataFrameReader.jdbc` where `session_init_statement` and `query_timeout` were not applied during schema inference.
 - Fixed `DataFrameReader.jdbc` compilation errors for special-character, keyword and case-distinct column names, and function-signature length errors for wide tables.
 
+#### Dependency Updates
+
+- Updated dependency of `snowflake-connector-python>=3.17.0,!=5.0.*,!=5.1.*,<6.0.0`.
+- Added `packaging` as a direct dependency. Snowpark imports it, and `snowflake-connector-python` 5.x no longer provides it transitively.
+
 ## 1.59.0 (2026-11-30)
 
 ### Snowpark Python API Updates

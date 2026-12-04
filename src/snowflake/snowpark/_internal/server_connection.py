@@ -128,6 +128,16 @@ def _build_put_statement(
     return final_statement
 
 
+def _attach_query(error: Error, query: str) -> None:
+    """Records the sql that was sent on a query error that does not carry it.
+
+    Connector 5.2 and older 5.x releases do not set ``query`` on query errors, while the
+    error tracing to DataFrames uses it to tell which statement failed.
+    """
+    if getattr(error, "query", None) is None:
+        error.query = query
+
+
 class ServerConnection:
     class _Decorator:
         @classmethod
@@ -294,7 +304,11 @@ class ServerConnection:
         query_params: Optional[Sequence[Any]] = None,
         **kwargs: dict,
     ) -> Union[List[ResultMetadata], List["ResultMetadataV2"]]:
-        result_metadata = run_new_describe(cursor, query, query_params)
+        try:
+            result_metadata = run_new_describe(cursor, query, query_params)
+        except Error as err:
+            _attach_query(err, query)
+            raise
 
         with self._lock:
             for listener in filter(
@@ -460,6 +474,8 @@ class ServerConnection:
         except Exception as ex:
             notify_kwargs["requestId"] = None
             notify_kwargs["exception"] = ex
+            if isinstance(ex, Error):
+                _attach_query(ex, query)
             sfqid = ex.sfqid if isinstance(ex, Error) else None
             err_query = ex.query if isinstance(ex, Error) else query
             self.notify_query_listeners(
@@ -488,6 +504,7 @@ class ServerConnection:
         try:
             results_cursor = self._cursor.execute_async(query, **kwargs)
         except Error as err:
+            _attach_query(err, query)
             self.notify_query_listeners(
                 QueryRecord(err.sfqid, err.query), is_error=True, **notify_kwargs
             )
@@ -1012,11 +1029,19 @@ class ServerConnection:
         """It doesn't go to Snowflake to retrieve the session parameter.
         Use this only when you know the Snowflake session parameter is sent to the client when a session/connection is created.
         """
-        return (
+        value = (
             self._conn._session_parameters.get(name, default_value)
             if self._conn._session_parameters
             else default_value
         )
+        # Connector 5 returns a parameter that the server does not define as the string it
+        # was sent as, e.g. "false" for False, which is truthy.
+        if isinstance(default_value, bool) and isinstance(value, str):
+            if value.lower() == "true":
+                return True
+            if value.lower() == "false":
+                return False
+        return value
 
 
 def _json_fallback(
