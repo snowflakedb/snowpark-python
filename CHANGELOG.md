@@ -17,6 +17,12 @@
 - Fixed a bug in `DataFrameReader.jdbc` where `session_init_statement` and `query_timeout` were not applied during schema inference.
 - Fixed `DataFrameReader.jdbc` compilation errors for special-character, keyword and case-distinct column names, and function-signature length errors for wide tables.
 
+### Snowpark Local Testing Updates
+
+#### Bug Fixes
+
+- Fixed a bug where the local `SnowflakeFile` implementation raised `AttributeError` in `close()` when its constructor failed, which Python 3.14 reports as "Exception ignored while finalizing file" after the original error. Constructing a `SnowflakeFile` with an unsupported mode now raises a `ValueError` instead of failing later with an `AttributeError`.
+
 ## 1.59.0 (2026-11-30)
 
 ### Snowpark Python API Updates
