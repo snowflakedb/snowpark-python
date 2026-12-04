@@ -120,8 +120,10 @@ class CustomPartitionReader:
                         produced_output = True
                         yield rows_to_arrow_table(rows, matcher, partition_idx)
                         rows = []
-                    produced_output = True
-                    yield arrow_to_staged_table(item, matcher, partition_idx)
+                    table = arrow_to_staged_table(item, matcher, partition_idx)
+                    # empty tables are not staged, so they don't make a retry unsafe
+                    produced_output = produced_output or table.num_rows > 0
+                    yield table
                 else:
                     rows.append(to_row_tuple(item, matcher))
                     if len(rows) >= self.batch_size:

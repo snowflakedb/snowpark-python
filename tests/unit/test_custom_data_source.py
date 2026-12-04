@@ -375,9 +375,11 @@ def test_arrow_to_staged_table():
     assert conversion.arrow_to_staged_table(positional, matcher, 0).to_pylist() == [
         {"ID": 1, "M": None, "TS": "x", "S": "s"}
     ]
-    with pytest.raises(SnowparkDataframeReaderException, match="don't include"):
+    with pytest.raises(
+        SnowparkDataframeReaderException, match="partition 3 .*don't include"
+    ):
         conversion.arrow_to_staged_table(
-            pa.record_batch({"id": pa.array([1])}), matcher, 0
+            pa.record_batch({"id": pa.array([1])}), matcher, 3
         )
 
 
@@ -484,6 +486,24 @@ def test_custom_partition_reader_batches():
     assert [r["ID"] for t in tables for r in t.to_pylist()] == [1, 2, 3, 4, 5]
     assert reader.data_to_parquet_bytesio(tables[0]) is not None
     assert reader.data_to_parquet_bytesio(tables[0].slice(0, 0)) is None
+
+
+@requires_pyarrow
+def test_empty_arrow_tables_dont_make_retries_unsafe():
+    class Reader(DataSourceReader):
+        def read(self, partition):
+            yield pa.table(
+                {"id": pa.array([], pa.int64()), "Name": pa.array([], pa.string())}
+            )
+            raise ConnectionError("transient")
+
+    reader = _partition_reader(Reader())
+    with pytest.raises(
+        Exception, match="partition 2 of the custom data source"
+    ) as info:
+        list(reader.read((2, cloudpickle.dumps(None))))
+    assert not isinstance(info.value, SnowparkDataframeReaderException)
+    assert isinstance(info.value.__cause__, ConnectionError)
 
 
 @requires_pyarrow
@@ -740,6 +760,26 @@ def test_dumps_error_mentions_module_level_variables():
         (DoubleType(), pa.array(["1.5"])),
         (BooleanType(), pa.array(["true"])),
         (BooleanType(), pa.array([1])),
+    ]
+    + [
+        (datatype, column)
+        for datatype in (LongType(), DoubleType(), DecimalType(10, 2))
+        for column in (
+            pa.array([datetime.datetime(2020, 1, 2, 3, 4, 5)]),
+            pa.array([datetime.date(2020, 1, 2)]),
+            pa.array([datetime.time(1, 2, 3)]),
+            pa.array([datetime.timedelta(seconds=5)]),
+        )
+    ]
+    + [
+        (StringType(), column)
+        for column in (
+            pa.array([True]),
+            pa.array([datetime.datetime(2020, 1, 2, 3, 4, 5)]),
+            pa.array([datetime.date(2020, 1, 2)]),
+            pa.array([datetime.time(1, 2, 3)]),
+            pa.array([datetime.timedelta(seconds=5)]),
+        )
     ],
 )
 def test_arrow_rejects_conversions_that_rows_reject(datatype, column):
@@ -748,6 +788,15 @@ def test_arrow_rejects_conversions_that_rows_reject(datatype, column):
         SnowparkDataframeReaderException, match="column C .* partition 4"
     ):
         conversion.arrow_to_staged_table(pa.record_batch({"c": column}), matcher, 4)
+
+
+@requires_pyarrow
+def test_arrow_integers_are_cast_to_strings():
+    matcher = FieldMatcher(StructType([StructField("C", StringType())]))
+    table = conversion.arrow_to_staged_table(
+        pa.record_batch({"c": pa.array([1, None])}), matcher, 0
+    )
+    assert table.to_pylist() == [{"C": "1"}, {"C": None}]
 
 
 @requires_pyarrow
@@ -794,7 +843,7 @@ def test_to_bool_numpy():
 
 
 @requires_pyarrow
-def test_boolean_values_are_converted_like_in_all_modes():
+def test_boolean_columns_accept_only_booleans():
     schema = StructType([StructField("B", BooleanType())])
     matcher = FieldMatcher(schema)
     assert conversion.rows_to_arrow_table(
@@ -1111,3 +1160,54 @@ def test_booleans_in_numeric_columns():
             conversion.arrow_to_staged_table(
                 pa.record_batch({"a": pa.array([True])}), matcher, 0
             )
+
+
+def _reader_with_datasource(*classes):
+    from snowflake.snowpark.dataframe_reader import DataFrameReader
+
+    session = mock.MagicMock()
+    session.datasource = DataSourceRegistration(session)
+    for cls in classes:
+        session.datasource.register(cls)
+    return DataFrameReader(session)
+
+
+def _loaded_args(reader, *args):
+    with mock.patch(
+        "snowflake.snowpark._internal.data_source.custom.ingestion.read_custom_data_source"
+    ) as read:
+        reader.load(*args)
+    return read.call_args
+
+
+def test_reader_format_accepts_class_with_reserved_name():
+    class Csv(SimpleDataSource):
+        @classmethod
+        def name(cls):
+            return "csv"
+
+    reader = _reader_with_datasource().format(Csv)
+    call = _loaded_args(reader)
+    assert call.args[1] is Csv
+
+
+def test_reader_format_unregistered_name():
+    reader = _reader_with_datasource()
+    with pytest.raises(ValueError, match="Invalid format 'unregistered'") as info:
+        reader.format("unregistered")
+    assert "session.datasource.register()" in str(info.value)
+    reader = _reader_with_datasource(SimpleDataSource)
+    with pytest.raises(ValueError, match="registered custom data sources") as info:
+        reader.format("unregistered")
+    assert "simpledatasource" in str(info.value)
+
+
+def test_reader_options_are_case_insensitive_and_path_overrides():
+    reader = _reader_with_datasource(SimpleDataSource).format("SimpleDataSource")
+    reader.option("Key", 1).option("KEY", 2).option("key", 3).option("PATH", "old")
+    call = _loaded_args(reader, "new")
+    # the explicit path comes last, so it wins once the options are case-insensitive
+    assert list(call.args[2].items()) == [("key", 3), ("PATH", "old"), ("path", "new")]
+    assert split_options(call.args[2])[0] == {"key": "3", "path": "new"}
+    call = _loaded_args(reader)
+    assert call.args[2] == {"key": 3, "PATH": "old"}

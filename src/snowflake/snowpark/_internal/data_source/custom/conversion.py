@@ -443,7 +443,9 @@ def rows_to_arrow_table(
     return pa.Table.from_arrays(arrays, names=matcher.names)
 
 
-def _arrow_column_indices(column_names: List[str], matcher: FieldMatcher) -> List[int]:
+def _arrow_column_indices(
+    column_names: List[str], matcher: FieldMatcher, partition_idx: int
+) -> List[int]:
     indices = matcher.match(column_names)
     if all(i is not None for i in indices):
         return indices
@@ -452,8 +454,8 @@ def _arrow_column_indices(column_names: List[str], matcher: FieldMatcher) -> Lis
         return list(range(len(column_names)))
     missing = [n for n, i in zip(matcher.names, indices) if i is None]
     raise SnowparkDataframeReaderException(
-        f"DataSourceReader.read() yielded Arrow data with columns {column_names}, which don't "
-        f"include the schema fields {missing}."
+        f"DataSourceReader.read() yielded Arrow data for partition {partition_idx} with columns "
+        f"{column_names}, which don't include the schema fields {missing}."
     )
 
 
@@ -517,10 +519,19 @@ def _check_arrow_source_type(
     elif isinstance(datatype, BooleanType):
         rejected = not (pa.types.is_boolean(arrow_type) or pa.types.is_null(arrow_type))
     elif isinstance(datatype, (_IntegralType, _FractionalType)):
-        # rows convert strings to decimals. Booleans are loaded as 0 and 1 into integer columns only
-        rejected = (is_text and not isinstance(datatype, DecimalType)) or (
-            pa.types.is_boolean(arrow_type) and isinstance(datatype, _FractionalType)
+        # rows convert strings to decimals. Booleans are loaded as 0 and 1 into integer columns only,
+        # and temporal values are not numbers
+        rejected = (
+            (is_text and not isinstance(datatype, DecimalType))
+            or (
+                pa.types.is_boolean(arrow_type)
+                and isinstance(datatype, _FractionalType)
+            )
+            or pa.types.is_temporal(arrow_type)
         )
+    elif isinstance(datatype, StringType):
+        # rows don't convert booleans or temporal values to strings
+        rejected = pa.types.is_boolean(arrow_type) or pa.types.is_temporal(arrow_type)
     else:
         rejected = False
     if rejected:
@@ -546,7 +557,7 @@ def arrow_to_staged_table(
     staging column types."""
     import pyarrow as pa
 
-    indices = _arrow_column_indices(list(data.schema.names), matcher)
+    indices = _arrow_column_indices(list(data.schema.names), matcher, partition_idx)
     arrays = []
     for field, col_idx in zip(matcher.fields, indices):
         column = data.column(col_idx)
