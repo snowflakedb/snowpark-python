@@ -1138,7 +1138,8 @@ class DataFrameReader:
 
         Args:
             path: The stage location of a file, or a stage location that has files.
-             This parameter is required for all formats except dbapi.
+             This parameter is required for all formats except dbapi and custom data sources.
+             For a custom data source, it is optional and is passed to the data source as the ``path`` option.
 
         Returns:
             a :class:`DataFrame` that is set up to load data from the specified file(s) in a Snowflake stage.
@@ -1696,6 +1697,9 @@ class DataFrameReader:
         Special PySpark compatibility option:
             - ``as-of-timestamp``: Automatically sets ``time_travel_mode`` to "at" and uses the
               provided timestamp. Cannot be used with ``time_travel_mode="before"``.
+
+        For a custom data source, all options are passed to the data source (case-insensitive),
+        except options starting with ``snowpark.``, which configure the read.
 
         Args:
             key: Name of the option (e.g. ``compression``, ``skip_header``, ``time_travel_mode``, etc.).

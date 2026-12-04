@@ -297,11 +297,18 @@ def _mock_ingestion(
         try:
             for row in normalize_items(reader.read(partition), matcher, idx):
                 check_not_null(row, matcher)
-                rows.append(convert_row(row, converters))
+                rows.append(convert_row(row, converters, matcher.fields, idx))
         except SnowparkDataframeReaderException:
             raise
         except Exception as exc:
             raise SnowparkDataframeReaderException(
                 f"Failed to read partition {idx} of the custom data source: {exc!r}"
             ) from exc
-    return session.create_dataframe(rows, schema=schema, _emit_ast=_emit_ast)
+    try:
+        return session.create_dataframe(rows, schema=schema, _emit_ast=_emit_ast)
+    except SnowparkDataframeReaderException:
+        raise
+    except Exception as exc:
+        raise SnowparkDataframeReaderException(
+            f"Failed to load the data read from the custom data source into a DataFrame: {exc!r}"
+        ) from exc

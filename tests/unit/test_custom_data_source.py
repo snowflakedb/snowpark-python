@@ -41,6 +41,7 @@ from snowflake.snowpark.exceptions import SnowparkDataframeReaderException
 from snowflake.snowpark.row import Row
 from snowflake.snowpark.types import (
     ArrayType,
+    BinaryType,
     BooleanType,
     DateType,
     DecFloatType,
@@ -152,6 +153,9 @@ def test_split_options_defaults():
         ({"snowpark.max_workers": 2.9}, ValueError, "snowpark.max_workers.*integer"),
         ({"snowpark.batch_size": float("nan")}, ValueError, "snowpark.batch_size"),
         ({"snowpark.batch_size": True}, TypeError, "must be an integer"),
+        ({"snowpark.batch_size": decimal.Decimal("2.9")}, ValueError, "integer"),
+        ({"snowpark.batch_size": decimal.Decimal("NaN")}, ValueError, "integer"),
+        ({"snowpark.batch_size": float("inf")}, ValueError, "integer"),
         ({"snowpark.fetch_with_process": "yes"}, TypeError, "must be a boolean"),
         ({1: "a"}, TypeError, "Option names must be strings"),
     ],
@@ -162,8 +166,17 @@ def test_split_options_invalid(options, error, match):
 
 
 def test_split_options_integral_values():
-    for value in (2, 2.0, "2", " 2 "):
+    for value in (2, 2.0, "2", " 2 ", decimal.Decimal("2")):
         assert split_options({"snowpark.max_workers": value})[1].max_workers == 2
+
+
+def test_split_options_rejects_non_integral_numpy_floats():
+    np = pytest.importorskip("numpy")
+    for value in (np.float32(2.9), np.float64(2.5)):
+        with pytest.raises(ValueError, match="must be an integer"):
+            split_options({"snowpark.max_workers": value})
+    assert split_options({"snowpark.max_workers": np.float32(2)})[1].max_workers == 2
+    assert split_options({"snowpark.max_workers": np.int64(2)})[1].max_workers == 2
 
 
 def test_input_partition():
@@ -633,14 +646,14 @@ def test_dumps_unpicklable():
 
 
 def test_decimal_converter_with_38_digits():
-    convert = conversion._decimal_converter(2)
+    convert = conversion._decimal_converter(38, 2)
     assert convert(decimal.Decimal("1" * 36 + ".005")) == decimal.Decimal(
         "1" * 36 + ".01"
     )
-    assert conversion._decimal_converter(10)(
+    assert conversion._decimal_converter(38, 10)(
         decimal.Decimal("12345678901234567890123456.1234567890")
     ) == decimal.Decimal("12345678901234567890123456.1234567890")
-    assert conversion._decimal_converter(0)(decimal.Decimal(10**35)) == 10**35
+    assert conversion._decimal_converter(38, 0)(decimal.Decimal(10**35)) == 10**35
 
 
 @requires_pyarrow
@@ -898,3 +911,103 @@ def test_semi_structured_values_accept_numpy_scalars():
     assert conversion._json_dumps(decimal.Decimal("1.5")) == json.dumps(
         decimal.Decimal("1.5"), cls=conversion.PythonObjJSONEncoder
     )
+
+
+@pytest.mark.parametrize(
+    "datatype, value",
+    [
+        (DateType(), 5),
+        (DateType(), 5.5),
+        (DateType(), True),
+        (TimeType(), 5),
+        (TimeType(), True),
+        (TimeType(), datetime.datetime(2024, 1, 1, 3)),
+        (TimeType(), datetime.date(2024, 1, 1)),
+        (TimestampType(), 5),
+        (TimestampType(), b"2024-01-01"),
+        (BinaryType(), 5),
+        (LongType(), 2**63),
+        (LongType(), -(2**63) - 1),
+        (LongType(), 1e30),
+        (LongType(), decimal.Decimal(2**70)),
+        (DecimalType(5, 2), decimal.Decimal("12345.67")),
+        (DecimalType(5, 2), 1000),
+        (DecimalType(5, 2), decimal.Decimal("NaN")),
+        (DecimalType(5, 2), float("inf")),
+        (DecimalType(5, 2), True),
+    ],
+)
+def test_converters_reject_values_that_staging_rejects(datatype, value):
+    schema = StructType([StructField("A", datatype)])
+    (converter,) = value_converters(schema)
+    with pytest.raises(ValueError):
+        converter(value)
+    # staging rows fails with an error that names the column
+    with pytest.raises(SnowparkDataframeReaderException, match="column A"):
+        conversion.rows_to_arrow_table([(value,)], FieldMatcher(schema), 0)
+    # convert_row, used by local testing, names the column too
+    with pytest.raises(SnowparkDataframeReaderException, match="column A"):
+        convert_row((value,), [converter], schema.fields, 3)
+
+
+def test_converters_accept_values_that_staging_accepts():
+    day = datetime.date(2024, 1, 2)
+
+    def convert(datatype, value):
+        schema = StructType([StructField("A", datatype)])
+        return value_converters(schema)[0](value)
+
+    assert convert(DateType(), "2024-01-02") == day
+    assert convert(DateType(), datetime.datetime(2024, 1, 2, 3)) == day
+    assert convert(TimeType(), "01:02:03") == datetime.time(1, 2, 3)
+    assert convert(BinaryType(), "abc") == b"abc"
+    assert convert(BinaryType(), bytearray(b"abc")) == b"abc"
+    assert convert(LongType(), 2**63 - 1) == 2**63 - 1
+    assert convert(LongType(), -(2**63)) == -(2**63)
+    assert convert(DecimalType(5, 2), "123.455") == decimal.Decimal("123.46")
+    assert convert(TimestampType(), day) == datetime.datetime(2024, 1, 2)
+    now = datetime.datetime(2024, 1, 2, 3)
+    assert convert(TimestampType(), now) is now
+    assert convert(TimestampType(), "2024-01-02 03:04:05") == "2024-01-02 03:04:05"
+
+
+@requires_pyarrow
+def test_arrow_conversions_match_rows():
+    import pyarrow as pa
+
+    def staged(datatype, column):
+        schema = StructType([StructField("A", datatype)])
+        table = conversion.arrow_to_staged_table(
+            pa.table({"A": column}), FieldMatcher(schema), 0
+        )
+        return table.column(0).to_pylist()
+
+    # strings are staged as times, like the strings of rows
+    assert staged(TimeType(), pa.array(["12:34:56"])) == [datetime.time(12, 34, 56)]
+    assert staged(TimeType(), pa.array(["12:34:56"], pa.large_string())) == [
+        datetime.time(12, 34, 56)
+    ]
+    # lossy casts that rows accept
+    assert staged(DoubleType(), pa.array([2**60 + 1])) == [float(2**60 + 1)]
+    assert staged(TimeType(), pa.array([1], pa.time64("ns"))) == [datetime.time(0)]
+    # casts that stay safe
+    with pytest.raises(SnowparkDataframeReaderException, match="column A"):
+        staged(LongType(), pa.array([1.5]))
+    # sources that rows reject
+    for datatype in (TimestampType(), DateType(), TimeType()):
+        with pytest.raises(
+            SnowparkDataframeReaderException, match="can't be converted"
+        ):
+            staged(datatype, pa.array([b"2024-01-02"]))
+    for column in (
+        pa.array([datetime.datetime(2024, 1, 1)], pa.timestamp("us")),
+        pa.array([datetime.datetime(2024, 1, 1)], pa.timestamp("us", tz="UTC")),
+    ):
+        with pytest.raises(
+            SnowparkDataframeReaderException, match="can't be converted"
+        ):
+            staged(TimeType(), column)
+    # decimals follow the precision of the column
+    with pytest.raises(SnowparkDataframeReaderException, match="doesn't fit"):
+        staged(DecimalType(5, 2), pa.array([decimal.Decimal("12345.67")]))
+    assert staged(BinaryType(), pa.array(["abc"])) == [b"abc"]

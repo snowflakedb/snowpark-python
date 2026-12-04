@@ -1,6 +1,8 @@
 #
 # Copyright (c) 2012-2025 Snowflake Computing Inc. All rights reserved.
 #
+import decimal
+import numbers
 import os
 from dataclasses import dataclass
 from typing import Any, Iterator, Mapping, Optional, Tuple
@@ -75,19 +77,22 @@ def _parse_bool(key: str, value: Any) -> bool:
 
 
 def _parse_positive_int(key: str, value: Any) -> int:
-    try:
-        if isinstance(value, bool):
-            raise ValueError
-        if isinstance(value, float) and not value.is_integer():
-            # int() would silently truncate fractions like 2.9
-            not_integral = True
-        else:
-            not_integral = False
-            result = int(value)
-    except (TypeError, ValueError, OverflowError):
+    if isinstance(value, bool):
         raise TypeError(f"Option '{key}' must be an integer, got {value!r}.")
-    if not_integral:
-        raise ValueError(f"Option '{key}' must be an integer, got {value!r}.")
+    if isinstance(value, (numbers.Real, decimal.Decimal)):
+        try:
+            integral = int(value) == value  # int() raises for NaN and infinity
+        except (ValueError, OverflowError):
+            integral = False
+        if not integral:
+            # int() would silently truncate fractions like 2.9
+            raise ValueError(f"Option '{key}' must be an integer, got {value!r}.")
+        result = int(value)
+    else:
+        try:
+            result = int(value)
+        except (TypeError, ValueError, OverflowError):
+            raise TypeError(f"Option '{key}' must be an integer, got {value!r}.")
     if result <= 0:
         raise ValueError(f"Option '{key}' must be a positive integer, got {value!r}.")
     return result

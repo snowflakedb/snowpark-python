@@ -97,8 +97,8 @@ def staging_schema(schema: StructType) -> StructType:
 
 
 def value_converters(schema: StructType) -> List[Optional[Callable[[Any], Any]]]:
-    """For each schema field, the converter for the Python values of integer, decimal, date and
-    time columns, or ``None``. They match the conversions local ingestion applies when it stages
+    """For each schema field, the converter for the Python values of integer, decimal, binary,
+    date, time and timestamp columns, or ``None``. They match the conversions local ingestion applies when it stages
     the values, and are used by local testing to return the same values."""
     return [_value_converter(field.datatype) for field in schema.fields]
 
@@ -107,13 +107,17 @@ def _value_converter(datatype: DataType) -> Optional[Callable[[Any], Any]]:
     if isinstance(datatype, _IntegralType):
         return _to_integer
     if isinstance(datatype, DecimalType):
-        return _decimal_converter(datatype.scale)
+        return _decimal_converter(datatype.precision, datatype.scale)
     if isinstance(datatype, _FractionalType):
         return _to_float
+    if isinstance(datatype, BinaryType):
+        return _to_binary
     if isinstance(datatype, DateType):
         return _to_date
     if isinstance(datatype, TimeType):
         return _to_time
+    if isinstance(datatype, TimestampType):
+        return _to_timestamp_datetime
     if isinstance(datatype, BooleanType):
         return _to_bool
     if is_semi_structured(datatype):
@@ -139,12 +143,25 @@ def check_not_null(row: Tuple, matcher: "FieldMatcher") -> None:
 
 
 def convert_row(
-    row: Tuple, converters: Sequence[Optional[Callable[[Any], Any]]]
+    row: Tuple,
+    converters: Sequence[Optional[Callable[[Any], Any]]],
+    fields: Optional[Sequence[StructField]] = None,
+    partition_idx: int = 0,
 ) -> Tuple:
-    return tuple(
-        value if converter is None or value is None else converter(value)
-        for value, converter in zip(row, converters)
-    )
+    """Converts the values of a row. If ``fields`` is given, errors name the column and partition,
+    like the errors of staged reads."""
+    result = []
+    for i, (value, converter) in enumerate(zip(row, converters)):
+        if converter is None or value is None:
+            result.append(value)
+            continue
+        try:
+            result.append(converter(value))
+        except Exception as exc:
+            if fields is None:
+                raise
+            raise _conversion_error(fields[i], partition_idx, exc) from exc
+    return tuple(result)
 
 
 def is_arrow_data(item: Any) -> bool:
@@ -265,31 +282,68 @@ def _json_dumps(value: Any) -> Optional[str]:
 
 
 def _to_date(value: Any) -> Any:
+    # integers and floats are not days since the epoch
     if isinstance(value, datetime.datetime):
         return value.date()
+    if isinstance(value, datetime.date):
+        return value
     if isinstance(value, str):
         return datetime.date.fromisoformat(value)
-    return value
+    raise ValueError(f"{value!r} is not a date, datetime or ISO date string")
 
 
 def _to_time(value: Any) -> Any:
+    # datetimes (timestamps), integers and floats are not times
+    if isinstance(value, datetime.time):
+        return value
     if isinstance(value, str):
         return datetime.time.fromisoformat(value)
+    raise ValueError(f"{value!r} is not a time or ISO time string")
+
+
+def _to_timestamp_datetime(value: Any) -> Any:
+    # live reads load dates as midnight timestamps
+    _check_timestamp_input(value)
+    if isinstance(value, datetime.date) and not isinstance(value, datetime.datetime):
+        return datetime.datetime.combine(value, datetime.time.min)
     return value
+
+
+def _to_binary(value: Any) -> Any:
+    # strings are staged as their UTF-8 bytes
+    if isinstance(value, str):
+        return value.encode("utf-8")
+    if isinstance(value, (bytes, bytearray)):
+        return value
+    if isinstance(value, memoryview):
+        return bytes(value)
+    raise ValueError(f"{value!r} is not binary data or a string")
+
+
+def _check_timestamp_input(value: Any) -> None:
+    if not isinstance(value, (str, datetime.date)):
+        raise ValueError(f"{value!r} is not a datetime, date or timestamp string")
 
 
 def _to_timestamp_string(value: Any) -> Any:
     # timestamps are staged as ISO strings so that COPY INTO keeps the time zone offset for
     # TIMESTAMP_TZ and interprets naive values in the session time zone for TIMESTAMP_LTZ
-    if isinstance(value, (datetime.datetime, datetime.date)):
+    _check_timestamp_input(value)
+    if isinstance(value, datetime.date):
         return value.isoformat()
     return value
 
 
-def _decimal_converter(scale: int) -> Callable[[Any], Any]:
+def _is_bool(value: Any) -> bool:
+    return isinstance(value, bool) or type(value).__name__ in ("bool_", "bool")
+
+
+def _decimal_converter(precision: int, scale: int) -> Callable[[Any], Any]:
     quantum = decimal.Decimal(1).scaleb(-scale)
 
     def convert(value: Any) -> Any:
+        if _is_bool(value):
+            raise ValueError(f"{value!r} is not a number")
         if isinstance(value, numbers.Integral) and not isinstance(value, bool):
             # includes numpy integers, which pyarrow doesn't accept for decimals
             value = decimal.Decimal(int(value))
@@ -301,10 +355,24 @@ def _decimal_converter(scale: int) -> Callable[[Any], Any]:
             # the default precision of 28 digits is less than the 38 digits of a Snowflake decimal
             with decimal.localcontext() as ctx:
                 ctx.prec = decimal.MAX_PREC
-                return value.quantize(quantum, rounding=decimal.ROUND_HALF_UP)
+                if not value.is_finite():
+                    raise ValueError(f"{value!r} is not a finite number")
+                value = value.quantize(quantum, rounding=decimal.ROUND_HALF_UP)
+            if len(value.as_tuple().digits) > precision:
+                raise ValueError(
+                    f"{value!r} doesn't fit into {precision} digits, "
+                    f"{scale} of them after the decimal point"
+                )
         return value
 
     return convert
+
+
+def _check_int64(original: Any, result: int) -> int:
+    # integral columns are staged as 64-bit integers
+    if not -(2**63) <= result < 2**63:
+        raise ValueError(f"{original!r} is out of range for a 64-bit integer column")
+    return result
 
 
 def _to_integer(value: Any) -> Any:
@@ -313,7 +381,7 @@ def _to_integer(value: Any) -> Any:
     if isinstance(value, (str, bytes)):
         raise ValueError(f"{value!r} is not an integer")
     if isinstance(value, int):  # includes bool
-        return int(value)
+        return _check_int64(value, int(value))
     if isinstance(value, (decimal.Decimal, numbers.Real)):
         try:
             integral = value == int(value)  # int() raises for NaN and infinity
@@ -321,7 +389,7 @@ def _to_integer(value: Any) -> Any:
             integral = False
         if not integral:
             raise ValueError(f"{value!r} is not an integer")
-        return int(value)
+        return _check_int64(value, int(value))
     return value
 
 
@@ -336,7 +404,7 @@ def _to_string(value: Any) -> Any:
 
 def _to_bool(value: Any) -> Any:
     # pyarrow rejects integers and strings for booleans
-    if isinstance(value, bool) or type(value).__name__ in ("bool_", "bool"):
+    if _is_bool(value):
         return bool(value)
     raise ValueError(f"{value!r} is not a boolean")
 
@@ -361,14 +429,14 @@ def _arrow_type_and_converter(
         return pa.int64(), _to_integer
     if isinstance(datatype, DecimalType):
         return pa.decimal128(datatype.precision, datatype.scale), _decimal_converter(
-            datatype.scale
+            datatype.precision, datatype.scale
         )
     if isinstance(datatype, _FractionalType):
         return pa.float64(), _to_float
     if isinstance(datatype, StringType):
         return pa.string(), None
     if isinstance(datatype, BinaryType):
-        return pa.binary(), None
+        return pa.binary(), _to_binary
     if isinstance(datatype, BooleanType):
         return pa.bool_(), _to_bool
     if isinstance(datatype, DateType):
@@ -475,7 +543,14 @@ def _check_arrow_source_type(
         or pa.types.is_large_binary(arrow_type)
     )
     if isinstance(datatype, (TimestampType, DateType, TimeType)):
-        rejected = pa.types.is_integer(arrow_type) or pa.types.is_floating(arrow_type)
+        # rows don't convert numbers or binary data to these types, and timestamps are not times
+        rejected = (
+            pa.types.is_integer(arrow_type)
+            or pa.types.is_floating(arrow_type)
+            or pa.types.is_binary(arrow_type)
+            or pa.types.is_large_binary(arrow_type)
+            or (isinstance(datatype, TimeType) and pa.types.is_timestamp(arrow_type))
+        )
     elif isinstance(datatype, BooleanType):
         rejected = not (pa.types.is_boolean(arrow_type) or pa.types.is_null(arrow_type))
     elif isinstance(datatype, (_IntegralType, _FractionalType)):
@@ -485,6 +560,18 @@ def _check_arrow_source_type(
         rejected = False
     if rejected:
         raise ValueError(f"Arrow type {arrow_type} can't be converted to {datatype}")
+
+
+def _lossy_cast_allowed(arrow_type: "pyarrow.DataType", datatype: DataType) -> bool:
+    """Whether rows accept the precision loss of converting integers to floats, or of
+    truncating times to microseconds, so ``cast`` shouldn't raise for it."""
+    import pyarrow as pa
+
+    if isinstance(datatype, _FractionalType):
+        return pa.types.is_integer(arrow_type)
+    if isinstance(datatype, (TimestampType, TimeType)):
+        return pa.types.is_timestamp(arrow_type) or pa.types.is_time(arrow_type)
+    return False
 
 
 def arrow_to_staged_table(
@@ -525,8 +612,15 @@ def arrow_to_staged_table(
             else:
                 arrow_type, converter = _arrow_type_and_converter(field.datatype)
                 if column.type != arrow_type:
-                    if isinstance(field.datatype, DecimalType):
-                        # rounds half-up like the decimals of rows, instead of raising or truncating
+                    if isinstance(field.datatype, DecimalType) or (
+                        isinstance(field.datatype, TimeType)
+                        and (
+                            pa.types.is_string(column.type)
+                            or pa.types.is_large_string(column.type)
+                        )
+                    ):
+                        # decimals round half-up like the decimals of rows, instead of raising or
+                        # truncating, and Arrow can't cast strings to times
                         column = pa.array(
                             [
                                 None if v is None else converter(v)
@@ -535,7 +629,10 @@ def arrow_to_staged_table(
                             type=arrow_type,
                         )
                     else:
-                        column = column.cast(arrow_type)
+                        column = column.cast(
+                            arrow_type,
+                            safe=not _lossy_cast_allowed(column.type, field.datatype),
+                        )
         except Exception as exc:
             raise _conversion_error(field, partition_idx, exc) from exc
         arrays.append(column)

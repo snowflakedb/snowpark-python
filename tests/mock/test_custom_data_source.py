@@ -318,3 +318,137 @@ def test_mock_string_columns_match_live_reads(session):
         _typed_source("s STRING", [pa.record_batch({"s": pa.array([1, 2])})])
     ).load()
     assert df.collect() == [Row(S="1"), Row(S="2")]
+
+
+def _staged_values(ddl, items):
+    """Reads ``items`` like a live read, up to the Arrow tables that are staged."""
+    import cloudpickle
+
+    from snowflake.snowpark._internal.data_source.custom.ingestion import (
+        CustomPartitionReader,
+    )
+    from snowflake.snowpark._internal.data_source.datasource_partitioner import (
+        DataSourcePartitioner,
+    )
+
+    schema = DataSourcePartitioner.formatting_custom_schema(ddl)
+    reader = CustomPartitionReader(
+        cloudpickle.dumps(ValueReader(items)), schema, batch_size=100
+    )
+    values = []
+    for table in reader.read((0, cloudpickle.dumps(None))):
+        values.extend(table.column(0).to_pylist())
+    return values
+
+
+def _mock_values(session, ddl, items):
+    df = session.read.format(_typed_source(ddl, items)).load()
+    return [row[0] for row in df.collect()]
+
+
+def _arrow(values, arrow_type=None):
+    import pyarrow as pa
+
+    return pa.table({"a": pa.array(values, arrow_type)})
+
+
+def _agreement_cases():
+    import datetime
+    from decimal import Decimal
+
+    import pyarrow as pa
+
+    date = datetime.date(2024, 1, 2)
+    now = datetime.datetime(2024, 1, 2, 3, 4, 5)
+    ok = [
+        ("DATE", [("2024-01-02",), (now,), (date,)], [date] * 3),
+        (
+            "TIME",
+            [("01:02:03",), (datetime.time(1, 2, 3),)],
+            [datetime.time(1, 2, 3)] * 2,
+        ),
+        ("TIME", [_arrow(["12:34:56"])], [datetime.time(12, 34, 56)]),
+        ("TIME", [_arrow([1], pa.time64("ns"))], [datetime.time(0)]),
+        ("BINARY", [("abc",), (b"abc",), (bytearray(b"abc"),)], [b"abc"] * 3),
+        ("BINARY", [_arrow(["abc"]), _arrow([b"abc"])], [b"abc"] * 2),
+        ("DOUBLE", [_arrow([2**60 + 1]), (2**60 + 1,)], [float(2**60 + 1)] * 2),
+        (
+            "DECIMAL(5, 2)",
+            [(Decimal("123.455"),), (1,)],
+            [Decimal("123.46"), Decimal("1.00")],
+        ),
+        ("BIGINT", [(2**63 - 1,), (-(2**63),)], [2**63 - 1, -(2**63)]),
+    ]
+    bad = [
+        ("DATE", [(5,)]),
+        ("DATE", [(5.5,)]),
+        ("DATE", [(True,)]),
+        ("TIME", [(5,)]),
+        ("TIME", [(True,)]),
+        ("TIME", [(now,)]),
+        ("TIME", [(date,)]),
+        ("TIME", [_arrow([now], pa.timestamp("us"))]),
+        ("TIME", [_arrow([b"01:02:03"])]),
+        ("DATE", [_arrow([b"2024-01-02"])]),
+        ("TIMESTAMP", [_arrow([b"2024-01-02"])]),
+        ("TIMESTAMP", [(5,)]),
+        ("BIGINT", [(2**70,)]),
+        ("BIGINT", [(2**63,)]),
+        ("BIGINT", [(-(2**63) - 1,)]),
+        ("BIGINT", [(1e30,)]),
+        ("BIGINT", [_arrow([2**63], pa.uint64())]),
+        ("DECIMAL(5, 2)", [(Decimal("12345.67"),)]),
+        ("DECIMAL(5, 2)", [(1000,)]),
+        ("DECIMAL(5, 2)", [(Decimal("NaN"),)]),
+        ("DECIMAL(5, 2)", [(True,)]),
+        ("DECIMAL(5, 2)", [_arrow([True])]),
+        ("BINARY", [(5,)]),
+    ]
+    return ok, bad
+
+
+_OK_CASES, _BAD_CASES = (
+    _agreement_cases()
+    if __import__("importlib").util.find_spec("pyarrow")
+    else ([], [])
+)
+
+
+@pytest.mark.parametrize("sql_type, items, expected", _OK_CASES)
+def test_mock_and_staged_reads_return_the_same_values(
+    session, sql_type, items, expected
+):
+    ddl = f"a {sql_type}"
+    staged = _staged_values(ddl, items)
+    mocked = _mock_values(session, ddl, items)
+    # the mock session returns binary values as bytearrays
+    assert [bytes(v) if isinstance(v, bytearray) else v for v in staged] == expected
+    assert [bytes(v) if isinstance(v, bytearray) else v for v in mocked] == expected
+
+
+@pytest.mark.parametrize("sql_type, items", _BAD_CASES)
+def test_mock_and_staged_reads_reject_the_same_values(session, sql_type, items):
+    ddl = f"a {sql_type}"
+    with pytest.raises(SnowparkDataframeReaderException, match="column A|column a"):
+        _staged_values(ddl, items)
+    with pytest.raises(SnowparkDataframeReaderException, match="column A|column a"):
+        _mock_values(session, ddl, items)
+
+
+def test_mock_and_staged_reads_agree_on_timestamps_from_dates():
+    import datetime
+
+    from snowflake.snowpark import Session
+
+    session = Session.builder.config("local_testing", True).create()
+    try:
+        items = [(datetime.date(2024, 1, 2),), ("2024-01-02 03:04:05",)]
+        staged = _staged_values("a TIMESTAMP", items)
+        # live reads stage timestamps as strings that COPY INTO parses
+        assert staged == ["2024-01-02", "2024-01-02 03:04:05"]
+        assert _mock_values(session, "a TIMESTAMP", items) == [
+            datetime.datetime(2024, 1, 2),
+            datetime.datetime(2024, 1, 2, 3, 4, 5),
+        ]
+    finally:
+        session.close()
