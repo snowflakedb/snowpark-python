@@ -6,6 +6,11 @@
 
 #### New Features
 
+- Added support for the following functions in `functions.py`:
+  - `try_to_file`
+  - `fl_filter_pages`
+- `to_file` now accepts an optional second argument `relative_path` for the `(stage_name, relative_path)` form, and a `dict` literal for the metadata-object form.
+
 #### Improvements
 
 - Removed the experimental `Session.debug` API.
