@@ -95,6 +95,7 @@ def test_async_error_conversion_and_repeated_results(stage):
             session,
             result_type,
             num_statements=num_statements,
+            post_actions=[Query("drop table temp")],
             _error_context=context,
         )
         # Subsequent compilation and lineage changes cannot overwrite the job.
@@ -108,6 +109,7 @@ def test_async_error_conversion_and_repeated_results(stage):
             assert caught.value.sfqid == "job"
             assert caught.value.query == "select bad"
             assert "async_source.py: line 42" in caught.value.debug_context
+            session._conn.run_query.assert_not_called()
     finally:
         snowpark_context.configure_development_features()
 
@@ -181,19 +183,31 @@ def test_synchronous_plan_still_uses_current_flags(trace):
 
 
 @pytest.mark.parametrize("query", [None, "select bad"])
-def test_async_without_context_preserves_connector_exception(query):
+@pytest.mark.parametrize("trace", [False, True])
+@pytest.mark.parametrize("stage", ["status", "fetch", "no_result"])
+def test_async_without_context_preserves_connector_exception(query, trace, stage):
     session, cursor = _make_session_with_cursor()
     snowpark_context.configure_development_features(
-        enable_trace_sql_errors_to_dataframe=True
+        enable_trace_sql_errors_to_dataframe=trace
     )
     try:
         error = _sql_error()
-        cursor.get_results_from_sfqid.side_effect = error
-        job = AsyncJob("job", query, session)
+        result_type = _AsyncResultType.ROW
+        if stage == "status":
+            cursor.get_results_from_sfqid.side_effect = error
+        elif stage == "fetch":
+            cursor.fetchall.side_effect = error
+        else:
+            session.connection.get_query_status_throw_if_error.side_effect = error
+            result_type = _AsyncResultType.NO_RESULT
+        job = AsyncJob(
+            "job", query, session, result_type, post_actions=[Query("drop table temp")]
+        )
         with pytest.raises(ProgrammingError) as caught:
             job.result()
         assert caught.value is error
         assert error.query is None
+        session._conn.run_query.assert_not_called()
     finally:
         snowpark_context.configure_development_features()
 
@@ -507,7 +521,10 @@ def test_async_no_data_matches_connector_retry_budget(mock_server_connection, tr
 
 
 @pytest.mark.parametrize("terminal", ["success", "error", "no_data"])
-def test_async_no_data_budget_across_running_statuses(terminal):
+@pytest.mark.parametrize(
+    "result_type", [_AsyncResultType.COUNT, _AsyncResultType.NO_RESULT]
+)
+def test_async_no_data_budget_across_running_statuses(terminal, result_type):
     from snowflake.connector import SnowflakeConnection
     from snowflake.connector.constants import QueryStatus
     from snowflake.connector.cursor import ASYNC_NO_DATA_MAX_RETRY
@@ -525,21 +542,49 @@ def test_async_no_data_budget_across_running_statuses(terminal):
         }[terminal]
     )
     connection.get_query_status_throw_if_error.side_effect = statuses
-    job = AsyncJob("job", "select 1", session, _error_context=_error_plan(session))
+    cursor.fetchall.return_value = [(1,)]
+    connection.get_query_status.side_effect = AssertionError("redundant status poll")
+    plan = _error_plan(session, "select 1")
+    context = snapshot_async_plan(plan, {PlanQueryType.QUERIES: plan.queries})
+    job = AsyncJob(
+        "job",
+        "select 1",
+        session,
+        result_type,
+        post_actions=[Query("drop table temp")],
+        _error_context=context,
+    )
     with mock.patch("time.sleep") as sleep:
         if terminal == "success":
-            job._wait_for_completion()
+            assert job.result() == (
+                1 if result_type == _AsyncResultType.COUNT else None
+            )
         elif terminal == "error":
-            with pytest.raises(ProgrammingError) as caught:
-                job._wait_for_completion()
-            assert caught.value is error
+            with pytest.raises(SnowparkSQLException) as caught:
+                job.result()
+            assert caught.value.sql_error_code == error.errno
+            assert caught.value.sfqid == "job"
         else:
             with pytest.raises(
                 DatabaseError, match="Cannot retrieve data on the status"
             ):
-                job._wait_for_completion()
-    assert sleep.call_count == 2 * ASYNC_NO_DATA_MAX_RETRY
-    cursor.fetchall.assert_not_called()
+                job.result()
+    assert sleep.call_args_list == [
+        mock.call(delay)
+        for delay in [0.5, 0.5, 1, 1.5, 2, 4] + [5] * (2 * ASYNC_NO_DATA_MAX_RETRY - 6)
+    ]
+    assert connection.get_query_status_throw_if_error.call_args_list == [
+        mock.call("job")
+    ] * (2 * ASYNC_NO_DATA_MAX_RETRY + 1)
+    cursor.get_results_from_sfqid.assert_called_once_with("job")
+    if terminal == "success":
+        session._conn.run_query.assert_called_once()
+    else:
+        session._conn.run_query.assert_not_called()
+    if terminal == "success" and result_type == _AsyncResultType.COUNT:
+        cursor.fetchall.assert_called_once()
+    else:
+        cursor.fetchall.assert_not_called()
 
 
 def test_async_traced_no_result_uses_completed_status():
@@ -625,10 +670,20 @@ def test_async_wait_checks_failure_before_deferred_fetch():
 @pytest.mark.parametrize(
     "result_type", [_AsyncResultType.COUNT, _AsyncResultType.NO_RESULT]
 )
-def test_async_cleanup_is_not_attributed_to_result(result_type):
+@pytest.mark.parametrize("traced", [False, True])
+def test_async_cleanup_is_not_attributed_to_result(result_type, traced):
     session, cursor = _make_session_with_cursor()
     cursor.fetchall.return_value = [(1,)]
     error = _sql_error(query="drop table temp")
+    snowpark_context.configure_development_features(
+        enable_trace_sql_errors_to_dataframe=traced
+    )
+    plan = _error_plan(session)
+    context = (
+        snapshot_async_plan(plan, {PlanQueryType.QUERIES: plan.queries})
+        if traced
+        else None
+    )
     session._conn.run_query.side_effect = error
     job = AsyncJob(
         "job",
@@ -636,7 +691,7 @@ def test_async_cleanup_is_not_attributed_to_result(result_type):
         session,
         result_type,
         post_actions=[Query("drop table temp")],
-        _error_context=_error_plan(session),
+        _error_context=context,
     )
     with pytest.raises(ProgrammingError) as caught:
         job.result()

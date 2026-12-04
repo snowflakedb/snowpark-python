@@ -414,23 +414,11 @@ class AsyncJob:
         async_result_type = (
             _AsyncResultType(result_type.lower()) if result_type else self._result_type
         )
-        if self._error_context is None:
-            result = self._result(async_result_type)
-        else:
-            result = self._result_with_error_context(async_result_type)
-        for action in self._post_actions:
-            self._session._conn.run_query(
-                action.sql,
-                is_ddl_on_temp_object=action.is_ddl_on_temp_object,
-                log_on_exception=self._log_on_exception,
-                **self._parameters,
-            )
-        return result
-
-    def _result_with_error_context(self, async_result_type: _AsyncResultType):
         try:
-            return self._result(async_result_type)
+            result = self._result(async_result_type)
         except ProgrammingError as error:
+            if self._error_context is None:
+                raise
             # Status checks often omit the SQL. Never use a later compilation or
             # assume that a multi-statement error belongs to the final statement.
             query = getattr(error, "query", None)
@@ -465,27 +453,14 @@ class AsyncJob:
             identified = matches == 1
             return convert(self._error_context if identified else None, error)
 
-    def _wait_for_completion(self) -> None:
-        no_data_counter = 0
-        retry_pattern_pos = 0
-        while True:
-            status = self._session.connection.get_query_status_throw_if_error(
-                self.query_id
+        for action in self._post_actions:
+            self._session._conn.run_query(
+                action.sql,
+                is_ddl_on_temp_object=action.is_ddl_on_temp_object,
+                log_on_exception=self._log_on_exception,
+                **self._parameters,
             )
-            if not self._session.connection.is_still_running(status):
-                return
-            # Match the connector's deferred-fetch budget, including NO_DATA
-            # responses separated by running statuses (the counter is not reset).
-            if status == QueryStatus.NO_DATA:
-                no_data_counter += 1
-                if no_data_counter > ASYNC_NO_DATA_MAX_RETRY:
-                    raise DatabaseError(
-                        "Cannot retrieve data on the status of this query. No information returned "
-                        "from server for query '{}'"
-                    )
-            time.sleep(0.5 * ASYNC_RETRY_PATTERN[retry_pattern_pos])
-            if retry_pattern_pos < len(ASYNC_RETRY_PATTERN) - 1:
-                retry_pattern_pos += 1
+        return result
 
     def _result(self, async_result_type: _AsyncResultType):
         self._cursor.get_results_from_sfqid(self.query_id)
@@ -493,7 +468,26 @@ class AsyncJob:
             # Check failure through the status API before fetch: older connectors'
             # deferred fetch hooks raise a generic DatabaseError instead of the
             # ProgrammingError (with SQL diagnostics) returned by this API.
-            self._wait_for_completion()
+            no_data_counter = 0
+            retry_pattern_pos = 0
+            while True:
+                status = self._session.connection.get_query_status_throw_if_error(
+                    self.query_id
+                )
+                if not self._session.connection.is_still_running(status):
+                    break
+                # Match the connector's deferred-fetch budget, including NO_DATA
+                # responses separated by running statuses (the counter is not reset).
+                if status == QueryStatus.NO_DATA:
+                    no_data_counter += 1
+                    if no_data_counter > ASYNC_NO_DATA_MAX_RETRY:
+                        raise DatabaseError(
+                            "Cannot retrieve data on the status of this query. No information returned "
+                            "from server for query '{}'"
+                        )
+                time.sleep(0.5 * ASYNC_RETRY_PATTERN[retry_pattern_pos])
+                if retry_pattern_pos < len(ASYNC_RETRY_PATTERN) - 1:
+                    retry_pattern_pos += 1
         if self._num_statements is not None:
             for _ in range(self._num_statements - 1):
                 self._cursor.nextset()
