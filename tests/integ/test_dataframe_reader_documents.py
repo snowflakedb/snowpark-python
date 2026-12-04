@@ -14,6 +14,7 @@ from snowflake.snowpark._internal.document_reader import (
 )
 from snowflake.snowpark._internal.document_reader_options import ExtractionSpec
 from snowflake.snowpark import Session
+from snowflake.snowpark.exceptions import SnowparkSQLException
 from snowflake.snowpark.functions import col, try_parse_json
 from snowflake.snowpark.types import (
     BooleanType,
@@ -269,6 +270,39 @@ def test_external_stage_is_extracted_with_a_schema(session, external_stage):
 
     assert len(rows) == 1
     assert rows[0]["_document_error"] is None and rows[0]["INVOICE_NUMBER"]
+
+
+_EXTERNAL_STAGE_SWITCH = "PYTHON_SNOWPARK_DOCUMENTS_EXTERNAL_STAGES"
+
+
+def test_the_external_stage_switch_is_read_from_the_session_parameters(
+    db_parameters,
+):
+    params = {
+        **db_parameters,
+        "session_parameters": {
+            **(db_parameters.get("session_parameters") or {}),
+            _EXTERNAL_STAGE_SWITCH: False,
+        },
+    }
+    off = Session.builder.configs(params).create()
+    try:
+        assert off._documents_external_stages is False
+    finally:
+        off.close()
+
+
+@pytest.mark.parametrize("external_stage", ["s3"], indirect=True)
+def test_external_stage_switch_off_reads_as_before(session, external_stage):
+    # Off, the stage is not described, so its files are named as before external
+    # stages were supported: the stage name followed by the URL cut short, which is
+    # not found.
+    session._documents_external_stages = False
+    try:
+        with pytest.raises(SnowparkSQLException, match="was not found"):
+            session.read.documents(f"@{external_stage}/").collect()
+    finally:
+        session._documents_external_stages = True
 
 
 # ---------------------------------------------------------------------------

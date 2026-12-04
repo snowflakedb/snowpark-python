@@ -1408,13 +1408,16 @@ class DocumentExtraction:
         budgets: Dict[str, Any],
         work_stage: str,
         show_details: bool = True,
+        external_stages: bool = True,
     ) -> None:
         """Precompute the schema sent to the model (with the status field added and
         every scalar made nullable) and its instruction text. ``models`` are the
         candidates in order of preference; calls use the first until AI_COMPLETE reports
         it unknown (see ``model_missing``). ``show_details`` says whether calls ask for
-        their token usage (``ai_complete_sql``)."""
+        their token usage (``ai_complete_sql``). ``external_stages`` says whether an
+        external stage's files are named by its URL (``list_files``)."""
         self.session = session
+        self.external_stages = external_stages
         self.call_sql = ai_complete_sql(show_details)
         self.schema = response_format["schema"]
         self.sent_schema = with_status(response_format)["schema"]
@@ -1529,9 +1532,15 @@ class DocumentExtraction:
 
     def list_files(self, path: str) -> List[Tuple[str, Optional[int]]]:
         """Every file under ``path`` as ``(stage reference, listed size)``. Listing the
-        path itself failing stops the read: there is nothing to report per file."""
+        path itself failing stops the read: there is nothing to report per file. With
+        ``external_stages`` off the stage is not described, so every file is named by
+        the stage's own name."""
         stage, listed_prefix = split_stage(path)
-        stage_url = external_stage_url(self.session, stage) if listed_prefix else None
+        stage_url = (
+            external_stage_url(self.session, stage)
+            if self.external_stages and listed_prefix
+            else None
+        )
         return [
             (qualify_listed_name(path, row["name"], stage_url), listed_size(row))
             for row in self.session.sql(f"LIST {quote_stage_path(path)}").collect()
@@ -1917,6 +1926,7 @@ def run(
     max_calls_per_file: int,
     work_stage: str,
     show_details: bool = True,
+    external_stages: bool = True,
 ) -> DataFrame:
     """Extract the schema's fields from every file under ``path``; one output row per
     file, however many AI_COMPLETE calls it took.
@@ -1935,6 +1945,9 @@ def run(
         work_stage: stage where page-range part files are written (the session stage).
         show_details: whether calls ask AI_COMPLETE for their token usage; False (the
             session's token switch off) leaves the token columns None.
+        external_stages: whether an external stage's files are named by its URL;
+            False (the session's external-stage switch off) names every file by the
+            stage's own name, without describing the stage.
 
     Raises:
         NoModelAvailable (a RuntimeError): AI_COMPLETE knows none of ``models`` (not
@@ -1963,6 +1976,7 @@ def run(
         json.loads(call_budgets),
         work_stage,
         show_details,
+        external_stages,
     )
     # 1. List the files under the path, with their sizes.
     listed = extraction.list_files(path)

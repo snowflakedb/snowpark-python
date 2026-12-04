@@ -1443,6 +1443,41 @@ class TestExternalStageUrl:
             "@DB.SCH.EXT/s/b.png",
         ]
 
+    def test_the_switch_off_does_not_describe_the_stage(self):
+        # PYTHON_SNOWPARK_DOCUMENTS_EXTERNAL_STAGES off: names as before the fix.
+        names = ["s3://bucket/pre/a.pdf"]
+        session = _DescSession("s3://bucket/pre/", names=names)
+        extraction = _doc_extraction(session)
+        extraction.external_stages = False
+        listed = extraction.list_files("@DB.SCH.EXT/")
+        assert not any(q.startswith("DESC") for q in session.queries)
+        assert [name for name, _ in listed] == [
+            proc.qualify_listed_name("@DB.SCH.EXT/", names[0])
+        ]
+
+    def test_run_passes_the_switch_to_the_extraction(self, monkeypatch):
+        seen = {}
+
+        def fake_init(self, *args):
+            seen["args"] = args
+            raise RuntimeError("stop")
+
+        monkeypatch.setattr(proc.DocumentExtraction, "__init__", fake_init)
+        with pytest.raises(RuntimeError, match="stop"):
+            proc.run(
+                _DescSession(),
+                "@ext/",
+                json.dumps({"schema": {"type": "object", "properties": {}}}),
+                "p",
+                json.dumps(["m1"]),
+                json.dumps(_BUDGETS),
+                3,
+                "@stage",
+                True,
+                False,
+            )
+        assert seen["args"][-1] is False
+
     def test_the_reader_uses_this_function(self):
         from snowflake.snowpark._internal import document_reader
 

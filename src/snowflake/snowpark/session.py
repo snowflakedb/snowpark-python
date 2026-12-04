@@ -270,6 +270,10 @@ _PYTHON_SNOWPARK_ENABLE_QUERY_COMPILATION_STAGE = (
 # turned off, AI_COMPLETE is called without show_details and no token columns are
 # returned, as before the columns were added.
 _PYTHON_SNOWPARK_DOCUMENTS_TOKEN_USAGE = "PYTHON_SNOWPARK_DOCUMENTS_TOKEN_USAGE"
+# parameter used to turn off the external-stage file paths of DataFrameReader.documents()
+# reads. If turned off, the stage is not described and every file is named by the
+# stage's own name, as before external stages were supported.
+_PYTHON_SNOWPARK_DOCUMENTS_EXTERNAL_STAGES = "PYTHON_SNOWPARK_DOCUMENTS_EXTERNAL_STAGES"
 _PYTHON_SNOWPARK_USE_CTE_OPTIMIZATION_VERSION = (
     "PYTHON_SNOWPARK_USE_CTE_OPTIMIZATION_VERSION"
 )
@@ -819,6 +823,11 @@ class Session:
         self._documents_token_usage: bool = (
             self._conn._get_client_side_session_parameter(
                 _PYTHON_SNOWPARK_DOCUMENTS_TOKEN_USAGE, True
+            )
+        )
+        self._documents_external_stages: bool = (
+            self._conn._get_client_side_session_parameter(
+                _PYTHON_SNOWPARK_DOCUMENTS_EXTERNAL_STAGES, True
             )
         )
         self._generate_multiline_queries: bool = (

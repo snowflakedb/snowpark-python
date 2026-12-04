@@ -626,6 +626,23 @@ class TestAccessExternalStage:
             str(c.args[0]).startswith("DESC") for c in session.sql.call_args_list
         )
 
+    def test_the_switch_off_names_files_by_the_stage_name(self):
+        # PYTHON_SNOWPARK_DOCUMENTS_EXTERNAL_STAGES off: the stage is not described,
+        # and the path is cut as for an internal stage, as before.
+        session = self._session("s3://bucket/pre/")
+        access(session, "@ext/", DocumentReaderOptions(external_stages=False))
+        stage_path = session.sql.return_value.select.call_args[0][1]
+        assert not any(
+            str(c.args[0]).startswith("DESC") for c in session.sql.call_args_list
+        )
+        literals = _literal_values(stage_path)
+        assert literals.count(len("ext/") + 1) == 1 and len(literals) == 2
+        assert listed_stage(session, "@ext/x.pdf", external_stages=False) == (
+            "@ext",
+            len("ext/"),
+            None,
+        )
+
     def test_listed_stage(self):
         assert listed_stage(self._session("s3://b/p/"), "@ext/x.pdf") == (
             "@ext",
@@ -665,7 +682,7 @@ class TestExtractWithSplitProcedureUsageComment:
 
     @pytest.mark.parametrize("token_usage", [True, False])
     def test_the_call_passes_whether_to_ask_for_token_usage(self, token_usage):
-        # The last CALL argument is run()'s show_details.
+        # The second-to-last CALL argument is run()'s show_details.
         session = mock.MagicMock()
         session.get_session_stage.return_value = "@~/session_stage"
         options = DocumentReaderOptions(
@@ -678,4 +695,21 @@ class TestExtractWithSplitProcedureUsageComment:
             return_value="MY_PROC",
         ):
             extract_with_split_procedure(session, "@stage/invoices/", options)
-        assert session.sql.call_args[1]["params"][-1] is token_usage
+        assert session.sql.call_args[1]["params"][-2] is token_usage
+
+    @pytest.mark.parametrize("external_stages", [True, False])
+    def test_the_call_passes_the_external_stage_switch(self, external_stages):
+        # The last CALL argument is run()'s external_stages.
+        session = mock.MagicMock()
+        session.get_session_stage.return_value = "@~/session_stage"
+        options = DocumentReaderOptions(
+            parse_mode="none",
+            extraction=ExtractionSpec.from_response_format({"name": "What is it?"}),
+            external_stages=external_stages,
+        )
+        with mock.patch(
+            "snowflake.snowpark._internal.document_reader.register_extract_proc",
+            return_value="MY_PROC",
+        ):
+            extract_with_split_procedure(session, "@stage/invoices/", options)
+        assert session.sql.call_args[1]["params"][-1] is external_stages
