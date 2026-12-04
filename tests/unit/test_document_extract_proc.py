@@ -2638,6 +2638,23 @@ class _FakeSession:
         return _Result(raw=_COMPLETE_ANSWER)
 
 
+class _HeicSession(_FakeSession):
+    """Also answers the HEIC converter UDF's ``SELECT <udf>(?)`` with JPEG bytes (or
+    raises ``convert_error``), recording each call as ``(query, params)``."""
+
+    def __init__(self, convert_error=None, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.convert_error, self.converted = convert_error, []
+
+    def sql(self, query, params=None):
+        if query.startswith("SELECT ") and query.endswith("(?)"):
+            self.converted.append((query, params))
+            if self.convert_error is not None:
+                raise self.convert_error
+            return _Result(rows=[(bytearray(b"jpeg bytes"),)])
+        return super().sql(query, params)
+
+
 _BUDGETS = {
     "first": {"target": 80000, "max_tokens": 1000},
     "range": {"target": 80000, "max_tokens": 1000},
@@ -2726,11 +2743,12 @@ class TestPerFileFailures:
 
     @pytest.mark.parametrize("name", ["s/photo.heic", "s/PHOTO.HEIC", "s/photo.heif"])
     def test_a_heic_image_is_converted_and_its_jpeg_sent(self, monkeypatch, name):
-        session = _FakeSession()
+        session = _HeicSession()
         extraction = _doc_extraction(session)
         monkeypatch.setattr(extraction, "read_bytes", lambda name: b"heic bytes")
-        monkeypatch.setattr(proc, "heic_to_jpeg", lambda content: b"jpeg bytes")
+        monkeypatch.setattr(proc, "register_heic_converter", lambda s: "TMP_HEIC")
         image = extraction.load_file(f"@{name}", 30, None)
+        assert session.converted == [("SELECT TMP_HEIC(?)", [b"heic bytes"])]
         assert not image.failed and image.pages == 1 and not image.splittable
         # The output row keeps naming the original file; the JPEG goes to the model.
         assert image.path == f"@{name}" and image.size == len(b"jpeg bytes")
@@ -2741,14 +2759,10 @@ class TestPerFileFailures:
         assert extraction.stage_part(image, 1, 1) == target
 
     def test_a_heic_image_that_cannot_be_converted_is_a_failed_state(self, monkeypatch):
-        session = _FakeSession()
+        session = _HeicSession(convert_error=ValueError("cannot identify image file"))
         extraction = _doc_extraction(session)
         monkeypatch.setattr(extraction, "read_bytes", lambda name: b"not an image")
-
-        def fail(content):
-            raise ValueError("cannot identify image file")
-
-        monkeypatch.setattr(proc, "heic_to_jpeg", fail)
+        monkeypatch.setattr(proc, "register_heic_converter", lambda s: "TMP_HEIC")
         image = extraction.load_file("@s/photo.heic", 30, None)
         assert image.failed and image.errors == [
             "could not convert the HEIC image to JPEG: cannot identify image file"
@@ -2756,13 +2770,83 @@ class TestPerFileFailures:
         assert session.file.staged == []
 
     def test_a_heic_image_that_cannot_be_staged_is_a_failed_state(self, monkeypatch):
-        extraction = _doc_extraction(_FakeSession(stage_error=OSError("denied")))
+        extraction = _doc_extraction(_HeicSession(stage_error=OSError("denied")))
         monkeypatch.setattr(extraction, "read_bytes", lambda name: b"heic bytes")
-        monkeypatch.setattr(proc, "heic_to_jpeg", lambda content: b"jpeg bytes")
+        monkeypatch.setattr(proc, "register_heic_converter", lambda s: "TMP_HEIC")
         image = extraction.load_file("@s/photo.heic", 30, None)
         assert image.failed and image.errors == [
             "could not stage the converted JPEG: denied"
         ]
+
+    def test_the_converter_is_registered_once_and_only_for_heic(self, monkeypatch):
+        session = _HeicSession()
+        extraction = _doc_extraction(session)
+        monkeypatch.setattr(extraction, "read_bytes", lambda name: b"bytes")
+        registered = []
+        monkeypatch.setattr(
+            proc, "register_heic_converter", lambda s: registered.append(s) or "TMP"
+        )
+        extraction.load_file("@s/scan.png", 30, None)
+        assert registered == []
+        extraction.load_file("@s/a.heic", 30, None)
+        extraction.load_file("@s/b.heif", 30, None)
+        assert registered == [session] and len(session.converted) == 2
+
+    def test_a_converter_that_cannot_be_registered_fails_only_heic_images(
+        self, monkeypatch
+    ):
+        extraction = _doc_extraction(_HeicSession())
+        monkeypatch.setattr(extraction, "read_bytes", lambda name: b"bytes")
+        attempts = []
+
+        def fail(session):
+            attempts.append(session)
+            raise RuntimeError("package pi-heif is not allowed")
+
+        monkeypatch.setattr(proc, "register_heic_converter", fail)
+        first = extraction.load_file("@s/a.heic", 30, None)
+        second = extraction.load_file("@s/b.heic", 30, None)
+        png = extraction.load_file("@s/c.png", 30, None)
+        message = (
+            "could not convert the HEIC image to JPEG: the HEIC converter is "
+            "unavailable: package pi-heif is not allowed"
+        )
+        assert first.errors == [message] and second.errors == [message]
+        assert len(attempts) == 1 and not png.failed
+
+    def test_a_heic_image_over_the_limit_is_not_converted(self, monkeypatch):
+        session = _HeicSession()
+        extraction = _doc_extraction(session)
+        monkeypatch.setattr(proc, "MAX_HEIC_BYTES", 10)
+        monkeypatch.setattr(extraction, "read_bytes", lambda name: b"x" * 11)
+        monkeypatch.setattr(proc, "register_heic_converter", pytest.fail)
+        image = extraction.load_file("@s/big.heic", 30, None)
+        assert image.failed and image.errors == [
+            "HEIC image is 11 bytes, larger than the supported maximum of 10 bytes"
+        ]
+        assert session.converted == []
+
+    def test_register_heic_converter(self, monkeypatch):
+        import cloudpickle
+
+        by_value = []
+        monkeypatch.setattr(cloudpickle, "register_pickle_by_value", by_value.append)
+        calls = []
+
+        class _Udf:
+            def register(self, func, **kwargs):
+                calls.append((func, kwargs))
+                return types.SimpleNamespace(name="SNOWPARK_TEMP_FUNCTION_X")
+
+        session = types.SimpleNamespace(udf=_Udf())
+        assert proc.register_heic_converter(session) == "SNOWPARK_TEMP_FUNCTION_X"
+        assert by_value == [sys.modules[proc.__name__]]
+        [(func, kwargs)] = calls
+        assert func is proc.heic_to_jpeg
+        assert kwargs["packages"] == ["pillow", "pi-heif"]
+        assert kwargs["is_permanent"] is False
+        assert [str(t) for t in kwargs["input_types"]] == ["BinaryType()"]
+        assert str(kwargs["return_type"]) == "BinaryType()"
 
 
 class TestEncodeJpeg:
