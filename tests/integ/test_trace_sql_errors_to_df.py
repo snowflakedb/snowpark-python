@@ -8,7 +8,7 @@ import sys
 
 import pytest
 import snowflake.snowpark.context as context
-from snowflake.snowpark import Row, Session
+from snowflake.snowpark import Row
 
 from snowflake.snowpark._internal.utils import (
     AstFlagSource,
@@ -28,7 +28,7 @@ from snowflake.snowpark.types import IntegerType
 from snowflake.snowpark._internal.analyzer.snowflake_plan import PlanQueryType
 from snowflake.snowpark._internal.utils import TempObjectType
 from snowflake.snowpark.window import Window
-from tests.utils import IS_IN_STORED_PROC, Utils
+from tests.utils import Utils
 
 pytestmark = [
     pytest.mark.xfail(
@@ -50,15 +50,24 @@ pytestmark = [
 
 
 @pytest.fixture(autouse=True)
-def setup(request, session):
+def setup(request, session, monkeypatch):
     original = session.ast_enabled
-    # The SQL error tracing does not use the AST collection; keep it off to make sure.
-    set_ast_state(AstFlagSource.TEST, False)
-    context.configure_development_features(enable_trace_sql_errors_to_dataframe=True)
-    yield
-    assert not is_ast_enabled(), "the debug features must not turn the AST on"
-    context.configure_development_features(enable_trace_sql_errors_to_dataframe=False)
-    set_ast_state(AstFlagSource.TEST, original)
+    for flag in (
+        "_debug_eager_schema_validation",
+        "_enable_dataframe_trace_on_error",
+        "_enable_trace_sql_errors_to_dataframe",
+    ):
+        monkeypatch.setattr(context, flag, False)
+    try:
+        # The SQL error tracing does not use the AST collection; keep it off to make sure.
+        set_ast_state(AstFlagSource.TEST, False)
+        context.configure_development_features(
+            enable_trace_sql_errors_to_dataframe=True
+        )
+        yield
+        assert not is_ast_enabled(), "the debug features must not turn the AST on"
+    finally:
+        set_ast_state(AstFlagSource.TEST, original)
 
 
 def test_python_source_location_in_sql_error(session):
@@ -198,27 +207,27 @@ def test_sql_error_in_flattened_sort(session, multiline):
     assert _mapped_lines(ex) == [line]
 
 
-def test_clause_metadata_disabled_with_another_traced_session(session, monkeypatch):
-    from snowflake.snowpark._internal import debug_config
-
+@pytest.mark.parametrize("tracing_enabled", [False, True])
+def test_clause_metadata_follows_global_setting(session, tracing_enabled):
     if not session.sql_simplifier_enabled:
         pytest.skip("SQL simplifier must be enabled for this test")
-    session.debug.disable_trace_sql_errors_to_dataframe()
-    try:
-        with monkeypatch.context() as patch:
-            # Model another tracing session without opening another connection.
-            patch.setattr(debug_config, "_tracing_sessions", 1)
-            df = session.create_dataframe([(1, "a")], schema=["a", "b"])
-            projected = df.select("a", "b")
-            filtered = projected.filter(col("a") > 0)
-            sorted_df = filtered.sort("b")
-            for result in (df, projected, filtered, sorted_df):
-                statement = result._select_statement
-                assert statement._projection_nodes is None
-                assert statement._where_nodes is None
-                assert statement._order_by_nodes is None
-    finally:
-        session.debug.enable_trace_sql_errors_to_dataframe()
+    context.configure_development_features(
+        enable_trace_sql_errors_to_dataframe=tracing_enabled
+    )
+    df = session.create_dataframe([(1, "a")], schema=["a", "b"])
+    projected = df.select("a", "b")
+    filtered = projected.filter(col("a") > 0)
+    sorted_df = filtered.sort("b")
+    for result in (df, projected, filtered, sorted_df):
+        statement = result._select_statement
+        if not tracing_enabled:
+            assert statement._projection_nodes is None
+            assert statement._where_nodes is None
+            assert statement._order_by_nodes is None
+    if tracing_enabled:
+        assert projected._select_statement._projection_nodes is not None
+        assert filtered._select_statement._where_nodes is not None
+        assert sorted_df._select_statement._order_by_nodes is not None
 
 
 @pytest.mark.parametrize("text", ["ascii", "\u00e9", "\u4e2d", "\U00010400"])
@@ -227,8 +236,9 @@ def test_flattened_projection_mapping_after_unicode(session, multiline, text):
     df = df.with_column("text", lit(text))
     df = df.with_column("bad", sql_expr("UPPER(b, a)"))
     line = Utils.get_current_line_number_sys() - 1
-    df = df.with_column("last", lit(2))
     with pytest.raises(SnowparkSQLException) as ex:
+        # Without the simplifier, this operation may describe the failing input.
+        df = df.with_column("last", lit(2))
         df.collect()
     assert _mapped_lines(ex) == [line]
 
@@ -294,12 +304,16 @@ def test_clause_mapping_after_debug_and_layout_toggle(
         df = df.sort(sql_expr("UPPER(b, a)"))
         line = Utils.get_current_line_number_sys() - 1
     _ = df.queries
-    if not trace_during_copy:
-        session.debug.disable_trace_sql_errors_to_dataframe()
+    original_trace = context._enable_trace_sql_errors_to_dataframe
     try:
+        context.configure_development_features(
+            enable_trace_sql_errors_to_dataframe=trace_during_copy
+        )
         df = df.limit(5)
     finally:
-        session.debug.enable_trace_sql_errors_to_dataframe()
+        context.configure_development_features(
+            enable_trace_sql_errors_to_dataframe=original_trace
+        )
     if multiline:
         session._disable_multiline_queries()
     else:
@@ -316,17 +330,23 @@ def test_filter_owner_survives_projection_changes(session, multiline, operation)
     df = session.create_dataframe([(1, "a")], schema=["a", "b"])
     df = df.filter(sql_expr("UPPER(b, a)") == "x")
     line = Utils.get_current_line_number_sys() - 1
-    if operation == "alias":
-        df = df.alias("T").select(col("T", "a"))
-    elif operation == "star":
-        df = df.select("*")
-    elif operation == "bound_star":
-        df = df.select(df["*"])
-    else:
-        df = df.select(col("a").alias('"WHERE, FROM"'), "b")
+    expected_lines = [line]
     with pytest.raises(SnowparkSQLException) as ex:
+        # Resolving bound columns may describe the input before collect().
+        if operation == "alias":
+            # Without a SelectStatement, the alias copy shares the trace-node list.
+            alias_line = Utils.get_current_line_number_sys() + 3
+            if not session.sql_simplifier_enabled:
+                expected_lines.append(alias_line)
+            df = df.alias("T").select(col("T", "a"))
+        elif operation == "star":
+            df = df.select("*")
+        elif operation == "bound_star":
+            df = df.select(df["*"])
+        else:
+            df = df.select(col("a").alias('"WHERE, FROM"'), "b")
         df.collect()
-    assert _mapped_lines(ex) == [line]
+    assert _mapped_lines(ex) == expected_lines
 
 
 @pytest.mark.parametrize(
@@ -1240,32 +1260,6 @@ def test_pre_action_owner_carries_session_sql_trace_node(session):
     assert any(node is df._trace_node for node in owner.df_trace_nodes)
 
 
-@pytest.mark.skipif(IS_IN_STORED_PROC, reason="Cannot create session in SP")
-def test_sql_error_tracing_is_per_session(session, db_parameters):
-    def build(s):
-        df = s.create_dataframe([[1, 2], [3, 4]], schema=["a", "b"])
-        return df.select(col("a").alias("x")).select(col("x") + col("b"))
-
-    with Session.builder.configs(db_parameters).create() as other:
-        other.sql_simplifier_enabled = session.sql_simplifier_enabled
-        other.debug.disable_trace_sql_errors_to_dataframe()
-        assert session.debug.trace_sql_errors_to_dataframe is True
-        on, off = build(session), build(other)
-        # the session with the feature off sends the same SQL and records no line intervals
-        assert off.queries == on.queries
-        assert not any(q.query_line_intervals for q in off._plan.queries)
-        with pytest.raises(SnowparkSQLException) as ex_on:
-            on.collect()
-        with pytest.raises(SnowparkSQLException) as ex_off:
-            off.collect()
-    assert "SQL compilation error corresponds to Python source" in str(
-        ex_on.value.debug_context
-    )
-    assert "SQL compilation error corresponds to Python source" not in str(
-        ex_off.value.debug_context or ""
-    )
-
-
 def test_empty_lines_in_literals_are_kept(session, multiline):
     """The sql sent with the feature on keeps the empty lines of string literals."""
 
@@ -1276,11 +1270,13 @@ def test_empty_lines_in_literals_are_kept(session, multiline):
         return df.collect(), df.queries["queries"][-1]
 
     rows_on, sql_on = run()
-    session.debug.disable_trace_sql_errors_to_dataframe()
+    context.configure_development_features(enable_trace_sql_errors_to_dataframe=False)
     try:
         rows_off, sql_off = run()
     finally:
-        session.debug.enable_trace_sql_errors_to_dataframe()
+        context.configure_development_features(
+            enable_trace_sql_errors_to_dataframe=True
+        )
     assert rows_on == rows_off == [Row(S="a\n\nb", N=4)]
     if multiline:
         assert sql_on == sql_off

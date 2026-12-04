@@ -2356,6 +2356,9 @@ class DataFrameReader:
         Reads data from a database table or query into a DataFrame using a JDBC connection string,
         with support for optional partitioning, parallel processing, and query customization.
 
+        The result may contain at most 500 columns (the Snowflake UDTF limit).
+        For wider tables, use ``query`` to select fewer columns.
+
         There are multiple methods to partition data and accelerate ingestion.
         These methods can be combined to achieve optimal performance:
 
@@ -2407,8 +2410,9 @@ class DataFrameReader:
                 This parameter does not filter out data. It must be provided when `column` is specified.
             num_partitions: number of partitions to create when reading in parallel from multiple processes and threads.
                 It must be provided when `column` is specified.
-            query_timeout: The timeout (in seconds) for each query execution. A default value of `0` means
-                the query will never time out. The timeout behavior can also be configured within
+            query_timeout: The timeout (in seconds) for each query execution. Must be a non-boolean
+                integer between 0 and 2147483647, or ``None``. A value of ``0`` (the default) or
+                ``None`` means the query will never time out. The timeout behavior can also be configured within
                 the `create_connection` method when establishing the database connection, depending on the capabilities
                 of the DBMS and its driver.
             fetch_size: The number of rows to fetch per batch from the external data source.
@@ -2466,21 +2470,40 @@ class DataFrameReader:
             "external_access_integration", None
         )
         imports = udtf_configs.get("imports", None)
+        # JDBC copies the list before adding the required Snowpark package.
         packages = udtf_configs.get("packages", ["com.snowflake:snowpark:latest"])
         java_version = udtf_configs.get("java_version", 17)
         secret = udtf_configs.get("secret", None)
-
-        telemetry_json_string = defaultdict()
-        telemetry_json_string["function_name"] = DATA_SOURCE_JDBC_SIGNATURE
-        telemetry_json_string["ingestion_mode"] = "udtf_ingestion"
-        telemetry_json_string["dbms_type"] = get_jdbc_dbms(url)
-        telemetry_json_string["imports"] = udtf_configs["imports"]
-        statements_params_for_telemetry = {STATEMENT_PARAMS_DATA_SOURCE_JDBC: "1"}
 
         if external_access_integration is None or imports is None or secret is None:
             raise ValueError(
                 "external_access_integration, secret and imports must be specified in udtf configs"
             )
+        partition_options = (column, lower_bound, upper_bound, num_partitions)
+        if any(value is not None for value in partition_options) and any(
+            value is None for value in partition_options
+        ):
+            raise ValueError(
+                "column, lower_bound, upper_bound and num_partitions must be specified together"
+            )
+        if query_timeout is None:
+            query_timeout = 0
+        if (
+            isinstance(query_timeout, bool)
+            or not isinstance(query_timeout, int)
+            or not 0 <= query_timeout <= 2147483647
+        ):
+            raise ValueError(
+                "query_timeout must be an integer between 0 and 2147483647, or None"
+            )
+        query_timeout = int(query_timeout)
+
+        telemetry_json_string = defaultdict()
+        telemetry_json_string["function_name"] = DATA_SOURCE_JDBC_SIGNATURE
+        telemetry_json_string["ingestion_mode"] = "udtf_ingestion"
+        telemetry_json_string["dbms_type"] = get_jdbc_dbms(url)
+        telemetry_json_string["imports"] = imports
+        statements_params_for_telemetry = {STATEMENT_PARAMS_DATA_SOURCE_JDBC: "1"}
 
         start_time = time.perf_counter()
         logger.debug(f"ingestion start at: {start_time}")
