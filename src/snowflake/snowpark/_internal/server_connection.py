@@ -128,6 +128,16 @@ def _build_put_statement(
     return final_statement
 
 
+def _attach_query(error: Error, query: str) -> None:
+    """Records the sql that was sent on a query error that does not carry it.
+
+    Connector 5.2 and older 5.x releases do not set ``query`` on query errors, while the
+    error tracing to DataFrames uses it to tell which statement failed.
+    """
+    if getattr(error, "query", None) is None:
+        error.query = query
+
+
 class ServerConnection:
     class _Decorator:
         @classmethod
@@ -460,6 +470,8 @@ class ServerConnection:
         except Exception as ex:
             notify_kwargs["requestId"] = None
             notify_kwargs["exception"] = ex
+            if isinstance(ex, Error):
+                _attach_query(ex, query)
             sfqid = ex.sfqid if isinstance(ex, Error) else None
             err_query = ex.query if isinstance(ex, Error) else query
             self.notify_query_listeners(
@@ -488,6 +500,7 @@ class ServerConnection:
         try:
             results_cursor = self._cursor.execute_async(query, **kwargs)
         except Error as err:
+            _attach_query(err, query)
             self.notify_query_listeners(
                 QueryRecord(err.sfqid, err.query), is_error=True, **notify_kwargs
             )

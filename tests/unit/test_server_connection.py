@@ -10,6 +10,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from snowflake.connector.errors import ProgrammingError
 from snowflake.snowpark import Session
 from snowflake.snowpark._internal.analyzer.snowflake_plan import Query, SnowflakePlan
 from snowflake.snowpark._internal.utils import IS_V5_DRIVER
@@ -122,6 +123,29 @@ def test_run_query_exceptions(mock_server_connection, caplog):
             SnowparkFetchDataException, match="Failed to fetch a pandas Dataframe"
         ):
             mock_server_connection.run_query("fake query", to_pandas=True)
+
+
+@pytest.mark.parametrize(
+    "execute_method,cursor_method",
+    [
+        ("execute_and_notify_query_listener", "execute"),
+        ("execute_async_and_notify_query_listener", "execute_async"),
+    ],
+)
+@pytest.mark.parametrize(
+    "error_query,expected_query",
+    [(None, "select 1"), ("select 1 -- sent", "select 1 -- sent")],
+)
+def test_query_error_carries_the_query(
+    mock_server_connection, execute_method, cursor_method, error_query, expected_query
+):
+    error = ProgrammingError("fake exception", query=error_query)
+    with mock.patch.object(
+        mock_server_connection._cursor, cursor_method, side_effect=error
+    ):
+        with pytest.raises(ProgrammingError) as ex:
+            getattr(mock_server_connection, execute_method)("select 1")
+    assert ex.value.query == expected_query
 
 
 def test_get_result_set_exception(mock_server_connection):
