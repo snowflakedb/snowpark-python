@@ -16,7 +16,7 @@
 - Hardened credential handling in `DataFrameReader.jdbc`: credentials come from Snowflake secrets, unsupported connection syntax is rejected, and driver error details are suppressed. Fixed special-character escaping in generated Java.
 - Fixed a bug in `DataFrameReader.jdbc` where `session_init_statement` and `query_timeout` were not applied during schema inference.
 - Fixed `DataFrameReader.jdbc` compilation errors for special-character, keyword and case-distinct column names, and function-signature length errors for wide tables.
-- Fixed event table telemetry log collection failing with `AttributeError` when opentelemetry 1.46.0 or later is installed. opentelemetry-sdk 1.46.0 removed `LoggingHandler`, so the `opentelemetry` extra now also installs `opentelemetry-instrumentation-logging`, which provides it. When neither handler is available, log collection is skipped with a warning and traces are still collected.
+- Fixed event table log collection with opentelemetry 1.46 and later. The `opentelemetry` extra now installs `opentelemetry-instrumentation-logging` and requires `opentelemetry-sdk` 1.28 or later.
 
 ## 1.59.0 (2026-11-30)
 

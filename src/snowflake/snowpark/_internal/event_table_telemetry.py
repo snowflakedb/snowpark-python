@@ -2,6 +2,7 @@
 # Copyright (c) 2012-2025 Snowflake Computing Inc. All rights reserved.
 #
 import importlib
+import inspect
 import logging
 import random
 import time
@@ -566,8 +567,16 @@ class EventTableTelemetry:
         self._proxy_log_provider.set_real_provider(self._logger_provider)
         self._proxy_log_provider.enable()
 
+        # The SDK's LoggingHandler always added the code.* attributes (file, function and
+        # line of the log call); the one from opentelemetry-instrumentation-logging only
+        # adds them on request.
+        handler_kwargs = (
+            {"log_code_attributes": True}
+            if "log_code_attributes" in inspect.signature(LoggingHandler).parameters
+            else {}
+        )
         self._log_handler = LoggingHandler(
-            logger_provider=self._proxy_log_provider, level=log_level
+            logger_provider=self._proxy_log_provider, level=log_level, **handler_kwargs
         )
         logging.getLogger().addHandler(self._log_handler)
 

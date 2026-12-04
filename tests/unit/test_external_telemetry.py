@@ -393,3 +393,56 @@ def test_enable_event_table_telemetry_collection_skips_logs_without_handler(
     init_log_level.assert_not_called()
     # Traces are still collected.
     init_trace_level.assert_called_once()
+
+
+class _SdkLoggingHandler(logging.Handler):
+    # Signature of LoggingHandler in opentelemetry-sdk < 1.46.0
+    def __init__(self, level=logging.NOTSET, logger_provider=None) -> None:
+        super().__init__(level=level)
+        self.kwargs = {"level": level, "logger_provider": logger_provider}
+
+
+class _InstrumentationLoggingHandler(logging.Handler):
+    # Signature of LoggingHandler in opentelemetry-instrumentation-logging
+    def __init__(
+        self, level=logging.NOTSET, logger_provider=None, log_code_attributes=False
+    ) -> None:
+        super().__init__(level=level)
+        self.kwargs = {
+            "level": level,
+            "logger_provider": logger_provider,
+            "log_code_attributes": log_code_attributes,
+        }
+
+
+@pytest.mark.parametrize(
+    "handler_class, expected_log_code_attributes",
+    [(_SdkLoggingHandler, None), (_InstrumentationLoggingHandler, True)],
+)
+def test_init_log_level_keeps_code_attributes(
+    monkeypatch, handler_class, expected_log_code_attributes
+):
+    # The SDK's handler always added the code.* attributes; the one from
+    # opentelemetry-instrumentation-logging must be asked to.
+    monkeypatch.setattr(ett, "LoggingHandler", handler_class)
+    for name in [
+        "logs_api",
+        "sdk_logs",
+        "sdk_logs_export",
+        "otlp_log_exporter",
+        "requests",
+        "RetryWithTokenRefreshAdapter",
+    ]:
+        monkeypatch.setattr(ett, name, MagicMock())
+    telemetry = ett.EventTableTelemetry(session=MagicMock())
+
+    telemetry._init_log_level("endpoint", {}, MagicMock(), logging.INFO)
+    try:
+        assert isinstance(telemetry._log_handler, handler_class)
+        assert telemetry._log_handler.kwargs["level"] == logging.INFO
+        assert (
+            telemetry._log_handler.kwargs.get("log_code_attributes")
+            == expected_log_code_attributes
+        )
+    finally:
+        logging.getLogger().removeHandler(telemetry._log_handler)
