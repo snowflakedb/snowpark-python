@@ -267,8 +267,8 @@ def _put_unless_stopped(
 
 
 def _task_fetch_data_from_source(
-    worker: DataSourceReader,
-    partition: str,
+    worker: Any,
+    partition: Any,
     partition_idx: int,
     parquet_queue: Union[mp.Queue, queue.Queue],
     stop_event: threading.Event = None,
@@ -276,6 +276,10 @@ def _task_fetch_data_from_source(
     """
     Fetch data from source and convert to parquet BytesIO objects.
     Put BytesIO objects into the multiprocessing queue.
+
+    ``worker`` is a reader with ``read()`` and ``data_to_parquet_bytesio()``: a dbapi
+    ``DataSourceReader`` or the partition reader of a custom data source. ``partition`` is a
+    query string for dbapi, or an ``(index, bytes)`` pair for a custom data source.
     """
 
     def convert_to_parquet_bytesio(fetched_data, fetch_idx) -> bool:

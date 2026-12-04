@@ -44,7 +44,7 @@ from snowflake.snowpark._internal.utils import (
     TempObjectType,
     random_name_for_temp_object,
 )
-from snowflake.snowpark.datasource import DataSourceLike
+from snowflake.snowpark.datasource import DataSourceLike, InputPartition
 from snowflake.snowpark.exceptions import SnowparkDataframeReaderException
 from snowflake.snowpark.types import StructType
 
@@ -226,12 +226,12 @@ def read_custom_data_source(
 def _get_partitions(reader: Any) -> List[Any]:
     partitions = getattr(reader, "partitions", None)
     if partitions is None:
-        return [None]
+        return [InputPartition(None)]
     try:
         return list(partitions())
     except NotImplementedError:
-        # a reader may not implement partitions()
-        return [None]
+        # like PySpark, a reader that doesn't implement partitions() gets a single InputPartition(None)
+        return [InputPartition(None)]
 
 
 def _local_ingestion(

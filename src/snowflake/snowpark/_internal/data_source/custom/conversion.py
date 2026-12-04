@@ -289,6 +289,8 @@ def _decimal_converter(precision: int, scale: int) -> Callable[[Any], Any]:
     def convert(value: Any) -> Any:
         if _is_bool(value):
             raise ValueError(f"{value!r} is not a number")
+        if isinstance(value, (bytes, bytearray, memoryview)):
+            raise ValueError(f"{value!r} is binary data, not a number")
         if isinstance(value, numbers.Integral):
             # includes numpy integers, which pyarrow doesn't accept for decimals
             value = decimal.Decimal(int(value))
@@ -463,6 +465,21 @@ def _arrow_column_to_pylist(column: Any) -> List[Any]:
     """Like ``to_pylist()``, but converts Arrow map values to dicts instead of lists of tuples."""
     import pyarrow as pa
 
+    list_checks = [
+        getattr(pa.types, name)
+        for name in (
+            "is_list",
+            "is_large_list",
+            "is_fixed_size_list",
+            "is_list_view",
+            "is_large_list_view",
+        )
+        if hasattr(pa.types, name)
+    ]
+
+    def is_list_like(arrow_type: "pyarrow.DataType") -> bool:
+        return any(check(arrow_type) for check in list_checks)
+
     def has_map(arrow_type: "pyarrow.DataType") -> bool:
         if pa.types.is_map(arrow_type):
             return True
@@ -470,7 +487,7 @@ def _arrow_column_to_pylist(column: Any) -> List[Any]:
             return any(
                 has_map(arrow_type.field(i).type) for i in range(arrow_type.num_fields)
             )
-        if pa.types.is_list(arrow_type) or pa.types.is_large_list(arrow_type):
+        if is_list_like(arrow_type):
             return has_map(arrow_type.value_type)
         return False
 
@@ -484,7 +501,7 @@ def _arrow_column_to_pylist(column: Any) -> List[Any]:
                 f.name: convert(value[f.name], f.type)
                 for f in (arrow_type.field(i) for i in range(arrow_type.num_fields))
             }
-        if pa.types.is_list(arrow_type) or pa.types.is_large_list(arrow_type):
+        if is_list_like(arrow_type):
             return [convert(v, arrow_type.value_type) for v in value]
         return value
 
@@ -501,11 +518,11 @@ def _check_arrow_source_type(
     for example integers as timestamps, or strings as numbers."""
     import pyarrow as pa
 
+    is_binary = pa.types.is_binary(arrow_type) or pa.types.is_large_binary(arrow_type)
     is_text = (
         pa.types.is_string(arrow_type)
         or pa.types.is_large_string(arrow_type)
-        or pa.types.is_binary(arrow_type)
-        or pa.types.is_large_binary(arrow_type)
+        or is_binary
     )
     if isinstance(datatype, (TimestampType, DateType, TimeType)):
         # rows don't convert numbers or binary data to these types, and timestamps are not times
@@ -523,6 +540,7 @@ def _check_arrow_source_type(
         # and temporal values are not numbers
         rejected = (
             (is_text and not isinstance(datatype, DecimalType))
+            or (is_binary and isinstance(datatype, DecimalType))
             or (
                 pa.types.is_boolean(arrow_type)
                 and isinstance(datatype, _FractionalType)
@@ -540,13 +558,14 @@ def _check_arrow_source_type(
 
 def _lossy_cast_allowed(arrow_type: "pyarrow.DataType", datatype: DataType) -> bool:
     """Whether rows accept the precision loss of converting integers to floats, or of
-    truncating times to microseconds, so ``cast`` shouldn't raise for it."""
+    truncating times to microseconds, so ``cast`` shouldn't raise for it. Timestamp columns
+    are staged as strings and never get here, and timestamps are rejected for time columns."""
     import pyarrow as pa
 
     if isinstance(datatype, _FractionalType):
         return pa.types.is_integer(arrow_type)
-    if isinstance(datatype, (TimestampType, TimeType)):
-        return pa.types.is_timestamp(arrow_type) or pa.types.is_time(arrow_type)
+    if isinstance(datatype, TimeType):
+        return pa.types.is_time(arrow_type)
     return False
 
 
@@ -565,6 +584,13 @@ def arrow_to_staged_table(
             if pa.types.is_dictionary(column.type):
                 # decode before the checks and casts, which don't expect dictionaries
                 column = column.cast(column.type.value_type)
+            # view types behave like their regular counterparts. Older pyarrow has no view types
+            is_string_view = getattr(pa.types, "is_string_view", None)
+            is_binary_view = getattr(pa.types, "is_binary_view", None)
+            if is_string_view is not None and is_string_view(column.type):
+                column = column.cast(pa.string())
+            elif is_binary_view is not None and is_binary_view(column.type):
+                column = column.cast(pa.binary())
             if not field.nullable and column.null_count:
                 raise ValueError("NULL values in a NOT NULL column")
             _check_arrow_source_type(column.type, field.datatype)

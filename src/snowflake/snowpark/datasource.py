@@ -178,7 +178,7 @@ class DataSourceReader(ABC):
     """A base class for data source readers.
 
     :meth:`partitions` is called once on the client. :meth:`read` is called once per
-    partition, so the reader must be picklable.
+    partition, and again if it fails before yielding any data, so the reader must be picklable.
     Open connections or clients inside :meth:`read` rather than in ``__init__``.
     """
 
@@ -220,7 +220,7 @@ class DataSourceReader(ABC):
 class DataSourceReaderLike(Protocol):
     """The protocol of a data source reader. :class:`DataSourceReader` implements it.
 
-    ``partitions()`` is optional and defaults to a single ``None`` partition.
+    ``partitions()`` is optional and defaults to a single ``InputPartition(None)``, like in PySpark.
     """
 
     def read(self, partition: Any) -> Iterator[Any]:

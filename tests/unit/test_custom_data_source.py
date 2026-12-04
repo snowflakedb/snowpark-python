@@ -22,6 +22,7 @@ from snowflake.snowpark._internal.data_source.custom.conversion import (
 from snowflake.snowpark._internal.data_source.custom.ingestion import (
     CustomPartitionReader,
     _dumps,
+    _get_partitions,
 )
 from snowflake.snowpark._internal.data_source.custom.options import (
     DEFAULT_BATCH_SIZE,
@@ -1211,3 +1212,95 @@ def test_reader_options_are_case_insensitive_and_path_overrides():
     assert split_options(call.args[2])[0] == {"key": "3", "path": "new"}
     call = _loaded_args(reader)
     assert call.args[2] == {"key": 3, "PATH": "old"}
+
+
+def _view_types():
+    if not (
+        hasattr(pa.types, "is_string_view") and hasattr(pa, "string_view")
+    ):  # pragma: no cover
+        pytest.skip("this pyarrow has no view types")
+
+
+def _stage(datatype, column):
+    matcher = FieldMatcher(StructType([StructField("C", datatype)]))
+    return conversion.arrow_to_staged_table(pa.table({"c": column}), matcher, 0)
+
+
+@requires_pyarrow
+@pytest.mark.parametrize("datatype", [LongType(), DoubleType()])
+def test_arrow_view_text_is_rejected_for_numbers(datatype):
+    _view_types()
+    for column in (
+        pa.array(["5"], pa.string_view()),
+        pa.array([b"5"], pa.binary_view()),
+    ):
+        with pytest.raises(SnowparkDataframeReaderException, match="column C"):
+            _stage(datatype, column)
+
+
+@requires_pyarrow
+@pytest.mark.parametrize(
+    "datatype, value",
+    [
+        (DateType(), "2020-01-02"),
+        (TimeType(), "01:02:03"),
+        (TimestampType(), "2020-01-02 03:04:05"),
+        (StringType(), "abc"),
+    ],
+)
+def test_arrow_string_view_matches_string(datatype, value):
+    _view_types()
+    expected = _stage(datatype, pa.array([value, None], pa.string()))
+    actual = _stage(datatype, pa.array([value, None], pa.string_view()))
+    assert actual.equals(expected)
+    assert actual.column(0).to_pylist()[0] is not None
+
+
+@requires_pyarrow
+def test_arrow_binary_view_into_binary():
+    _view_types()
+    table = _stage(BinaryType(), pa.array([b"ab", None], pa.binary_view()))
+    assert table.column(0).to_pylist() == [b"ab", None]
+
+
+@requires_pyarrow
+def test_arrow_map_in_fixed_size_list_is_staged_as_object():
+    map_type = pa.map_(pa.string(), pa.int64())
+    matcher = FieldMatcher(StructType([StructField("A", ArrayType())]))
+    for list_type in (pa.list_(map_type, 1), pa.list_(map_type)):
+        column = pa.array([[[("a", 1)]]], list_type)
+        table = conversion.arrow_to_staged_table(pa.table({"a": column}), matcher, 0)
+        assert table.column(0).to_pylist() == ['[{"a": 1}]']
+
+
+def test_default_partition_is_input_partition_none():
+    class NoPartitions:
+        def __init__(self) -> None:
+            self.calls = []
+
+        def read(self, partition):
+            self.calls.append(partition)
+            return iter(())
+
+    class NotImplementedPartitions(NoPartitions):
+        def partitions(self):
+            raise NotImplementedError
+
+    for reader in (NoPartitions(), NotImplementedPartitions()):
+        partitions = _get_partitions(reader)
+        assert partitions == [InputPartition(None)]
+        reader.read(partitions[0])
+        assert reader.calls == [InputPartition(None)]
+
+
+@requires_pyarrow
+@pytest.mark.parametrize("value", [b"5", bytearray(b"5"), memoryview(b"5")])
+def test_decimal_rejects_binary(value):
+    with pytest.raises(ValueError, match="binary"):
+        conversion._decimal_converter(10, 2)(value)
+    matcher = FieldMatcher(StructType([StructField("C", DecimalType(10, 2))]))
+    with pytest.raises(SnowparkDataframeReaderException, match="column C"):
+        conversion.rows_to_arrow_table([(value,)], matcher, 0)
+    for arrow_type in (pa.binary(), pa.large_binary()):
+        with pytest.raises(SnowparkDataframeReaderException, match="column C"):
+            _stage(DecimalType(10, 2), pa.array([b"5"], arrow_type))
