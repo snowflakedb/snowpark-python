@@ -2,7 +2,7 @@
 # Copyright (c) 2012-2025 Snowflake Computing Inc. All rights reserved.
 #
 """Converts the rows and Arrow data yielded by ``DataSourceReader.read()`` into the
-format staged for ``COPY INTO``."""
+format staged for ``COPY INTO``, or into the rows returned by the UDTF of server-side reads."""
 
 import datetime
 import decimal
@@ -14,6 +14,8 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Callable,
+    Iterable,
+    Iterator,
     List,
     Optional,
     Sequence,
@@ -91,6 +93,25 @@ def staging_schema(schema: StructType) -> StructType:
                 field.nullable,
             )
             for field in schema.fields
+        ]
+    )
+
+
+def udtf_output_schema(schema: StructType) -> StructType:
+    """The output schema of the UDTF of server-side reads. Like in staged reads, semi-structured
+    columns are returned as JSON strings, and timestamp columns are returned as ISO strings,
+    because UDTFs can't return time zone aware values for TIMESTAMP_LTZ.
+    :func:`cast_udtf_output_columns` converts them to the target types."""
+    return StructType(
+        [
+            StructField(
+                field.name,
+                StringType()
+                if isinstance(field.datatype, TimestampType)
+                else field.datatype,
+                field.nullable,
+            )
+            for field in staging_schema(schema).fields
         ]
     )
 
@@ -342,6 +363,16 @@ def _to_integer(value: Any) -> Any:
     return value
 
 
+def _to_string(value: Any) -> Any:
+    """Converts the values of string columns returned by the UDTF of server-side reads. Like
+    pyarrow when it stages them, it accepts only strings and UTF-8 bytes."""
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return bytes(value).decode("utf-8")
+    if isinstance(value, str):
+        return value
+    raise ValueError(f"{value!r} is not a string")
+
+
 def _string_length_checker(length: int) -> Callable[[Any], Any]:
     # COPY INTO fails with an opaque error for values that are longer than the column
     def check(value: Any) -> Any:
@@ -383,36 +414,111 @@ def _to_float(value: Any) -> Any:
     return value
 
 
+def _value_converter(datatype: DataType) -> Optional[Callable[[Any], Any]]:
+    """The converter of the Python values of a column before they are staged, or ``None``. The
+    UDTF of server-side reads uses it too, through :func:`udtf_row_converters`."""
+    if isinstance(datatype, _IntegralType):
+        return _to_integer
+    if isinstance(datatype, DecimalType):
+        return _decimal_converter(datatype.precision, datatype.scale)
+    if isinstance(datatype, _FractionalType):
+        return _to_float
+    if isinstance(datatype, StringType):
+        return _string_length_checker(datatype.length) if datatype.length else None
+    if isinstance(datatype, BinaryType):
+        return _to_binary
+    if isinstance(datatype, BooleanType):
+        return _to_bool
+    if isinstance(datatype, DateType):
+        return _to_date
+    if isinstance(datatype, TimeType):
+        return _to_time
+    if isinstance(datatype, TimestampType):
+        return _to_timestamp_string
+    if is_semi_structured(datatype):
+        return _json_dumps
+    raise NotImplementedError(f"Unsupported type {datatype}")  # pragma: no cover
+
+
 def _arrow_type_and_converter(
     datatype: DataType,
 ) -> Tuple["pyarrow.DataType", Optional[Callable[[Any], Any]]]:
     import pyarrow as pa
 
     if isinstance(datatype, _IntegralType):
-        return pa.int64(), _to_integer
-    if isinstance(datatype, DecimalType):
-        return pa.decimal128(datatype.precision, datatype.scale), _decimal_converter(
-            datatype.precision, datatype.scale
-        )
-    if isinstance(datatype, _FractionalType):
-        return pa.float64(), _to_float
+        arrow_type = pa.int64()
+    elif isinstance(datatype, DecimalType):
+        arrow_type = pa.decimal128(datatype.precision, datatype.scale)
+    elif isinstance(datatype, _FractionalType):
+        arrow_type = pa.float64()
+    elif isinstance(datatype, BinaryType):
+        arrow_type = pa.binary()
+    elif isinstance(datatype, BooleanType):
+        arrow_type = pa.bool_()
+    elif isinstance(datatype, DateType):
+        arrow_type = pa.date32()
+    elif isinstance(datatype, TimeType):
+        arrow_type = pa.time64("us")
+    else:  # strings, and timestamps and semi-structured values, which are staged as strings
+        arrow_type = pa.string()
+    return arrow_type, _value_converter(datatype)
+
+
+def _udtf_converter(datatype: DataType) -> Optional[Callable[[Any], Any]]:
+    converter = _value_converter(datatype)
     if isinstance(datatype, StringType):
-        return pa.string(), (
-            _string_length_checker(datatype.length) if datatype.length else None
-        )
-    if isinstance(datatype, BinaryType):
-        return pa.binary(), _to_binary
-    if isinstance(datatype, BooleanType):
-        return pa.bool_(), _to_bool
-    if isinstance(datatype, DateType):
-        return pa.date32(), _to_date
-    if isinstance(datatype, TimeType):
-        return pa.time64("us"), _to_time
-    if isinstance(datatype, TimestampType):
-        return pa.string(), _to_timestamp_string
-    if is_semi_structured(datatype):
-        return pa.string(), _json_dumps
-    raise NotImplementedError(f"Unsupported type {datatype}")  # pragma: no cover
+        if converter is None:
+            return _to_string
+        return lambda value: converter(_to_string(value))
+    if isinstance(datatype, (_IntegralType, _FractionalType)):
+        # the number converters return the values they don't convert, such as datetimes, which
+        # pyarrow rejects when they are staged
+        if isinstance(datatype, _IntegralType):
+            result_type = int
+        elif isinstance(datatype, DecimalType):
+            result_type = decimal.Decimal
+        else:
+            result_type = float
+
+        def convert(value: Any) -> Any:
+            result = converter(value)
+            if not isinstance(result, result_type):
+                raise ValueError(f"{value!r} is not a number")
+            return result
+
+        return convert
+    return converter
+
+
+def udtf_row_converters(schema: StructType) -> List[Optional[Callable[[Any], Any]]]:
+    """For each schema field, the converter of the values of rows (not Arrow data) returned by
+    the UDTF of server-side reads, or ``None``. They are the converters of staged reads, and also
+    reject the values that pyarrow rejects when it stages them, so that both modes accept the
+    same values and return the same results."""
+    return [_udtf_converter(field.datatype) for field in schema.fields]
+
+
+def convert_row(
+    row: Tuple,
+    converters: Sequence[Optional[Callable[[Any], Any]]],
+    fields: Sequence[StructField],
+    partition_idx: int,
+) -> Tuple:
+    """Converts the values of a row in schema order for the UDTF of server-side reads, and checks
+    the NOT NULL columns, like :func:`rows_to_arrow_table`. Errors name the column and partition
+    like the errors of staged reads."""
+    result = []
+    for value, converter, field in zip(row, converters, fields):
+        try:
+            if value is None:
+                if not field.nullable:
+                    raise ValueError("NULL values in a NOT NULL column")
+            elif converter is not None:
+                value = converter(value)
+        except Exception as exc:
+            raise _conversion_error(field, partition_idx, exc) from exc
+        result.append(value)
+    return tuple(result)
 
 
 def _conversion_error(
@@ -657,20 +763,70 @@ def arrow_table_to_parquet_bytesio(table: "pyarrow.Table") -> Optional[BytesIO]:
     return buffer
 
 
+def udtf_rows(
+    items: Iterable[Any],
+    matcher: FieldMatcher,
+    converters: Sequence[Optional[Callable[[Any], Any]]],
+    partition_idx: int,
+) -> Iterator[Tuple]:
+    """Converts everything yielded by ``read()`` into the rows returned by the UDTF of
+    server-side reads, in schema order. Arrow data is converted by :func:`arrow_to_staged_table`
+    and rows by :func:`convert_row` with :func:`udtf_row_converters`, so that the values are
+    checked and converted like in staged reads."""
+    for item in items:
+        if is_arrow_data(item):
+            table = arrow_to_staged_table(item, matcher, partition_idx)
+            yield from zip(*(column.to_pylist() for column in table.columns))
+        else:
+            yield convert_row(
+                to_row_tuple(item, matcher), converters, matcher.fields, partition_idx
+            )
+
+
+def _parse_semi_structured(
+    column: "snowflake.snowpark.Column", datatype: DataType
+) -> "snowflake.snowpark.Column":
+    from snowflake.snowpark.functions import parse_json
+
+    column = parse_json(column)
+    return column if isinstance(datatype, VariantType) else column.cast(datatype)
+
+
+def cast_udtf_output_columns(
+    df: "snowflake.snowpark.DataFrame", schema: StructType, _emit_ast: bool = False
+) -> "snowflake.snowpark.DataFrame":
+    """Projects the output of the UDTF of server-side reads to the target schema, casting the
+    timestamp columns and parsing the semi-structured JSON columns."""
+    from snowflake.snowpark.functions import col
+
+    if not any(
+        isinstance(f.datatype, TimestampType) or is_semi_structured(f.datatype)
+        for f in schema.fields
+    ):
+        return df
+    columns = []
+    for field in schema.fields:
+        column = col(field.name)
+        if isinstance(field.datatype, TimestampType):
+            column = column.cast(field.datatype)
+        elif is_semi_structured(field.datatype):
+            column = _parse_semi_structured(column, field.datatype)
+        columns.append(column.alias(field.name))
+    return df.select(columns, _emit_ast=_emit_ast)
+
+
 def parse_semi_structured_columns(
     df: "snowflake.snowpark.DataFrame", schema: StructType, _emit_ast: bool = False
 ) -> "snowflake.snowpark.DataFrame":
     """Projects the staged table back to the target schema, parsing semi-structured JSON columns."""
-    from snowflake.snowpark.functions import col, parse_json
+    from snowflake.snowpark.functions import col
 
     if not any(is_semi_structured(f.datatype) for f in schema.fields):
         return df
     columns = []
     for field in schema.fields:
         column = col(field.name)
-        if isinstance(field.datatype, VariantType):
-            column = parse_json(column)
-        elif is_semi_structured(field.datatype):
-            column = parse_json(column).cast(field.datatype)
+        if is_semi_structured(field.datatype):
+            column = _parse_semi_structured(column, field.datatype)
         columns.append(column.alias(field.name))
     return df.select(columns, _emit_ast=_emit_ast)
