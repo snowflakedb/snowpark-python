@@ -148,6 +148,44 @@ def test_query_error_carries_the_query(
     assert ex.value.query == expected_query
 
 
+@pytest.mark.parametrize(
+    "error_query,expected_query",
+    [(None, "select 1"), ("select 1 -- sent", "select 1 -- sent")],
+)
+def test_describe_error_carries_the_query(
+    mock_server_connection, error_query, expected_query
+):
+    error = ProgrammingError("fake exception", query=error_query)
+    with mock.patch(
+        "snowflake.snowpark._internal.server_connection.run_new_describe",
+        side_effect=error,
+    ):
+        with pytest.raises(ProgrammingError) as ex:
+            mock_server_connection.get_result_attributes("select 1")
+    assert ex.value.query == expected_query
+
+
+@pytest.mark.parametrize(
+    "stored,default,expected",
+    [
+        (False, True, False),
+        ("false", True, False),
+        ("FALSE", True, False),
+        ("true", False, True),
+        ("other", True, "other"),
+        ("false", "x", "false"),
+    ],
+)
+def test_client_side_session_parameter_parses_bool_strings(
+    mock_server_connection, stored, default, expected
+):
+    mock_server_connection._conn._session_parameters = {"PARAM": stored}
+    assert (
+        mock_server_connection._get_client_side_session_parameter("PARAM", default)
+        == expected
+    )
+
+
 def test_get_result_set_exception(mock_server_connection):
     fake_session = mock.create_autospec(Session)
     fake_session._collect_snowflake_plan_telemetry_at_critical_path = True

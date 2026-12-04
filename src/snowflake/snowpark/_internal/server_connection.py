@@ -304,7 +304,11 @@ class ServerConnection:
         query_params: Optional[Sequence[Any]] = None,
         **kwargs: dict,
     ) -> Union[List[ResultMetadata], List["ResultMetadataV2"]]:
-        result_metadata = run_new_describe(cursor, query, query_params)
+        try:
+            result_metadata = run_new_describe(cursor, query, query_params)
+        except Error as err:
+            _attach_query(err, query)
+            raise
 
         with self._lock:
             for listener in filter(
@@ -1025,11 +1029,19 @@ class ServerConnection:
         """It doesn't go to Snowflake to retrieve the session parameter.
         Use this only when you know the Snowflake session parameter is sent to the client when a session/connection is created.
         """
-        return (
+        value = (
             self._conn._session_parameters.get(name, default_value)
             if self._conn._session_parameters
             else default_value
         )
+        # Connector 5 returns a parameter that the server does not define as the string it
+        # was sent as, e.g. "false" for False, which is truthy.
+        if isinstance(default_value, bool) and isinstance(value, str):
+            if value.lower() == "true":
+                return True
+            if value.lower() == "false":
+                return False
+        return value
 
 
 def _json_fallback(
