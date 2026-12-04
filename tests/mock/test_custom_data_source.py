@@ -282,3 +282,39 @@ def test_schema_string_of_a_data_source_is_the_same_as_reader_schema(session):
         (f._name, f.name) for f in expected.fields
     ]
     assert df.columns == ["CAMELCASE", '"my col"', '"QuotedCase"']
+
+
+def _typed_source(ddl, items):
+    class TypedSource(DataSource):
+        @classmethod
+        def name(cls):
+            return "typed_source"
+
+        def schema(self):
+            return ddl
+
+        def reader(self, schema):
+            return ValueReader(items)
+
+    return TypedSource
+
+
+def test_mock_arrow_source_types_are_checked_like_live_reads(session):
+    pa = pytest.importorskip("pyarrow")
+    source = _typed_source("t TIMESTAMP", [pa.record_batch({"t": pa.array([1, 2])})])
+    with pytest.raises(SnowparkDataframeReaderException, match="can't be converted to"):
+        session.read.format(source).load()
+
+
+def test_mock_string_columns_match_live_reads(session):
+    pa = pytest.importorskip("pyarrow")
+    # rows: only str (and bytes) are accepted
+    with pytest.raises(SnowparkDataframeReaderException, match="not a string"):
+        session.read.format(_typed_source("s STRING", [(1,)])).load()
+    rows = session.read.format(_typed_source("s STRING", [("a",), (b"b",)])).load()
+    assert rows.collect() == [Row(S="a"), Row(S="b")]
+    # Arrow: integers are cast to strings
+    df = session.read.format(
+        _typed_source("s STRING", [pa.record_batch({"s": pa.array([1, 2])})])
+    ).load()
+    assert df.collect() == [Row(S="1"), Row(S="2")]

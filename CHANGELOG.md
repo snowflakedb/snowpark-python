@@ -6,6 +6,8 @@
 
 #### New Features
 
+- Added Python custom data sources (private preview), following PySpark's Python Data Source API. Implement `snowflake.snowpark.datasource.DataSource` and `DataSourceReader`, register the data source with `Session.datasource.register()`, and read it with `session.read.format(...).load()`. `read()` runs on the client, and the data is loaded into a temporary table. Reads inside Snowflake are not supported yet.
+
 #### Improvements
 
 - Removed `Session.debug` (Experimental, added in 1.57.0). The debug features are configured for every session with `snowflake.snowpark.context.configure_development_features` (Experimental).
@@ -72,7 +74,6 @@
 #### New Features
 
 - `DataFrameReader.documents()` (Private Preview) reads with a `schema` or a `prompt` now return the `AI_COMPLETE` token usage of each document in `INPUT_TOKENS` and `OUTPUT_TOKENS` columns. A schema field can no longer be named like one of these columns.
-- Added Python custom data sources (private preview), following PySpark's Python Data Source API. Implement `snowflake.snowpark.datasource.DataSource` and `DataSourceReader`, register the data source with `Session.datasource.register()`, and read it with `session.read.format(...).load()`. `read()` runs on the client, and the data is loaded into a temporary table. Reads inside Snowflake are not supported yet.
 
 #### Improvements
 

@@ -27,13 +27,13 @@ from snowflake.snowpark._internal.data_source.custom.conversion import (
     check_not_null,
     convert_row,
     is_arrow_data,
+    mock_row_converters,
     normalize_items,
     parse_semi_structured_columns,
     rows_to_arrow_table,
     staging_schema,
     to_row_tuple,
     validate_schema,
-    value_converters,
 )
 from snowflake.snowpark._internal.data_source.custom.options import (
     EngineOptions,
@@ -291,13 +291,15 @@ def _mock_ingestion(
     for partition in partitions:
         _dumps(partition, "InputPartition")
     matcher = FieldMatcher(schema)
-    converters = value_converters(schema)
+    converters = mock_row_converters(schema)
     rows = []
     for idx, partition in enumerate(partitions):
         try:
-            for row in normalize_items(reader.read(partition), matcher):
+            for row in normalize_items(reader.read(partition), matcher, idx):
                 check_not_null(row, matcher)
                 rows.append(convert_row(row, converters))
+        except SnowparkDataframeReaderException:
+            raise
         except Exception as exc:
             raise SnowparkDataframeReaderException(
                 f"Failed to read partition {idx} of the custom data source: {exc!r}"

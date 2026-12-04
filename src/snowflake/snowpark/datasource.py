@@ -22,7 +22,7 @@ Options whose names start with ``snowpark.`` configure ingestion and are not pas
 
 - ``snowpark.max_workers``: Number of threads or processes used to read partitions. Defaults to the number of CPUs.
 - ``snowpark.fetch_with_process``: Whether to use processes instead of threads. Defaults to ``False``.
-- ``snowpark.batch_size``: Maximum number of rows staged per Parquet file. Defaults to 100000.
+- ``snowpark.batch_size``: Maximum number of rows staged per Parquet file. Defaults to 100000. It only batches rows yielded as tuples, ``Row`` objects or dicts; each Arrow ``RecordBatch`` or ``Table`` yielded by ``read()`` is staged whole as one Parquet file.
 
 Example::
 

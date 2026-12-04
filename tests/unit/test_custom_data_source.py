@@ -3,6 +3,7 @@
 #
 import datetime
 import decimal
+import json
 import pickle
 import queue
 import threading
@@ -148,6 +149,8 @@ def test_split_options_defaults():
         ({"snowpark.unknown": 1}, ValueError, "Unknown option 'snowpark.unknown'"),
         ({"snowpark.max_workers": 0}, ValueError, "positive integer"),
         ({"snowpark.max_workers": "abc"}, TypeError, "must be an integer"),
+        ({"snowpark.max_workers": 2.9}, ValueError, "snowpark.max_workers.*integer"),
+        ({"snowpark.batch_size": float("nan")}, ValueError, "snowpark.batch_size"),
         ({"snowpark.batch_size": True}, TypeError, "must be an integer"),
         ({"snowpark.fetch_with_process": "yes"}, TypeError, "must be a boolean"),
         ({1: "a"}, TypeError, "Option names must be strings"),
@@ -156,6 +159,11 @@ def test_split_options_defaults():
 def test_split_options_invalid(options, error, match):
     with pytest.raises(error, match=match):
         split_options(options)
+
+
+def test_split_options_integral_values():
+    for value in (2, 2.0, "2", " 2 "):
+        assert split_options({"snowpark.max_workers": value})[1].max_workers == 2
 
 
 def test_input_partition():
@@ -848,3 +856,45 @@ def test_boolean_values_are_converted_like_in_all_modes():
         conversion.rows_to_arrow_table([("true",)], matcher, 0)
     with pytest.raises(ValueError, match="not a boolean"):
         conversion.convert_row(("true",), conversion.value_converters(schema))
+
+
+@requires_pyarrow
+def test_decimal_columns_accept_numpy_numbers():
+    np = pytest.importorskip("numpy")
+    schema = StructType([StructField("N", DecimalType(10, 2))])
+    matcher = FieldMatcher(schema)
+    values = [np.int64(3), np.float32(1.5), np.float64(2.345), np.int32(-4)]
+    expected = [
+        decimal.Decimal("3.00"),
+        decimal.Decimal("1.50"),
+        decimal.Decimal("2.35"),
+        decimal.Decimal("-4.00"),
+    ]
+    # live reads
+    table = conversion.rows_to_arrow_table([(v,) for v in values], matcher, 0)
+    assert [r["N"] for r in table.to_pylist()] == expected
+    # local testing
+    converters = conversion.value_converters(schema)
+    assert [conversion.convert_row((v,), converters)[0] for v in values] == expected
+
+
+def test_semi_structured_values_accept_numpy_scalars():
+    np = pytest.importorskip("numpy")
+    value = {
+        "i": np.int64(1),
+        "f": [np.float32(1.5), np.float64(2.5)],
+        "b": np.bool_(True),
+        "n": (np.int8(3),),
+    }
+    assert json.loads(conversion._json_dumps(value)) == {
+        "i": 1,
+        "f": [1.5, 2.5],
+        "b": True,
+        "n": [3],
+    }
+    assert conversion._to_json_compatible(np.int64(1)) == 1
+    assert type(conversion._to_json_compatible(np.int64(1))) is int
+    # Decimals are encoded as before
+    assert conversion._json_dumps(decimal.Decimal("1.5")) == json.dumps(
+        decimal.Decimal("1.5"), cls=conversion.PythonObjJSONEncoder
+    )

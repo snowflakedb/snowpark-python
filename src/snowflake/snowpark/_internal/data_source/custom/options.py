@@ -78,9 +78,16 @@ def _parse_positive_int(key: str, value: Any) -> int:
     try:
         if isinstance(value, bool):
             raise ValueError
-        result = int(value)
-    except (TypeError, ValueError):
+        if isinstance(value, float) and not value.is_integer():
+            # int() would silently truncate fractions like 2.9
+            not_integral = True
+        else:
+            not_integral = False
+            result = int(value)
+    except (TypeError, ValueError, OverflowError):
         raise TypeError(f"Option '{key}' must be an integer, got {value!r}.")
+    if not_integral:
+        raise ValueError(f"Option '{key}' must be an integer, got {value!r}.")
     if result <= 0:
         raise ValueError(f"Option '{key}' must be a positive integer, got {value!r}.")
     return result

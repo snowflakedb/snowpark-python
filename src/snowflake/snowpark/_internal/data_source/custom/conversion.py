@@ -121,6 +121,17 @@ def _value_converter(datatype: DataType) -> Optional[Callable[[Any], Any]]:
     return None
 
 
+def mock_row_converters(
+    schema: StructType,
+) -> List[Optional[Callable[[Any], Any]]]:
+    """Like :func:`value_converters`, but also checks the values of rows (not Arrow data) for
+    string columns, like the staging of rows does."""
+    return [
+        _to_string if isinstance(field.datatype, StringType) else converter
+        for field, converter in zip(schema.fields, value_converters(schema))
+    ]
+
+
 def check_not_null(row: Tuple, matcher: "FieldMatcher") -> None:
     for value, field in zip(row, matcher.fields):
         if value is None and not field.nullable:
@@ -222,6 +233,16 @@ def _match_named_values(
     return tuple(None if i is None else values[i] for i in indices)
 
 
+def _numpy_scalar_to_python(value: Any) -> Any:
+    # numpy is optional, so numpy scalars are detected by their module instead of importing it
+    if type(value).__module__ == "numpy" and hasattr(value, "item"):
+        import numpy
+
+        if isinstance(value, numpy.generic):
+            return value.item()
+    return value
+
+
 def _to_json_compatible(value: Any) -> Any:
     # json encodes tuples (and so Rows) as arrays without calling the encoder, so Rows with
     # field names are converted to dicts first
@@ -233,7 +254,7 @@ def _to_json_compatible(value: Any) -> Any:
         return {k: _to_json_compatible(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
         return [_to_json_compatible(v) for v in value]
-    return value
+    return _numpy_scalar_to_python(value)
 
 
 def _json_dumps(value: Any) -> Optional[str]:
@@ -269,8 +290,13 @@ def _decimal_converter(scale: int) -> Callable[[Any], Any]:
     quantum = decimal.Decimal(1).scaleb(-scale)
 
     def convert(value: Any) -> Any:
-        if isinstance(value, (float, str)):
-            value = decimal.Decimal(str(value))
+        if isinstance(value, numbers.Integral) and not isinstance(value, bool):
+            # includes numpy integers, which pyarrow doesn't accept for decimals
+            value = decimal.Decimal(int(value))
+        elif isinstance(value, numbers.Real) and not isinstance(value, bool):
+            value = decimal.Decimal(str(float(value)))
+        elif isinstance(value, str):
+            value = decimal.Decimal(value)
         if isinstance(value, decimal.Decimal):
             # the default precision of 28 digits is less than the 38 digits of a Snowflake decimal
             with decimal.localcontext() as ctx:
@@ -297,6 +323,15 @@ def _to_integer(value: Any) -> Any:
             raise ValueError(f"{value!r} is not an integer")
         return int(value)
     return value
+
+
+def _to_string(value: Any) -> Any:
+    # pyarrow accepts only str, bytes and bytearray for strings and rejects numbers
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value).decode("utf-8")
+    if isinstance(value, str):
+        return value
+    raise ValueError(f"{value!r} is not a string")
 
 
 def _to_bool(value: Any) -> Any:
@@ -518,18 +553,36 @@ def arrow_table_to_parquet_bytesio(table: "pyarrow.Table") -> Optional[BytesIO]:
     return buffer
 
 
-def arrow_to_row_tuples(data: Any, matcher: FieldMatcher) -> List[Tuple]:
-    """Converts a ``pyarrow.RecordBatch`` or ``pyarrow.Table`` into rows in schema order."""
+def arrow_to_mock_row_tuples(
+    data: Any, matcher: FieldMatcher, partition_idx: int
+) -> List[Tuple]:
+    """Converts a ``pyarrow.RecordBatch`` or ``pyarrow.Table`` into rows in schema order. It
+    applies the source type checks and the string cast of :func:`arrow_to_staged_table`, so
+    that rows read without staging Parquet fail like staged reads."""
+    import pyarrow as pa
+
     indices = _arrow_column_indices(list(data.schema.names), matcher)
-    columns = [_arrow_column_to_pylist(data.column(i)) for i in indices]
+    columns = []
+    for field, col_idx in zip(matcher.fields, indices):
+        column = data.column(col_idx)
+        try:
+            _check_arrow_source_type(column.type, field.datatype)
+            if isinstance(field.datatype, StringType) and column.type != pa.string():
+                column = column.cast(pa.string())
+        except Exception as exc:
+            raise _conversion_error(field, partition_idx, exc) from exc
+        columns.append(_arrow_column_to_pylist(column))
     return list(zip(*columns))
 
 
-def normalize_items(items: Iterable[Any], matcher: FieldMatcher) -> Iterator[Tuple]:
-    """Converts everything yielded by ``read()`` into rows in schema order."""
+def normalize_items(
+    items: Iterable[Any], matcher: FieldMatcher, partition_idx: int = 0
+) -> Iterator[Tuple]:
+    """Converts everything yielded by ``read()`` into rows in schema order, for reads that
+    don't stage Parquet, such as local testing."""
     for item in items:
         if is_arrow_data(item):
-            yield from arrow_to_row_tuples(item, matcher)
+            yield from arrow_to_mock_row_tuples(item, matcher, partition_idx)
         else:
             yield to_row_tuple(item, matcher)
 
