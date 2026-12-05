@@ -908,90 +908,152 @@ def get_missing_object_context(top_plan: "SnowflakePlan", error_msg: str) -> str
     return ""
 
 
-def get_existing_object_context(top_plan: "SnowflakePlan", error_msg: str) -> str:
-    """
-    Extract table/object name from error messages like 'Object "TABLE" already exists'
-    and return information about where that table was referenced in the Python source code.
+def object_name_matches(recorded_name: str, target_name: str) -> bool:
+    """Compare identifiers, preserving quoted case and all explicit qualifiers.
 
-    Args:
-        top_plan: The top level SnowflakePlan object that contains the error.
-        error_msg: The error message containing the object/table name.
-
-    Returns:
-        Error message with the Python source locations where the table was referenced,
-        otherwise an empty string.
+    A last-part match is allowed only when one name is unqualified. This compares
+    recorded spellings, not server object identity across changes of database/schema.
     """
-    sql_compilation_error_regex = re.compile(
-        r""".*SQL compilation error:\s*Object '([^']+)' already exists.*""",
+    from snowflake.snowpark._internal.utils import parse_table_name, quote_name
+    from snowflake.snowpark.exceptions import SnowparkInvalidObjectNameException
+
+    try:
+        recorded = tuple(quote_name(part) for part in parse_table_name(recorded_name))
+        target = tuple(quote_name(part) for part in parse_table_name(target_name))
+    except SnowparkInvalidObjectNameException:
+        return False
+    return recorded == target or (
+        min(len(recorded), len(target)) == 1 and recorded[-1] == target[-1]
     )
-    match = sql_compilation_error_regex.match(error_msg)
+
+
+# Only inspect an initial CREATE target, never text inside a SQL string or comment.
+_SQL_IDENTIFIER = r'(?:"(?:[^"]|"")+"|[a-zA-Z_][a-zA-Z0-9_$]*)'
+_CREATE_OBJECT = re.compile(
+    r"^\s*CREATE\s+(?:OR\s+REPLACE\s+)?"
+    r"(?:(?:LOCAL\s+|GLOBAL\s+)?TEMP(?:ORARY)?\s+|VOLATILE\s+|"
+    r"TRANSIENT\s+|DYNAMIC\s+|ICEBERG\s+|SECURE\s+|MATERIALIZED\s+)*"
+    r"(?:TABLE|VIEW)\s+(?:IF\s+NOT\s+EXISTS\s+)?"
+    rf"({_SQL_IDENTIFIER}(?:\.(?:{_SQL_IDENTIFIER})?){{0,2}})(?=\s|\(|;|$)",
+    re.IGNORECASE,
+)
+
+
+def created_object_name(sql: str) -> Optional[str]:
+    """Return a supported CREATE TABLE/VIEW target without executing the SQL."""
+    match = _CREATE_OBJECT.match(sql)
+    if not match:
+        return None
+    name = match.group(1)
+    if name.upper() == "IDENTIFIER":
+        # IDENTIFIER(<string or bind>) is a target expression, not the object
+        # token IDENTIFIER followed by column definitions. Do not parse comments.
+        suffix = sql[match.end() :]
+        if re.match(r"\s*(?:/\*|--)", suffix):
+            return None
+        if re.match(r"\s*\(", suffix) and not re.match(
+            rf"\s*\(\s*{_SQL_IDENTIFIER}\s+[a-zA-Z_]", suffix
+        ):
+            return None
+    return name
+
+
+def _existing_object_sql_name(server_name: str) -> Optional[str]:
+    """Convert a uniquely parseable server rendering to a SQL identifier.
+
+    Already-exists messages wrap special names in quotes but do not double
+    embedded quotes. Thus a rendered '"a"."b"' could be two components or a
+    single name containing quotes and a dot. Never choose between such parses.
+    """
+    candidates = []
+
+    def parse(start: int, parts: Tuple[str, ...]) -> None:
+        if len(candidates) > 1 or len(parts) == 3:
+            return
+        if server_name[start : start + 1] == '"':
+            ends = [
+                index + 1
+                for index in range(start + 2, len(server_name))
+                if server_name[index] == '"'
+                and (index + 1 == len(server_name) or server_name[index + 1] == ".")
+            ]
+        else:
+            match = re.match(r"[a-zA-Z_][a-zA-Z0-9_$]*", server_name[start:])
+            ends = [start + match.end()] if match else []
+            if len(parts) == 1 and server_name[start : start + 1] == ".":
+                ends = [start]  # Preserve the omitted schema in DB..TABLE.
+        for end in ends:
+            part = server_name[start:end]
+            if part.startswith('"'):
+                part = '"' + part[1:-1].replace('"', '""') + '"'
+            parsed = (*parts, part)
+            if end == len(server_name):
+                candidates.append(".".join(parsed))
+            elif server_name[end] == ".":
+                parse(end + 1, parsed)
+            if len(candidates) > 1:
+                return
+
+    parse(0, ())
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def get_existing_object_context(top_plan: "SnowflakePlan", error_msg: str) -> str:
+    """Find an earlier recorded reference, not proof of successful object creation.
+
+    Invocation IDs distinguish repeated calls at the same source location. The
+    failing plan's construction call is the cutoff, rather than its later collect()
+    call: SQL DataFrames can be constructed and executed in a different order.
+    """
+    match = re.search(
+        r"SQL compilation error:\s*Object '(.+)' already exists", error_msg
+    )
     if not match:
         return ""
-
     object_name = match.group(1)
-
-    def normalize_sql_identifier(name: str) -> str:
-        """Normalize SQL identifier by removing quotes and converting to uppercase."""
-        return name.strip('"').strip("'").upper()
-
-    def object_name_match(extracted_name: str, error_object_name: str) -> bool:
-        """Check if two object names match exactly, accounting for schema prefixes."""
-        extracted_norm = normalize_sql_identifier(extracted_name)
-        error_norm = normalize_sql_identifier(error_object_name)
-        return error_norm in extracted_norm or extracted_norm in error_norm
-
-    def sql_contains_object_creation(sql_query: str, target_object: str) -> bool:
-        """Check if SQL query contains a CREATE statement for the target object."""
-        query_upper = sql_query.upper()
-        target_upper = normalize_sql_identifier(target_object)
-
-        # Extract just the table name from the qualified name
-        # target_object could be "DB.SCHEMA.TABLE" or just "TABLE"
-        table_name_parts = target_upper.split(".")
-        table_name = table_name_parts[-1]  # Get the last part (table name)
-
-        # Pattern to match SQL identifiers that can be quoted or unquoted
-        # Matches: identifier, "identifier", 'identifier'
-        identifier_pattern = r'(?:["\']?[^"\'\s.]+["\']?)'
-
-        create_patterns = [
-            # Simple table name: CREATE TABLE table_name
-            rf"\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:TEMP\s+|TEMPORARY\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?['\"]?{re.escape(table_name)}['\"]?\b",
-            rf"\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:TEMP\s+|TEMPORARY\s+)?VIEW\s+(?:IF\s+NOT\s+EXISTS\s+)?['\"]?{re.escape(table_name)}['\"]?\b",
-            # Schema-qualified: CREATE TABLE schema.table_name or "schema".table_name
-            rf"\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:TEMP\s+|TEMPORARY\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?{identifier_pattern}\.{re.escape(table_name)}\b",
-            rf"\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:TEMP\s+|TEMPORARY\s+)?VIEW\s+(?:IF\s+NOT\s+EXISTS\s+)?{identifier_pattern}\.{re.escape(table_name)}\b",
-            # Database-qualified: CREATE TABLE database.schema.table_name or "database"."schema".table_name
-            rf"\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:TEMP\s+|TEMPORARY\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?{identifier_pattern}\.{identifier_pattern}\.{re.escape(table_name)}\b",
-            rf"\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:TEMP\s+|TEMPORARY\s+)?VIEW\s+(?:IF\s+NOT\s+EXISTS\s+)?{identifier_pattern}\.{identifier_pattern}\.{re.escape(table_name)}\b",
-        ]
-
-        for pattern in create_patterns:
-            if re.search(pattern, query_upper):
-                return True
-        return False
-
+    server_sql_name = _existing_object_sql_name(object_name)
+    if server_sql_name is None:
+        return ""
     registry = getattr(top_plan.session, "_df_trace_registry", None)
-    if registry is None:
+    call_id = getattr(top_plan, "_df_trace_call_id", None)
+    if registry is None or call_id is None:
         return ""
 
-    for creation in registry.items():
+    def reference_name(creation) -> Optional[str]:
+        if creation.kind == "sql":
+            return created_object_name(creation.name_or_query)
         if creation.kind in ("table", "view"):
-            # case when we create an object by using .save_as_table(), create_temp_view(),
-            # create_or_replace_view() or create_or_replace_temp_view()
-            if creation.name_or_query and object_name_match(
-                creation.name_or_query, object_name
-            ):
-                location = _format_source_location(creation.src)
-                if location:
-                    return f"\nObject '{object_name}' was first referenced at {location}.\n"
-        elif creation.kind == "sql":
-            # case when we create an object by using session.sql()
-            if sql_contains_object_creation(creation.name_or_query, object_name):
-                location = _format_source_location(creation.src)
-                if location:
-                    return f"\nObject '{object_name}' was first referenced at {location}.\n"
+            return creation.name_or_query
+        return None
 
+    entries = registry.items()
+    current_names = [
+        (index, name)
+        for index, creation in enumerate(entries)
+        if creation.trace_call_id == call_id
+        and (name := reference_name(creation))
+        and object_name_matches(name, server_sql_name)
+    ]
+    # Do not infer a cutoff from an unrelated plan's construction call. The
+    # current record also preserves qualifiers omitted from a server message.
+    if len(current_names) != 1:
+        return ""
+    current_index, target_name = current_names[0]
+    for creation in entries[:current_index]:
+        if creation.trace_call_id is None or creation.trace_call_id >= call_id:
+            continue
+        name = reference_name(creation)
+        if (
+            name
+            and object_name_matches(name, server_sql_name)
+            and object_name_matches(name, target_name)
+        ):
+            location = _format_source_location(creation.src)
+            if location:
+                return (
+                    f"\nObject '{object_name}' has an earlier recorded reference at {location}.\n"
+                    "Recorded calls may be lazy or unsuccessful.\n"
+                )
     return ""
 
 
