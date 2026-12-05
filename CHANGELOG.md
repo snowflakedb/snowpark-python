@@ -16,6 +16,7 @@
 - Hardened credential handling in `DataFrameReader.jdbc`: credentials come from Snowflake secrets, unsupported connection syntax is rejected, and driver error details are suppressed. Fixed special-character escaping in generated Java.
 - Fixed a bug in `DataFrameReader.jdbc` where `session_init_statement` and `query_timeout` were not applied during schema inference.
 - Fixed `DataFrameReader.jdbc` compilation errors for special-character, keyword and case-distinct column names, and function-signature length errors for wide tables.
+- Fixed event table log collection with opentelemetry 1.46 and later, and logging calls raising `TypeError` when another handler used the global OpenTelemetry logger provider.
 
 ### Snowpark Local Testing Updates
 
