@@ -961,9 +961,10 @@ def test_get_options_statement():
 # Verified against live Snowflake: values round-trip exactly and produce valid
 # SQL.
 #
-# The shared escape_single_quotes helper is intentionally LEFT UNCHANGED
-# (quote-only) so that unrelated callers (e.g. the udf COMMENT ON path) are
-# unaffected.
+# The legacy escape_single_quotes helper is intentionally LEFT UNCHANGED
+# (quote-only) so that any remaining unrelated callers are unaffected. It is no
+# longer used by the UDF/stored-procedure COMMENT ON path, which is covered in
+# tests/unit/test_udf_utils.py.
 # ---------------------------------------------------------------------------
 
 
