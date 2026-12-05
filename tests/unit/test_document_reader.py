@@ -588,7 +588,7 @@ class TestExtractWithSplitProcedureUsageComment:
 
     @pytest.mark.parametrize("token_usage", [True, False])
     def test_the_call_passes_whether_to_ask_for_token_usage(self, token_usage):
-        # The last CALL argument is run()'s show_details.
+        # The second-to-last CALL argument is run()'s show_details.
         session = mock.MagicMock()
         session.get_session_stage.return_value = "@~/session_stage"
         options = DocumentReaderOptions(
@@ -601,4 +601,21 @@ class TestExtractWithSplitProcedureUsageComment:
             return_value="MY_PROC",
         ):
             extract_with_split_procedure(session, "@stage/invoices/", options)
-        assert session.sql.call_args[1]["params"][-1] is token_usage
+        assert session.sql.call_args[1]["params"][-2] is token_usage
+
+    @pytest.mark.parametrize("heic_conversion", [True, False])
+    def test_the_call_passes_the_heic_switch(self, heic_conversion):
+        # The last CALL argument is run()'s heic_conversion.
+        session = mock.MagicMock()
+        session.get_session_stage.return_value = "@~/session_stage"
+        options = DocumentReaderOptions(
+            parse_mode="none",
+            extraction=ExtractionSpec.from_response_format({"name": "What is it?"}),
+            heic_conversion=heic_conversion,
+        )
+        with mock.patch(
+            "snowflake.snowpark._internal.document_reader.register_extract_proc",
+            return_value="MY_PROC",
+        ):
+            extract_with_split_procedure(session, "@stage/invoices/", options)
+        assert session.sql.call_args[1]["params"][-1] is heic_conversion

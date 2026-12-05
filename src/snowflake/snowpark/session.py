@@ -270,6 +270,10 @@ _PYTHON_SNOWPARK_ENABLE_QUERY_COMPILATION_STAGE = (
 # turned off, AI_COMPLETE is called without show_details and no token columns are
 # returned, as before the columns were added.
 _PYTHON_SNOWPARK_DOCUMENTS_TOKEN_USAGE = "PYTHON_SNOWPARK_DOCUMENTS_TOKEN_USAGE"
+# parameter used to turn off the HEIC conversion of DataFrameReader.documents() schema
+# reads. If turned off, a HEIC or HEIF image is rejected as an unsupported file type and
+# no converter UDF is registered, as before the conversion was added.
+_PYTHON_SNOWPARK_DOCUMENTS_HEIC_CONVERSION = "PYTHON_SNOWPARK_DOCUMENTS_HEIC_CONVERSION"
 _PYTHON_SNOWPARK_USE_CTE_OPTIMIZATION_VERSION = (
     "PYTHON_SNOWPARK_USE_CTE_OPTIMIZATION_VERSION"
 )
@@ -819,6 +823,11 @@ class Session:
         self._documents_token_usage: bool = (
             self._conn._get_client_side_session_parameter(
                 _PYTHON_SNOWPARK_DOCUMENTS_TOKEN_USAGE, True
+            )
+        )
+        self._documents_heic_conversion: bool = (
+            self._conn._get_client_side_session_parameter(
+                _PYTHON_SNOWPARK_DOCUMENTS_HEIC_CONVERSION, True
             )
         )
         self._generate_multiline_queries: bool = (

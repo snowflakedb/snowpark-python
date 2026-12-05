@@ -6,6 +6,8 @@
 
 #### New Features
 
+- `DataFrameReader.documents()` (Private Preview) reads with a schema now support `.heic` and `.heif` images, the format phones save photos in. Each one is converted to a JPEG before it is sent to `AI_COMPLETE`, which does not accept HEIC.
+
 #### Improvements
 
 - Removed the experimental `Session.debug` API.

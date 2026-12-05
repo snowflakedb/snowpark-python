@@ -661,6 +661,7 @@ def extract_with_split_procedure(
         _MAX_CALLS_PER_FILE,
         session.get_session_stage(),
         options.tokens_enabled,
+        options.heic_conversion,
     ]
     df = session.sql(
         f"CALL {proc_name}({', '.join(['?'] * len(args))}) {usage_comment(options)}",
@@ -827,8 +828,11 @@ def register_extract_proc(session: "Session") -> str:
             IntegerType(),  # max_calls_per_file
             StringType(),  # work_stage: where page ranges are staged
             BooleanType(),  # show_details: ask AI_COMPLETE for each call's token usage
+            BooleanType(),  # heic_conversion: convert HEIC images to JPEG
         ],
         name=name,
+        # HEIC images are converted by a UDF the procedure registers only when it meets
+        # one (register_heic_converter), so its packages are not listed here.
         packages=["snowflake-snowpark-python", "pypdf"],
         if_not_exists=True,
         # Caller's rights: the proc reads the caller's stages and writes page parts to

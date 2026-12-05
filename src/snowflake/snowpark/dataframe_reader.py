@@ -1571,8 +1571,12 @@ class DataFrameReader:
         Note:
             With a ``schema``, the supported file types are ``.txt``, ``.md``, ``.pdf``,
             ``.doc``, ``.docx``, ``.xls``, ``.xlsx``, ``.csv`` and ``.xhtml``, and the
-            images ``.jpg``, ``.jpeg``, ``.png``, ``.gif`` and ``.webp``. Other files
-            in the path are not read; each gets an error in its ``_document_error``. A
+            images ``.jpg``, ``.jpeg``, ``.png``, ``.gif``, ``.webp``, ``.heic`` and
+            ``.heif``. A HEIC or HEIF image, the format phones save photos in, is
+            converted to a JPEG on the session stage first, since the model does not
+            read HEIC, and the JPEG is shrunk to fit the model's image size limit.
+            Other files in the path are not read; each gets an error in its
+            ``_document_error``. A
             very large file of a type other than PDF can fail as a whole, and an image
             over the model's size limit gets an error. With a ``prompt`` only, or with
             neither, every file in the path is read, and a file that cannot be read gets
@@ -1608,6 +1612,7 @@ class DataFrameReader:
         options = document_reader.DocumentReaderOptions.from_reader_options(
             self._cur_options,
             token_usage=getattr(self._session, "_documents_token_usage", True),
+            heic_conversion=getattr(self._session, "_documents_heic_conversion", True),
         )
         df = document_reader.read_documents(self._session, path, options)
 
