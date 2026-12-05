@@ -3,10 +3,12 @@
 #
 
 from functools import partial
+import gc
 import pytest
 import re
 import os
 import io
+import sys
 from io import UnsupportedOperation
 
 try:
@@ -391,6 +393,39 @@ def test_read_relative_path_snowflakefile(
     assert read_file(temp_file, read_mode) == test_msg
     if not use_tmp_path:
         os.remove(temp_file)
+
+
+@pytest.mark.parametrize("mode", ["a", "r+", "x", ""])
+def test_snowflakefile_invalid_mode(mode, tmp_path):
+    file_path = os.path.join(tmp_path, "file.txt")
+    with pytest.raises(
+        ValueError, match=f"Invalid mode '{re.escape(mode)}' for SnowflakeFile"
+    ):
+        SnowflakeFile(file_path, mode)
+
+
+@pytest.mark.parametrize(
+    "file_location, mode",
+    [
+        ("https://example.com/path/to/file.txt", "r"),
+        ("non_existent_file.txt", "r"),
+        ("non_existent_file.txt", "a"),
+    ],
+)
+def test_failed_snowflakefile_init_finalizes_cleanly(
+    file_location, mode, tmp_path, monkeypatch
+):
+    # IOBase calls close() when a SnowflakeFile is finalized, even when __init__ raised.
+    # close() must not fail on the partially initialized object (Python 3.14+ reports
+    # such errors through sys.unraisablehook).
+    unraisable = []
+    monkeypatch.setattr(sys, "unraisablehook", unraisable.append)
+    if not file_location.startswith("https://"):
+        file_location = os.path.join(tmp_path, file_location)
+    with pytest.raises((ValueError, FileNotFoundError)):
+        SnowflakeFile(file_location, mode)
+    gc.collect()
+    assert unraisable == []
 
 
 def test_read_scoped_url_snowflakefile():
