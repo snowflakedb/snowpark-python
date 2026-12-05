@@ -326,29 +326,8 @@ def test_import_logs_modules_falls_back_to_deprecated_modules(monkeypatch):
     )
 
 
-def test_import_logging_handler_prefers_instrumentation_logging(monkeypatch):
-    class InstrumentationHandler(logging.Handler):
-        pass
-
-    class SdkHandler(logging.Handler):
-        pass
-
-    handler_module = types.ModuleType("opentelemetry.instrumentation.logging.handler")
-    handler_module.LoggingHandler = InstrumentationHandler
-    sdk_logs = types.ModuleType("opentelemetry.sdk._logs")
-    sdk_logs.LoggingHandler = SdkHandler
-    monkeypatch.setattr(
-        ett.importlib,
-        "import_module",
-        _fake_import_module(
-            {"opentelemetry.instrumentation.logging.handler": handler_module}
-        ),
-    )
-
-    assert ett._import_logging_handler(sdk_logs) is InstrumentationHandler
-
-
-def test_import_logging_handler_falls_back_to_sdk(monkeypatch):
+def test_import_logging_handler_prefers_sdk_handler(monkeypatch):
+    # opentelemetry-sdk < 1.46.0 has a LoggingHandler, which keeps being used.
     class SdkHandler(logging.Handler):
         pass
 
@@ -357,10 +336,33 @@ def test_import_logging_handler_falls_back_to_sdk(monkeypatch):
     monkeypatch.setattr(ett.importlib, "import_module", _fake_import_module({}))
 
     assert ett._import_logging_handler(sdk_logs) is SdkHandler
-    # opentelemetry-sdk >= 1.46.0 without opentelemetry-instrumentation-logging
-    assert (
-        ett._import_logging_handler(types.ModuleType("opentelemetry.sdk.logs")) is None
+
+
+def test_import_logging_handler_uses_snowpark_handler_without_sdk_handler(
+    monkeypatch,
+):
+    # opentelemetry-sdk >= 1.46.0 has no LoggingHandler.
+    class SnowparkHandler(logging.Handler):
+        pass
+
+    handler_module = types.ModuleType(
+        "snowflake.snowpark._internal.otel_logging_handler"
     )
+    handler_module.LoggingHandler = SnowparkHandler
+    monkeypatch.setattr(
+        ett.importlib,
+        "import_module",
+        _fake_import_module(
+            {"snowflake.snowpark._internal.otel_logging_handler": handler_module}
+        ),
+    )
+    sdk_logs = types.ModuleType("opentelemetry.sdk.logs")
+
+    assert ett._import_logging_handler(sdk_logs) is SnowparkHandler
+
+    # The Snowpark handler needs the opentelemetry.logs API of opentelemetry >= 1.46.0.
+    monkeypatch.setattr(ett.importlib, "import_module", _fake_import_module({}))
+    assert ett._import_logging_handler(sdk_logs) is None
 
 
 def test_enable_event_table_telemetry_collection_skips_logs_without_handler(
@@ -387,62 +389,26 @@ def test_enable_event_table_telemetry_collection_skips_logs_without_handler(
             "db.sc.tb", logging.INFO, True
         )
 
-    assert (
-        "Install opentelemetry-instrumentation-logging to collect logs" in caplog.text
-    )
+    assert "the installed opentelemetry version is not supported" in caplog.text
     init_log_level.assert_not_called()
     # Traces are still collected.
     init_trace_level.assert_called_once()
 
 
-class _SdkLoggingHandler(logging.Handler):
-    # Signature of LoggingHandler in opentelemetry-sdk < 1.46.0
-    def __init__(self, level=logging.NOTSET, logger_provider=None) -> None:
-        super().__init__(level=level)
-        self.kwargs = {"level": level, "logger_provider": logger_provider}
+def test_proxy_log_provider_get_logger_accepts_base_class_parameter_names():
+    # The global logger provider of opentelemetry-api passes the arguments after the name by
+    # keyword, using the base class's parameter names.
+    real_provider = MagicMock()
+    provider = ett.ProxyLogProvider(real_provider)
 
+    provider.get_logger("name", version="1.0", schema_url="url", attributes={"k": 1})
+    provider.get_logger("name", "1.0", "url", {"k": 1})
 
-class _InstrumentationLoggingHandler(logging.Handler):
-    # Signature of LoggingHandler in opentelemetry-instrumentation-logging
-    def __init__(
-        self, level=logging.NOTSET, logger_provider=None, log_code_attributes=False
-    ) -> None:
-        super().__init__(level=level)
-        self.kwargs = {
-            "level": level,
-            "logger_provider": logger_provider,
-            "log_code_attributes": log_code_attributes,
-        }
-
-
-@pytest.mark.parametrize(
-    "handler_class, expected_log_code_attributes",
-    [(_SdkLoggingHandler, None), (_InstrumentationLoggingHandler, True)],
-)
-def test_init_log_level_keeps_code_attributes(
-    monkeypatch, handler_class, expected_log_code_attributes
-):
-    # The SDK's handler always added the code.* attributes; the one from
-    # opentelemetry-instrumentation-logging must be asked to.
-    monkeypatch.setattr(ett, "LoggingHandler", handler_class)
-    for name in [
-        "logs_api",
-        "sdk_logs",
-        "sdk_logs_export",
-        "otlp_log_exporter",
-        "requests",
-        "RetryWithTokenRefreshAdapter",
-    ]:
-        monkeypatch.setattr(ett, name, MagicMock())
-    telemetry = ett.EventTableTelemetry(session=MagicMock())
-
-    telemetry._init_log_level("endpoint", {}, MagicMock(), logging.INFO)
-    try:
-        assert isinstance(telemetry._log_handler, handler_class)
-        assert telemetry._log_handler.kwargs["level"] == logging.INFO
-        assert (
-            telemetry._log_handler.kwargs.get("log_code_attributes")
-            == expected_log_code_attributes
-        )
-    finally:
-        logging.getLogger().removeHandler(telemetry._log_handler)
+    expected = (
+        ("name",),
+        {"version": "1.0", "schema_url": "url", "attributes": {"k": 1}},
+    )
+    assert [tuple(c) for c in real_provider.get_logger.call_args_list] == [
+        expected,
+        expected,
+    ]

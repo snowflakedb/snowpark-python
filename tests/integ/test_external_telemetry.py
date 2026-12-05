@@ -31,7 +31,11 @@ try:
     if not ett.installed_opentelemetry or ett.LoggingHandler is None:
         raise ImportError("opentelemetry logs dependencies are missing")
     OTLPLogExporter = ett.otlp_log_exporter.OTLPLogExporter
-    LogRecordExportResult = ett.sdk_logs_export.LogRecordExportResult
+    # Named LogExportResult before opentelemetry-sdk 1.39.0.
+    LogRecordExportResult = (
+        getattr(ett.sdk_logs_export, "LogRecordExportResult", None)
+        or ett.sdk_logs_export.LogExportResult
+    )
 
     if IS_V5_DRIVER:
         from snowflake.connector._common.wif_util import (  # noqa: F401

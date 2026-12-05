@@ -246,10 +246,6 @@ setup(
             "opentelemetry-api>=1.0.0, <2.0.0",
             "opentelemetry-sdk>=1.0.0, <2.0.0",
             "opentelemetry-exporter-otlp>=1.0.0, <2.0.0",
-            # LoggingHandler moved here from opentelemetry-sdk, which removed it in 1.46.0.
-            # From 0.49b0 its version follows the SDK's (it pins the semantic conventions).
-            # Versions for SDKs older than 1.40 have no handler; the SDK's own is used then.
-            "opentelemetry-instrumentation-logging>=0.49b0, <1.0.0",
             "requests",
         ],
     },

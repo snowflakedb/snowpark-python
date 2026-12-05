@@ -2,7 +2,6 @@
 # Copyright (c) 2012-2025 Snowflake Computing Inc. All rights reserved.
 #
 import importlib
-import inspect
 import logging
 import random
 import time
@@ -62,14 +61,17 @@ def _import_logs_modules() -> Tuple[
 
 
 def _import_logging_handler(sdk_logs: ModuleLikeObject) -> Optional[type]:
-    # opentelemetry-sdk 1.46.0 removed LoggingHandler in favor of the one in
-    # opentelemetry-instrumentation-logging (available since 0.61b0).
+    handler = getattr(sdk_logs, "LoggingHandler", None)
+    if handler is not None:
+        return handler
+    # opentelemetry-sdk 1.46.0 removed LoggingHandler, so use Snowpark's, which creates the
+    # same log records.
     try:
         return importlib.import_module(
-            "opentelemetry.instrumentation.logging.handler"
+            "snowflake.snowpark._internal.otel_logging_handler"
         ).LoggingHandler
     except ImportError:
-        return getattr(sdk_logs, "LoggingHandler", None)
+        return None
 
 
 def _import_or_missing_opentelemetry() -> Tuple[ModuleLikeObject, bool]:
@@ -256,18 +258,19 @@ class ProxyLogProvider(BaseLogProvider):
     def enable(self):
         self._enabled = True
 
+    # The parameter names match the base class: the global logger provider of opentelemetry-api
+    # passes them by name, and 1.46.0 made the ones after the name keyword-only.
     def get_logger(
         self,
-        instrumenting_module_name: str,
-        instrumenting_library_version: Optional[str] = None,
+        name: str,
+        version: Optional[str] = None,
         schema_url: Optional[str] = None,
         attributes: Optional[Attributes] = None,
     ) -> "opentelemetry.logs.Logger":
         if self._enabled and self._real_provider:
-            # opentelemetry 1.46.0 made the arguments after the name keyword-only.
             return self._real_provider.get_logger(
-                instrumenting_module_name,
-                version=instrumenting_library_version,
+                name,
+                version=version,
                 schema_url=schema_url,
                 attributes=attributes,
             )
@@ -408,8 +411,8 @@ class EventTableTelemetry:
 
         if log_level is not None and LoggingHandler is None:
             _logger.warning(
-                "Logs are not collected into event table because the installed opentelemetry-sdk has no "
-                "LoggingHandler. Install opentelemetry-instrumentation-logging to collect logs."
+                "Logs are not collected into event table because the installed opentelemetry version "
+                "is not supported."
             )
         elif log_level is not None and self._log_handler is None:
             self._init_log_level(endpoint, header, resource, log_level)
@@ -567,16 +570,8 @@ class EventTableTelemetry:
         self._proxy_log_provider.set_real_provider(self._logger_provider)
         self._proxy_log_provider.enable()
 
-        # The SDK's LoggingHandler always added the code.* attributes (file, function and
-        # line of the log call); the one from opentelemetry-instrumentation-logging only
-        # adds them on request.
-        handler_kwargs = (
-            {"log_code_attributes": True}
-            if "log_code_attributes" in inspect.signature(LoggingHandler).parameters
-            else {}
-        )
         self._log_handler = LoggingHandler(
-            logger_provider=self._proxy_log_provider, level=log_level, **handler_kwargs
+            logger_provider=self._proxy_log_provider, level=log_level
         )
         logging.getLogger().addHandler(self._log_handler)
 
