@@ -2,6 +2,7 @@
 # Copyright (c) 2012-2025 Snowflake Computing Inc. All rights reserved.
 #
 
+import json
 from unittest import mock
 
 import pytest
@@ -18,6 +19,7 @@ from snowflake.snowpark._internal.document_reader import (
     cast_extracted_field,
     details_answer,
     extract_with_split_procedure,
+    listed_stage,
     merge_extract_error,
     output_columns,
     prompt_model,
@@ -562,6 +564,98 @@ class TestAccessUsageComment:
         assert query.count("secret_docs") == 1
 
 
+def _literal_values(column) -> list:
+    """Every literal in ``column``'s expression tree, in no particular order."""
+    from snowflake.snowpark._internal.analyzer.expression import Literal
+
+    found, pending = [], [column._expression]
+    while pending:
+        expression = pending.pop()
+        if isinstance(expression, Literal):
+            found.append(expression.value)
+        pending.extend(expression.children or [])
+    return found
+
+
+class TestAccessExternalStage:
+    """LIST names a file of an external stage by its full URL, so access() cuts the
+    stage's URL off the listed name instead of the stage's own name."""
+
+    @staticmethod
+    def _session(url):
+        session = mock.MagicMock()
+        value = json.dumps([url]) if url is not None else ""
+        session.sql.return_value.collect.return_value = [
+            {
+                "parent_property": "STAGE_LOCATION",
+                "property": "URL",
+                "property_value": value,
+            }
+        ]
+        return session
+
+    @staticmethod
+    def _stage_path(session, path):
+        """The stage-path column access() selects from LIST for ``path``."""
+        access(session, path, DocumentReaderOptions())
+        return session.sql.return_value.select.call_args[0][1]
+
+    def test_external_stage_cuts_the_url(self):
+        url = "s3://bucket/pre/"
+        session = self._session(url)
+        literals = _literal_values(self._stage_path(session, "@DB.SCH.EXT/sub/"))
+        assert session.sql.call_args_list[0] == mock.call("DESC STAGE DB.SCH.EXT")
+        # The URL is matched, and the relative path starts just after it.
+        assert url in literals and len(url) + 1 in literals
+        assert "@DB.SCH.EXT/" in literals
+
+    def test_upper_case_scheme_is_matched_as_list_names_it(self):
+        literals = _literal_values(
+            self._stage_path(self._session("S3://bucket/pre/"), "@ext/")
+        )
+        assert "s3://bucket/pre/" in literals
+
+    def test_internal_stage_cuts_the_stage_name(self):
+        literals = _literal_values(self._stage_path(self._session(None), "@mystage/"))
+        assert literals.count(len("mystage/") + 1) == 1 and len(literals) == 2
+
+    def test_user_stage_is_not_described(self):
+        session = self._session("s3://bucket/pre/")
+        self._stage_path(session, "@~/docs/")
+        assert not any(
+            str(c.args[0]).startswith("DESC") for c in session.sql.call_args_list
+        )
+
+    def test_the_switch_off_names_files_by_the_stage_name(self):
+        # PYTHON_SNOWPARK_DOCUMENTS_EXTERNAL_STAGES off: the stage is not described,
+        # and the path is cut as for an internal stage, as before.
+        session = self._session("s3://bucket/pre/")
+        access(session, "@ext/", DocumentReaderOptions(external_stages=False))
+        stage_path = session.sql.return_value.select.call_args[0][1]
+        assert not any(
+            str(c.args[0]).startswith("DESC") for c in session.sql.call_args_list
+        )
+        literals = _literal_values(stage_path)
+        assert literals.count(len("ext/") + 1) == 1 and len(literals) == 2
+        assert listed_stage(session, "@ext/x.pdf", external_stages=False) == (
+            "@ext",
+            len("ext/"),
+            None,
+        )
+
+    def test_listed_stage(self):
+        assert listed_stage(self._session("s3://b/p/"), "@ext/x.pdf") == (
+            "@ext",
+            len("ext/"),
+            "s3://b/p/",
+        )
+        assert listed_stage(self._session(None), "@ext/x.pdf") == (
+            "@ext",
+            len("ext/"),
+            None,
+        )
+
+
 # ---------------------------------------------------------------------------
 # extract_with_split_procedure -- the CALL entry query carries the same trailing
 # usage_comment as access(), for the one other read shape (schema extraction
@@ -588,7 +682,7 @@ class TestExtractWithSplitProcedureUsageComment:
 
     @pytest.mark.parametrize("token_usage", [True, False])
     def test_the_call_passes_whether_to_ask_for_token_usage(self, token_usage):
-        # The last CALL argument is run()'s show_details.
+        # The second-to-last CALL argument is run()'s show_details.
         session = mock.MagicMock()
         session.get_session_stage.return_value = "@~/session_stage"
         options = DocumentReaderOptions(
@@ -601,4 +695,21 @@ class TestExtractWithSplitProcedureUsageComment:
             return_value="MY_PROC",
         ):
             extract_with_split_procedure(session, "@stage/invoices/", options)
-        assert session.sql.call_args[1]["params"][-1] is token_usage
+        assert session.sql.call_args[1]["params"][-2] is token_usage
+
+    @pytest.mark.parametrize("external_stages", [True, False])
+    def test_the_call_passes_the_external_stage_switch(self, external_stages):
+        # The last CALL argument is run()'s external_stages.
+        session = mock.MagicMock()
+        session.get_session_stage.return_value = "@~/session_stage"
+        options = DocumentReaderOptions(
+            parse_mode="none",
+            extraction=ExtractionSpec.from_response_format({"name": "What is it?"}),
+            external_stages=external_stages,
+        )
+        with mock.patch(
+            "snowflake.snowpark._internal.document_reader.register_extract_proc",
+            return_value="MY_PROC",
+        ):
+            extract_with_split_procedure(session, "@stage/invoices/", options)
+        assert session.sql.call_args[1]["params"][-1] is external_stages
