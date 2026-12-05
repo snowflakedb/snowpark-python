@@ -1518,6 +1518,18 @@ class DataFrameReader:
         or, with a ``schema`` or a ``prompt``, structured values or an answer are
         extracted from it.
 
+        One call turns a folder of documents into a DataFrame, with one row per
+        document. The reader takes care of the pipeline steps:
+
+            - With a ``schema``, it splits long PDFs into page ranges that fit the
+              model's limits and puts the results back together.
+            - It processes the files in parallel.
+            - It records a failed document in its own row instead of failing the whole
+              read.
+
+        The result is a Snowpark DataFrame, so you can join it with other tables or save
+        it with :meth:`DataFrameWriter.save_as_table`.
+
         Options set with :meth:`option` or :meth:`options` (names are case-insensitive,
         any other option is ignored):
 
@@ -1529,20 +1541,27 @@ class DataFrameReader:
               how the fields are extracted. Without one, the answer to the prompt is
               returned as text.
 
-        The returned DataFrame has one row per document, with these columns:
+        The returned DataFrame has one row per document. Its columns, in order, depend on
+        whether the read parses or extracts:
 
-            - no ``schema`` or ``prompt``: ``SOURCE_FILE``, ``TOTAL_PAGES`` and
-              ``CONTENT`` (the text of the whole document).
-            - ``schema``: ``SOURCE_FILE``, one column per schema field, and
-              ``EXTRACTION_SCORES``. ``EXTRACTION_SCORES`` is an object that maps each
-              top-level schema field to a confidence score between 0 and 1 for its
-              extracted value (one score for a whole array or object field). The
-              scores are not calibrated probabilities, and a field without a score is
-              left out.
-            - ``prompt`` only: ``SOURCE_FILE`` and ``RESPONSE``.
+            - Parsing (no ``schema`` or ``prompt``): ``SOURCE_FILE`` (``FileType``),
+              ``TOTAL_PAGES`` (``LongType``), ``CONTENT`` (``StringType``, the text of
+              the whole document) and ``"_document_error"``.
+            - Extraction (``schema``): ``SOURCE_FILE`` (``FileType``), one column per
+              top-level schema field, ``EXTRACTION_SCORES`` (``VariantType``),
+              ``INPUT_TOKENS`` and ``OUTPUT_TOKENS`` (``LongType``) and
+              ``"_document_error"``. A field's column is typed by its ``type``:
+              ``"string"`` is ``StringType``, ``"number"`` is ``DoubleType``,
+              ``"integer"`` is ``LongType`` and ``"boolean"`` is ``BooleanType``;
+              arrays, objects and fields without a type are ``VariantType``.
+              ``EXTRACTION_SCORES`` maps each top-level field to a confidence score
+              between 0 and 1 for its extracted value (one score for a whole array or
+              object field). With a ``prompt`` and no ``schema``, ``RESPONSE``
+              (``StringType``), the model's answer, takes the place of the field
+              columns and ``EXTRACTION_SCORES``.
 
-        A read with a ``schema`` or a ``prompt`` also has ``INPUT_TOKENS`` and
-        ``OUTPUT_TOKENS``: the token usage AI_COMPLETE reports for the document. Input
+        ``INPUT_TOKENS`` and ``OUTPUT_TOKENS`` are the token usage AI_COMPLETE reports
+        for the document. Input
         tokens cover everything sent to the model for it (the document, the prompt and
         the schema). Use them as a cost estimate: billing can be higher, for example when
         Snowflake retries a model call internally, and the billed usage is in
@@ -1551,12 +1570,12 @@ class DataFrameReader:
         type is not supported. Parsing is billed per page, which ``TOTAL_PAGES``
         reports. A schema field cannot be named like one of these columns.
 
-        Every read also has a case-sensitive ``"_document_error"`` column (quote the name
-        when you select it). A document that fails does not fail the read: its row holds
-        an array of ``{stage, message}`` entries describing what went wrong, and
-        ``NULL`` when the document succeeded. A read stops early with an error when most
-        of its documents fail, or when document extraction is not available to the
-        account.
+        Every read also has a case-sensitive ``"_document_error"`` column
+        (``ArrayType``; quote the name when you select it). A document that fails does
+        not fail the read: its row holds an array of ``{stage, message}`` entries
+        describing what went wrong, and ``NULL`` when the document succeeded. A read
+        stops early with an error when most of its documents fail, or when document
+        extraction is not available to the account.
 
         Note:
             When ``documents()`` is called from inside a stored procedure, that
@@ -1579,6 +1598,13 @@ class DataFrameReader:
             an error in its ``_document_error``. A read with neither also parses
             ``.jpg``, ``.jpeg``, ``.png`` and ``.tiff`` images.
 
+        Note:
+            The documents must be on a stage. Files from other systems, such as
+            SharePoint, have to be copied to a stage first. A stage path ending in
+            ``/`` reads every file under that path. Without a trailing ``/``, the path
+            is matched as a prefix, so ``@mystage/doc`` also reads ``doc2.pdf`` and the
+            files under ``docs/``.
+
         Args:
             path: The stage location of a document, or a stage location that has documents.
 
@@ -1588,16 +1614,38 @@ class DataFrameReader:
             >>> df = session.read.documents("@mystage/docs/")  # doctest: +SKIP
             >>> df.select("SOURCE_FILE", "TOTAL_PAGES", "CONTENT").show()  # doctest: +SKIP
 
-            >>> # Extract fields from every document in a stage.
+            >>> # Extract the same fields from every call transcript and save them to a
+            >>> # table. Each field's description is its question to the model. The
+            >>> # prompt gives context that applies to every field.
             >>> schema = {  # doctest: +SKIP
             ...     "type": "object",
             ...     "properties": {
-            ...         "invoice_number": {"type": "string"},
-            ...         "total": {"type": "number"},
+            ...         "call_type": {
+            ...             "type": "string",
+            ...             "enum": ["billing", "service", "outage", "other"],
+            ...             "description": "Why the customer called.",
+            ...         },
+            ...         "sentiment": {
+            ...             "type": "string",
+            ...             "enum": ["positive", "neutral", "negative"],
+            ...             "description": "The customer's sentiment at the end of the call.",
+            ...         },
+            ...         "resolved": {
+            ...             "type": "boolean",
+            ...             "description": "Whether the customer's issue was resolved during the call.",
+            ...         },
             ...     },
             ... }
-            >>> df = session.read.option("schema", schema).documents("@mystage/invoices/")  # doctest: +SKIP
-            >>> df.select("SOURCE_FILE", "INVOICE_NUMBER", "TOTAL", '"_document_error"').show()  # doctest: +SKIP
+            >>> df = (  # doctest: +SKIP
+            ...     session.read.option("schema", schema)
+            ...     .option("prompt", "Each file is a transcript of a call between a representative and a customer.")
+            ...     .documents("@mystage/transcripts/")
+            ... )
+            >>> df.write.save_as_table("calls_extracted", mode="overwrite")  # doctest: +SKIP
+            >>> session.table("calls_extracted").select(  # doctest: +SKIP
+            ...     "SOURCE_FILE", "CALL_TYPE", "SENTIMENT", "RESOLVED",
+            ...     "INPUT_TOKENS", "OUTPUT_TOKENS", '"_document_error"',
+            ... ).show()
         """
         if isinstance(self._session._conn, MockServerConnection):
             self._session._conn.log_not_supported_error(

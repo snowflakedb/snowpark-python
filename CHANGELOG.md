@@ -9,6 +9,7 @@
 #### Improvements
 
 - Removed the experimental `Session.debug` API.
+- Improved the `DataFrameReader.documents()` (Private Preview) docstring: it now describes what the reader does for you, how stage paths are matched, the type of each output column, and has a call-transcript schema example.
 
 #### Bug Fixes
 
