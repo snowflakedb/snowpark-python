@@ -175,9 +175,17 @@ from snowflake.snowpark.functions import (
     try_to_timestamp_tz,
     uniform,
     upper,
+    vector_avg,
     vector_cosine_distance,
+    vector_cosine_similarity,
     vector_inner_product,
+    vector_l1_distance,
     vector_l2_distance,
+    vector_max,
+    vector_min,
+    vector_normalize,
+    vector_sum,
+    vector_truncate,
     year,
 )
 import functools
@@ -1770,6 +1778,78 @@ def test_array_sort(session):
     Utils.check_answer(res, [Row(SORTED_A="[\n  null,\n  20,\n  10,\n  0\n]")])
     res = df.select(array_sort(df.a, False, True).as_("sorted_a")).collect()
     Utils.check_answer(res, [Row(SORTED_A="[\n  null,\n  20,\n  10,\n  0\n]")])
+
+
+def _vector_to_list(value):
+    if isinstance(value, str):
+        value = json.loads(value)
+    return [float(x) for x in value]
+
+
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="vector functions are not supported in local testing",
+)
+@pytest.mark.parametrize("elem_type", ["int", "float"])
+def test_vector_similarity_and_manipulation(session, elem_type):
+    df = session.sql(
+        f"select [1,2,3]::vector({elem_type},3) as a, [2,4,6]::vector({elem_type},3) as b"
+    )
+    res = df.select(
+        vector_cosine_similarity(df.a, df.b).as_("cos"),
+        vector_l1_distance(df.a, df.b).as_("l1"),
+    ).collect()
+    assert res[0]["COS"] == pytest.approx(1.0, abs=1e-3)
+    assert res[0]["L1"] == pytest.approx(6.0, abs=1e-3)
+
+    res = df.select(vector_normalize(df.a).as_("n")).collect()
+    expected = [x / 14**0.5 for x in (1, 2, 3)]
+    assert _vector_to_list(res[0]["N"]) == pytest.approx(expected, abs=1e-3)
+
+    for dim in (2, lit(2)):
+        res = df.select(vector_truncate(df.a, dim).as_("t")).collect()
+        assert _vector_to_list(res[0]["T"]) == [1, 2]
+
+    # NULL input
+    null_df = session.sql(f"select null::vector({elem_type},3) as a")
+    assert null_df.select(vector_normalize("a")).collect()[0][0] is None
+
+
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="vector functions are not supported in local testing",
+)
+@pytest.mark.parametrize("elem_type", ["int", "float"])
+def test_vector_aggregates(session, elem_type):
+    df = session.sql(
+        f"""select 'x' as k, [1,4]::vector({elem_type},2) as v
+        union all select 'x', [3,2]::vector({elem_type},2)
+        union all select 'y', [5,6]::vector({elem_type},2)"""
+    )
+
+    to_list = _vector_to_list
+
+    res = (
+        df.group_by("k")
+        .agg(
+            vector_avg("v").as_("avg"),
+            vector_sum("v").as_("sum"),
+            vector_min("v").as_("min"),
+            vector_max("v").as_("max"),
+        )
+        .sort("k")
+        .collect()
+    )
+    assert to_list(res[0]["AVG"]) == pytest.approx([2, 3])
+    assert to_list(res[0]["SUM"]) == pytest.approx([4, 6])
+    assert to_list(res[0]["MIN"]) == pytest.approx([1, 2])
+    assert to_list(res[0]["MAX"]) == pytest.approx([3, 4])
+    assert to_list(res[1]["AVG"]) == pytest.approx([5, 6])
+    assert to_list(res[1]["SUM"]) == pytest.approx([5, 6])
+
+    # no group by
+    res = df.agg(vector_sum("v").as_("sum")).collect()
+    assert to_list(res[0]["SUM"]) == pytest.approx([9, 12])
 
 
 @pytest.mark.xfail(reason="SNOW-974852 vectors are not yet rolled out", strict=False)

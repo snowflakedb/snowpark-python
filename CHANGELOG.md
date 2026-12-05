@@ -8,11 +8,15 @@
 
 #### Improvements
 
-- Removed `Session.debug` (Experimental, added in 1.57.0). The debug features are configured for every session with `snowflake.snowpark.context.configure_development_features` (Experimental).
+- Removed the experimental `Session.debug` API.
 
 #### Bug Fixes
 
-- Updated `DataFrameReader.jdbc` to remove recognized credential options from URL/properties before registration and reject unsupported or ambiguous connection syntax. Supported forms include simple PostgreSQL/MySQL network URLs, SQL Server braced properties, and unquoted Oracle thin URLs and credential-free descriptors. Credentials must come from the Snowflake secret; arbitrary query and session-initialization SQL is not sanitized. Generated Java literals now preserve special characters, and JDBC failures report static stage messages without driver messages or exception causes.
+- Fixed input validation in `DataFrameReader.jdbc` for incomplete partition options, invalid query timeouts and missing required UDTF configuration. Package lists and pinned Snowpark versions are now preserved.
+- Hardened credential handling in `DataFrameReader.jdbc`: credentials come from Snowflake secrets, unsupported connection syntax is rejected, and driver error details are suppressed. Fixed special-character escaping in generated Java.
+- Fixed a bug in `DataFrameReader.jdbc` where `session_init_statement` and `query_timeout` were not applied during schema inference.
+- Fixed `DataFrameReader.jdbc` compilation errors for special-character, keyword and case-distinct column names, and function-signature length errors for wide tables.
+- Fixed event table log collection with opentelemetry 1.46 and later, and logging calls raising `TypeError` when another handler used the global OpenTelemetry logger provider.
 
 ## 1.59.0 (2026-11-30)
 
@@ -27,6 +31,15 @@
   - `MCPServer` prints its specification (`to_yaml`), deploys it with its Python tools (`deploy`, which checks the definition first and has a `dry_run` option, with a suffix for dev and prod copies), calls deployed tools over a session (`call_tool`), and grants a role everything the tools need (`grant_usage`).
   - `Tool.builtin` adds the MCP server's built-in tool types (such as Cortex Agent, Cortex Analyst and Cortex Search) to a server.
 - Added `get_external_secret_json` to `snowflake.snowpark.secrets` (Private Preview) to read an external secret from AWS, Azure, or GCP. It returns JSON text with the secret value under the `value` key.
+- Added support for the following functions in `functions.py`:
+  - `vector_avg`
+  - `vector_cosine_similarity`
+  - `vector_l1_distance`
+  - `vector_max`
+  - `vector_min`
+  - `vector_normalize`
+  - `vector_sum`
+  - `vector_truncate`
 
 #### Improvements
 

@@ -7,6 +7,7 @@ import threading
 from unittest.mock import patch, MagicMock, Mock
 import pytest
 
+from snowflake.snowpark._internal import event_table_telemetry as ett
 from snowflake.snowpark._internal.event_table_telemetry import (
     EventTableTelemetry,
     RetryWithTokenRefreshAdapter,
@@ -24,14 +25,17 @@ try:
     from opentelemetry.exporter.otlp.proto.http.trace_exporter import (
         OTLPSpanExporter,
     )
-    from opentelemetry._logs import set_logger_provider  # noqa: F401
-    from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler  # noqa: F401
-    from opentelemetry.sdk._logs.export import BatchLogRecordProcessor  # noqa: F401
-    from opentelemetry.exporter.otlp.proto.http._log_exporter import (
-        OTLPLogExporter,
-    )
     from opentelemetry.exporter.otlp.proto.http import Compression  # noqa: F401
-    from opentelemetry.sdk._logs._internal.export import LogExportResult
+
+    # The logs modules moved in opentelemetry 1.46.0, so use the ones the library resolved.
+    if not ett.installed_opentelemetry or ett.LoggingHandler is None:
+        raise ImportError("opentelemetry logs dependencies are missing")
+    OTLPLogExporter = ett.otlp_log_exporter.OTLPLogExporter
+    # Named LogExportResult before opentelemetry-sdk 1.39.0.
+    LogRecordExportResult = (
+        getattr(ett.sdk_logs_export, "LogRecordExportResult", None)
+        or ett.sdk_logs_export.LogExportResult
+    )
 
     if IS_V5_DRIVER:
         from snowflake.connector._common.wif_util import (  # noqa: F401
@@ -60,23 +64,26 @@ mock_log_results = []
 lock = threading.RLock()
 
 
-class MockOTLPLogExporter(OTLPLogExporter):
-    def export(self, batch):
-        if self._shutdown:
-            return LogExportResult.FAILURE
+# The exporter base classes only exist when the dependencies are installed. Define the mocks
+# only then, so the module still imports and its tests are skipped when they are missing.
+if not dependencies_missing:
 
-        with lock:
-            mock_log_results.extend(batch)
-            return LogExportResult.SUCCESS
+    class MockOTLPLogExporter(OTLPLogExporter):
+        def export(self, batch):
+            if self._shutdown:
+                return LogRecordExportResult.FAILURE
 
+            with lock:
+                mock_log_results.extend(batch)
+                return LogRecordExportResult.SUCCESS
 
-class MockOTLPSpanExporter(OTLPSpanExporter):
-    def export(self, batch):
-        if self._shutdown:
-            return SpanExportResult.FAILURE
-        with lock:
-            mock_tracer_results.extend(batch)
-            return SpanExportResult.SUCCESS
+    class MockOTLPSpanExporter(OTLPSpanExporter):
+        def export(self, batch):
+            if self._shutdown:
+                return SpanExportResult.FAILURE
+            with lock:
+                mock_tracer_results.extend(batch)
+                return SpanExportResult.SUCCESS
 
 
 class FakeAttestation:
@@ -139,8 +146,9 @@ def test_end_to_end(session):
             "opentelemetry.exporter.otlp.proto.http.trace_exporter.OTLPSpanExporter",
             side_effect=make_mock_trace_exporter,
         ),
-        patch(
-            "opentelemetry.exporter.otlp.proto.http._log_exporter.OTLPLogExporter",
+        patch.object(
+            ett.otlp_log_exporter,
+            "OTLPLogExporter",
             side_effect=make_mock_log_exporter,
         ),
     ):
