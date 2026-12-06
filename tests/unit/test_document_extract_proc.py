@@ -6,6 +6,7 @@ import copy
 import hashlib
 import io
 import json
+import os
 import sys
 import types
 
@@ -1475,8 +1476,10 @@ class TestExternalStageUrl:
                 "@stage",
                 True,
                 False,
+                True,
             )
-        assert seen["args"][-1] is False
+        # external_stages, then heic_conversion.
+        assert seen["args"][-2:] == (False, True)
 
     def test_the_reader_uses_this_function(self):
         from snowflake.snowpark._internal import document_reader
@@ -2637,6 +2640,23 @@ class _FakeSession:
         return _Result(raw=_COMPLETE_ANSWER)
 
 
+class _HeicSession(_FakeSession):
+    """Also answers the HEIC converter UDF's ``SELECT <udf>(?)`` with JPEG bytes (or
+    raises ``convert_error``), recording each call as ``(query, params)``."""
+
+    def __init__(self, convert_error=None, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.convert_error, self.converted = convert_error, []
+
+    def sql(self, query, params=None):
+        if query.startswith("SELECT ") and query.endswith("(?)"):
+            self.converted.append((query, params))
+            if self.convert_error is not None:
+                raise self.convert_error
+            return _Result(rows=[(bytearray(b"jpeg bytes"),)])
+        return super().sql(query, params)
+
+
 _BUDGETS = {
     "first": {"target": 80000, "max_tokens": 1000},
     "range": {"target": 80000, "max_tokens": 1000},
@@ -2678,7 +2698,7 @@ class TestPerFileFailures:
             "s/run.exe",
             "s/archive.zip",
             "s/scan.tiff",
-            "s/photo.heic",
+            "s/photo.avif",
             "s/image.bmp",
             "s/no_extension",
         ],
@@ -2722,6 +2742,218 @@ class TestPerFileFailures:
         image = extraction.load_file("@s/scan.png", 30, None)
         assert not image.failed and image.pages == 1 and not image.splittable
         assert extraction.stage_part(image, 1, 1) == "@s/scan.png"
+
+    @pytest.mark.parametrize("name", ["s/photo.heic", "s/PHOTO.HEIC", "s/photo.heif"])
+    def test_a_heic_image_is_converted_and_its_jpeg_sent(self, monkeypatch, name):
+        session = _HeicSession()
+        extraction = _doc_extraction(session)
+        monkeypatch.setattr(extraction, "read_bytes", lambda name: b"heic bytes")
+        monkeypatch.setattr(proc, "register_heic_converter", lambda s: "TMP_HEIC")
+        image = extraction.load_file(f"@{name}", 30, None)
+        assert session.converted == [("SELECT TMP_HEIC(?)", [b"heic bytes"])]
+        assert not image.failed and image.pages == 1 and not image.splittable
+        # The output row keeps naming the original file; the JPEG goes to the model.
+        assert image.path == f"@{name}" and image.size == len(b"jpeg bytes")
+        [(target, data, kwargs)] = session.file.staged
+        assert target.startswith("@stage/document_parts/") and target.endswith(".jpg")
+        assert data == b"jpeg bytes" and kwargs["auto_compress"] is False
+        assert image.send_path == target
+        assert extraction.stage_part(image, 1, 1) == target
+
+    def test_a_heic_image_that_cannot_be_converted_is_a_failed_state(self, monkeypatch):
+        session = _HeicSession(convert_error=ValueError("cannot identify image file"))
+        extraction = _doc_extraction(session)
+        monkeypatch.setattr(extraction, "read_bytes", lambda name: b"not an image")
+        monkeypatch.setattr(proc, "register_heic_converter", lambda s: "TMP_HEIC")
+        image = extraction.load_file("@s/photo.heic", 30, None)
+        assert image.failed and image.errors == [
+            "could not convert the HEIC image to JPEG: cannot identify image file"
+        ]
+        assert session.file.staged == []
+
+    def test_a_heic_image_that_cannot_be_staged_is_a_failed_state(self, monkeypatch):
+        extraction = _doc_extraction(_HeicSession(stage_error=OSError("denied")))
+        monkeypatch.setattr(extraction, "read_bytes", lambda name: b"heic bytes")
+        monkeypatch.setattr(proc, "register_heic_converter", lambda s: "TMP_HEIC")
+        image = extraction.load_file("@s/photo.heic", 30, None)
+        assert image.failed and image.errors == [
+            "could not stage the converted JPEG: denied"
+        ]
+
+    def test_the_converter_is_registered_once_and_only_for_heic(self, monkeypatch):
+        session = _HeicSession()
+        extraction = _doc_extraction(session)
+        monkeypatch.setattr(extraction, "read_bytes", lambda name: b"bytes")
+        registered = []
+        monkeypatch.setattr(
+            proc, "register_heic_converter", lambda s: registered.append(s) or "TMP"
+        )
+        extraction.load_file("@s/scan.png", 30, None)
+        assert registered == []
+        extraction.load_file("@s/a.heic", 30, None)
+        extraction.load_file("@s/b.heif", 30, None)
+        assert registered == [session] and len(session.converted) == 2
+
+    def test_a_converter_that_cannot_be_registered_fails_only_heic_images(
+        self, monkeypatch
+    ):
+        extraction = _doc_extraction(_HeicSession())
+        monkeypatch.setattr(extraction, "read_bytes", lambda name: b"bytes")
+        attempts = []
+
+        def fail(session):
+            attempts.append(session)
+            raise RuntimeError("package pi-heif is not allowed")
+
+        monkeypatch.setattr(proc, "register_heic_converter", fail)
+        first = extraction.load_file("@s/a.heic", 30, None)
+        second = extraction.load_file("@s/b.heic", 30, None)
+        png = extraction.load_file("@s/c.png", 30, None)
+        message = (
+            "could not convert the HEIC image to JPEG: the HEIC converter is "
+            "unavailable: package pi-heif is not allowed"
+        )
+        assert first.errors == [message] and second.errors == [message]
+        assert len(attempts) == 1 and not png.failed
+
+    @pytest.mark.parametrize("name", ["s/photo.heic", "s/photo.HEIF"])
+    def test_the_switch_off_rejects_heic_as_before(self, monkeypatch, name):
+        # PYTHON_SNOWPARK_DOCUMENTS_HEIC_CONVERSION off: HEIC is an unsupported file
+        # type again, refused before it is read, and no converter is registered.
+        schema = {"schema": {"type": "object", "properties": {"a": {"type": "string"}}}}
+        extraction = DocumentExtraction(
+            _HeicSession(),
+            schema,
+            "p",
+            ["m1"],
+            _BUDGETS,
+            "@stage",
+            heic_conversion=False,
+        )
+        reads = []
+        monkeypatch.setattr(extraction, "read_bytes", lambda name: reads.append(name))
+        monkeypatch.setattr(proc, "register_heic_converter", pytest.fail)
+        image = extraction.load_file(f"@{name}", 30, None)
+        assert reads == []
+        assert image.failed and image.errors == [
+            f"file type {os.path.splitext(name)[1].lower()} is not supported; "
+            "supported types are .csv, .doc, .docx, .gif, .jpeg, .jpg, .md, .pdf, "
+            ".png, .txt, .webp, .xhtml, .xls, .xlsx"
+        ]
+
+    def test_run_passes_the_heic_switch_to_the_extraction(self, monkeypatch):
+        seen = {}
+
+        def fake_init(self, *args):
+            seen["args"] = args
+            raise RuntimeError("stop")
+
+        monkeypatch.setattr(proc.DocumentExtraction, "__init__", fake_init)
+        with pytest.raises(RuntimeError, match="stop"):
+            proc.run(
+                _HeicSession(),
+                "@s/",
+                json.dumps({"schema": {"type": "object", "properties": {}}}),
+                "p",
+                json.dumps(["m1"]),
+                json.dumps(_BUDGETS),
+                3,
+                "@stage",
+                True,
+                True,
+                False,
+            )
+        # external_stages, then heic_conversion.
+        assert seen["args"][-2:] == (True, False)
+
+    def test_a_heic_image_over_the_limit_is_not_converted(self, monkeypatch):
+        session = _HeicSession()
+        extraction = _doc_extraction(session)
+        monkeypatch.setattr(proc, "MAX_HEIC_BYTES", 10)
+        monkeypatch.setattr(extraction, "read_bytes", lambda name: b"x" * 11)
+        monkeypatch.setattr(proc, "register_heic_converter", pytest.fail)
+        image = extraction.load_file("@s/big.heic", 30, None)
+        assert image.failed and image.errors == [
+            "HEIC image is 11 bytes, larger than the supported maximum of 10 bytes"
+        ]
+        assert session.converted == []
+
+    def test_register_heic_converter(self, monkeypatch):
+        import cloudpickle
+
+        by_value = []
+        monkeypatch.setattr(cloudpickle, "register_pickle_by_value", by_value.append)
+        calls = []
+
+        class _Udf:
+            def register(self, func, **kwargs):
+                calls.append((func, kwargs))
+                return types.SimpleNamespace(name="SNOWPARK_TEMP_FUNCTION_X")
+
+        session = types.SimpleNamespace(udf=_Udf())
+        assert proc.register_heic_converter(session) == "SNOWPARK_TEMP_FUNCTION_X"
+        assert by_value == [sys.modules[proc.__name__]]
+        [(func, kwargs)] = calls
+        assert func is proc.heic_to_jpeg
+        assert kwargs["packages"] == ["pillow", "pi-heif"]
+        assert kwargs["is_permanent"] is False
+        assert [str(t) for t in kwargs["input_types"]] == ["BinaryType()"]
+        assert str(kwargs["return_type"]) == "BinaryType()"
+
+
+class TestEncodeJpeg:
+    """encode_jpeg runs on any PIL image, so it is tested without pi-heif."""
+
+    @staticmethod
+    def _decode(data):
+        from PIL import Image
+
+        return Image.open(io.BytesIO(data))
+
+    def test_writes_a_jpeg(self):
+        Image = pytest.importorskip("PIL.Image")
+        jpeg = proc.encode_jpeg(Image.new("RGBA", (40, 30), (255, 0, 0, 128)))
+        decoded = self._decode(jpeg)
+        assert decoded.format == "JPEG" and decoded.size == (40, 30)
+
+    def test_turns_the_image_upright_by_its_exif_orientation(self):
+        Image = pytest.importorskip("PIL.Image")
+        image = Image.new("RGB", (40, 30))
+        exif = image.getexif()
+        exif[0x0112] = 6  # Orientation: rotate 90 degrees clockwise to display
+        source = io.BytesIO()
+        image.save(source, format="JPEG", exif=exif)
+        source.seek(0)
+        assert self._decode(proc.encode_jpeg(Image.open(source))).size == (30, 40)
+
+    def test_shrinks_the_longer_side_to_the_limit(self, monkeypatch):
+        Image = pytest.importorskip("PIL.Image")
+        monkeypatch.setattr(proc, "MAX_IMAGE_SIDE", 100)
+        decoded = self._decode(proc.encode_jpeg(Image.new("RGB", (300, 150))))
+        assert decoded.size == (100, 50)
+
+    def test_heic_to_jpeg_registers_the_heif_opener_and_encodes(self, monkeypatch):
+        # pi-heif is only in the procedure's packages, so a stand-in records the
+        # registration and PIL decodes a PNG in place of the HEIC bytes.
+        Image = pytest.importorskip("PIL.Image")
+        registered = []
+        monkeypatch.setitem(
+            sys.modules,
+            "pi_heif",
+            types.SimpleNamespace(register_heif_opener=lambda: registered.append(1)),
+        )
+        source = io.BytesIO()
+        Image.new("RGB", (40, 30)).save(source, format="PNG")
+        decoded = self._decode(proc.heic_to_jpeg(source.getvalue()))
+        assert registered == [1]
+        assert decoded.format == "JPEG" and decoded.size == (40, 30)
+
+    def test_shrinks_until_the_jpeg_fits_the_byte_limit(self, monkeypatch):
+        Image = pytest.importorskip("PIL.Image")
+        monkeypatch.setattr(proc, "MAX_IMAGE_BYTES", 20_000)
+        noisy = Image.frombytes("RGB", (400, 400), os.urandom(400 * 400 * 3))
+        jpeg = proc.encode_jpeg(noisy)
+        assert len(jpeg) <= 20_000 and self._decode(jpeg).size[0] < 400
 
     def test_a_file_over_the_read_limit_is_not_read_and_is_a_failed_state(
         self, monkeypatch
