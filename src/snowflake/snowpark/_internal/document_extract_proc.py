@@ -968,10 +968,49 @@ def split_stage(path: str) -> Tuple[str, int]:
     return stage, len(name) + 1
 
 
-def qualify_listed_name(path: str, listed_name: str) -> str:
+# A stage name as DESC STAGE takes it, without the "@": one to three dot-separated
+# parts (stage, schema.stage or db.schema.stage), each an unquoted identifier or a
+# double-quoted one with "" for a quote. For example MY_STAGE, db.sch.my_stage and
+# "My DB"."a.b"."x""y" match; "s; DROP TABLE t", "a.b.c.d" and "s -- x" do not, so
+# nothing but a stage name is ever put into the statement.
+_IDENTIFIER_PART = r'(?:[A-Za-z_][A-Za-z0-9_$]*|"(?:[^"]|"")+")'
+_STAGE_NAME_PATTERN = re.compile(rf"{_IDENTIFIER_PART}(?:\.{_IDENTIFIER_PART}){{0,2}}")
+
+
+def external_stage_url(session: Session, stage: str) -> Optional[str]:
+    """The URL of the named ``stage`` ('s3://bucket/prefix/') when it is an external
+    stage, and None for an internal one. LIST names a file of an external stage by its
+    full URL instead of '<stage name>/<relative path>' (see ``split_stage``). The
+    scheme is lower-cased and a "/" added at the end, as in LIST's names: DESC returns
+    the URL as the stage was created, so 'S3://bucket/prefix' for a stage created with
+    that URL. None as well when the stage cannot be described, which keeps the
+    internal-stage naming. ``document_reader.py`` imports this, since only this file
+    has to stand alone."""
+    if not _STAGE_NAME_PATTERN.fullmatch(stage[1:]):
+        return None
+    try:
+        for row in session.sql(f"DESC STAGE {stage[1:]}").collect():
+            if row["parent_property"] == "STAGE_LOCATION" and row["property"] == "URL":
+                urls = json.loads(row["property_value"] or "[]")
+                if urls:
+                    scheme, separator, rest = urls[0].partition("://")
+                    url = scheme.lower() + separator + rest
+                    return url if url.endswith("/") else url + "/"
+    except Exception:
+        return None
+    return None
+
+
+def qualify_listed_name(
+    path: str, listed_name: str, stage_url: Optional[str] = None
+) -> str:
     """A reference to a file LIST returned for ``path`` (see ``split_stage``) that
-    resolves regardless of the session's current database and schema."""
+    resolves regardless of the session's current database and schema. ``stage_url`` is
+    the URL of an external stage (see ``external_stage_url``), whose files LIST names
+    by their URL."""
     stage, listed_prefix = split_stage(path)
+    if stage_url is not None and listed_name.startswith(stage_url):
+        return f"{stage}/{listed_name[len(stage_url):]}"
     return f"{stage}/{listed_name[listed_prefix:]}"
 
 
@@ -1369,13 +1408,16 @@ class DocumentExtraction:
         budgets: Dict[str, Any],
         work_stage: str,
         show_details: bool = True,
+        external_stages: bool = True,
     ) -> None:
         """Precompute the schema sent to the model (with the status field added and
         every scalar made nullable) and its instruction text. ``models`` are the
         candidates in order of preference; calls use the first until AI_COMPLETE reports
         it unknown (see ``model_missing``). ``show_details`` says whether calls ask for
-        their token usage (``ai_complete_sql``)."""
+        their token usage (``ai_complete_sql``). ``external_stages`` says whether an
+        external stage's files are named by its URL (``list_files``)."""
         self.session = session
+        self.external_stages = external_stages
         self.call_sql = ai_complete_sql(show_details)
         self.schema = response_format["schema"]
         self.sent_schema = with_status(response_format)["schema"]
@@ -1490,9 +1532,17 @@ class DocumentExtraction:
 
     def list_files(self, path: str) -> List[Tuple[str, Optional[int]]]:
         """Every file under ``path`` as ``(stage reference, listed size)``. Listing the
-        path itself failing stops the read: there is nothing to report per file."""
+        path itself failing stops the read: there is nothing to report per file. With
+        ``external_stages`` off the stage is not described, so every file is named by
+        the stage's own name."""
+        stage, listed_prefix = split_stage(path)
+        stage_url = (
+            external_stage_url(self.session, stage)
+            if self.external_stages and listed_prefix
+            else None
+        )
         return [
-            (qualify_listed_name(path, row["name"]), listed_size(row))
+            (qualify_listed_name(path, row["name"], stage_url), listed_size(row))
             for row in self.session.sql(f"LIST {quote_stage_path(path)}").collect()
         ]
 
@@ -1876,6 +1926,7 @@ def run(
     max_calls_per_file: int,
     work_stage: str,
     show_details: bool = True,
+    external_stages: bool = True,
 ) -> DataFrame:
     """Extract the schema's fields from every file under ``path``; one output row per
     file, however many AI_COMPLETE calls it took.
@@ -1894,6 +1945,9 @@ def run(
         work_stage: stage where page-range part files are written (the session stage).
         show_details: whether calls ask AI_COMPLETE for their token usage; False (the
             session's token switch off) leaves the token columns None.
+        external_stages: whether an external stage's files are named by its URL;
+            False (the session's external-stage switch off) names every file by the
+            stage's own name, without describing the stage.
 
     Raises:
         NoModelAvailable (a RuntimeError): AI_COMPLETE knows none of ``models`` (not
@@ -1922,6 +1976,7 @@ def run(
         json.loads(call_budgets),
         work_stage,
         show_details,
+        external_stages,
     )
     # 1. List the files under the path, with their sizes.
     listed = extraction.list_files(path)

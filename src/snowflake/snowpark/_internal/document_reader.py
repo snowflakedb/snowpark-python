@@ -47,11 +47,13 @@ from snowflake.snowpark.functions import (
     col,
     concat,
     flatten,
+    iff,
     listagg,
     lit,
     max as max_,
     object_construct_keep_null,
     random,
+    startswith,
     substring,
     to_file,
     try_cast,
@@ -243,15 +245,47 @@ def split_stage(path: str) -> Tuple[str, int]:
     return stage, len(name) + 1
 
 
+def listed_stage(
+    session: "Session", path: str, external_stages: bool = True
+) -> Tuple[str, int, Optional[str]]:
+    """``split_stage(path)`` plus the stage's URL when ``path`` is on a named external
+    stage, whose files LIST names by their URL (``external_stage_url``), else None.
+    With the session's external-stage switch off (``external_stages`` False) the stage
+    is not described and the URL is None."""
+    # Imported here, not at the top: that module imports snowflake.snowpark, which is
+    # still initializing when this one is first imported.
+    from snowflake.snowpark._internal.document_extract_proc import external_stage_url
+
+    stage, listed_prefix = split_stage(path)
+    if not (external_stages and listed_prefix):
+        return stage, listed_prefix, None
+    return stage, listed_prefix, external_stage_url(session, stage)
+
+
+def listed_stage_path(stage: str, listed_prefix: int, url: Optional[str]) -> Column:
+    """The stage reference of the file LIST names in ``"name"``, built by the rule
+    ``qualify_listed_name`` in ``document_extract_proc.py`` applies to the same names:
+    cut the stage's URL off a name that starts with it, else the stage's own name
+    (``listed_prefix`` characters)."""
+    name = col('"name"')
+    relative = substring(name, listed_prefix + 1)
+    if url is not None:
+        relative = iff(
+            startswith(name, lit(url)), substring(name, len(url) + 1), relative
+        )
+    return concat(lit(f"{stage}/"), relative)
+
+
 def access(
     session: "Session", path: str, options: DocumentReaderOptions
 ) -> "DataFrame":
     # The plain string path is kept as its own column because the PDF UDTF takes a
     # path string, not a FILE value. Each file is referenced through the stage as the
     # user wrote it (see split_stage), so it resolves for user and table stages, quoted
-    # names and stages outside the current schema.
-    stage, listed_prefix = split_stage(path)
-    stage_path = concat(lit(f"{stage}/"), substring(col('"name"'), listed_prefix + 1))
+    # names, stages outside the current schema and external stages.
+    stage_path = listed_stage_path(
+        *listed_stage(session, path, options.external_stages)
+    )
     files_df = session.sql(
         f"LIST {quote_stage_path(path)} {usage_comment(options)}"
     ).select(
@@ -661,6 +695,7 @@ def extract_with_split_procedure(
         _MAX_CALLS_PER_FILE,
         session.get_session_stage(),
         options.tokens_enabled,
+        options.external_stages,
     ]
     df = session.sql(
         f"CALL {proc_name}({', '.join(['?'] * len(args))}) {usage_comment(options)}",
@@ -827,6 +862,7 @@ def register_extract_proc(session: "Session") -> str:
             IntegerType(),  # max_calls_per_file
             StringType(),  # work_stage: where page ranges are staged
             BooleanType(),  # show_details: ask AI_COMPLETE for each call's token usage
+            BooleanType(),  # external_stages: name an external stage's files by its URL
         ],
         name=name,
         packages=["snowflake-snowpark-python", "pypdf"],

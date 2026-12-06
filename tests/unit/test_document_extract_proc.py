@@ -1362,6 +1362,169 @@ class TestQualifyListedName:
         for path in ["@~/d/", "@%t", '@"a/b"/c', "@DB.SCH.S/x", '@"x""y"/z', "@s"]:
             assert proc.split_stage(path) == document_reader.split_stage(path)
 
+    # LIST names a file of an external stage by its full URL, as observed live on an
+    # S3 stage.
+    @pytest.mark.parametrize(
+        "path, listed_name, expected",
+        [
+            ("@DB.SCH.EXT/", "s3://bucket/pre/a.pdf", "@DB.SCH.EXT/a.pdf"),
+            ("@ext/sub/", "s3://bucket/pre/sub/a.pdf", "@ext/sub/a.pdf"),
+            ("@ext/a", "s3://bucket/pre/a.pdf", "@ext/a.pdf"),
+        ],
+    )
+    def test_external_stage(self, path, listed_name, expected):
+        assert qualify_listed_name(path, listed_name, "s3://bucket/pre/") == expected
+
+    def test_a_name_outside_the_stage_url_keeps_the_stage_name_rule(self):
+        assert (
+            qualify_listed_name("@ext/a.pdf", "ext/a.pdf", "s3://bucket/pre/")
+            == "@ext/a.pdf"
+        )
+
+
+class _DescSession:
+    """Answers DESC STAGE with ``url`` as the STAGE_LOCATION URL (None: an internal
+    stage), or raises ``error``; LIST returns ``names``; records every query."""
+
+    def __init__(self, url=None, error=None, names=()) -> None:
+        self.url, self.error, self.names, self.queries = url, error, names, []
+
+    def sql(self, query, params=None):
+        self.queries.append(query)
+        if query.startswith("LIST"):
+            return _Result(rows=[{"name": n} for n in self.names])
+        if self.error is not None:
+            raise self.error
+        value = json.dumps([self.url]) if self.url is not None else ""
+        return _Result(
+            rows=[
+                {
+                    "parent_property": "STAGE_LOCATION",
+                    "property": "URL",
+                    "property_value": value,
+                }
+            ]
+        )
+
+
+class TestExternalStageUrl:
+    @pytest.mark.parametrize(
+        "url, expected",
+        [
+            ("s3://bucket/pre/", "s3://bucket/pre/"),
+            ("s3://bucket/pre", "s3://bucket/pre/"),
+            (
+                "azure://acct.blob.core.windows.net/c/",
+                "azure://acct.blob.core.windows.net/c/",
+            ),
+            # DESC returns the URL as the stage was created; LIST lower-cases the
+            # scheme (seen live on a stage created with url='S3://...').
+            ("S3://bucket/Pre/", "s3://bucket/Pre/"),
+            (
+                "Azure://acct.blob.core.windows.net/c",
+                "azure://acct.blob.core.windows.net/c/",
+            ),
+            (None, None),
+        ],
+    )
+    def test_reads_the_url_of_a_stage(self, url, expected):
+        session = _DescSession(url)
+        assert proc.external_stage_url(session, "@DB.SCH.EXT") == expected
+        assert session.queries == ["DESC STAGE DB.SCH.EXT"]
+
+    def test_an_upper_case_scheme_still_strips_the_url(self):
+        session = _DescSession(
+            "S3://bucket/pre/",
+            names=["s3://bucket/pre/a.pdf", "s3://bucket/pre/s/b.png"],
+        )
+        listed = _doc_extraction(session).list_files("@DB.SCH.EXT/")
+        assert [name for name, _ in listed] == [
+            "@DB.SCH.EXT/a.pdf",
+            "@DB.SCH.EXT/s/b.png",
+        ]
+
+    def test_the_switch_off_does_not_describe_the_stage(self):
+        # PYTHON_SNOWPARK_DOCUMENTS_EXTERNAL_STAGES off: names as before the fix.
+        names = ["s3://bucket/pre/a.pdf"]
+        session = _DescSession("s3://bucket/pre/", names=names)
+        extraction = _doc_extraction(session)
+        extraction.external_stages = False
+        listed = extraction.list_files("@DB.SCH.EXT/")
+        assert not any(q.startswith("DESC") for q in session.queries)
+        assert [name for name, _ in listed] == [
+            proc.qualify_listed_name("@DB.SCH.EXT/", names[0])
+        ]
+
+    def test_run_passes_the_switch_to_the_extraction(self, monkeypatch):
+        seen = {}
+
+        def fake_init(self, *args):
+            seen["args"] = args
+            raise RuntimeError("stop")
+
+        monkeypatch.setattr(proc.DocumentExtraction, "__init__", fake_init)
+        with pytest.raises(RuntimeError, match="stop"):
+            proc.run(
+                _DescSession(),
+                "@ext/",
+                json.dumps({"schema": {"type": "object", "properties": {}}}),
+                "p",
+                json.dumps(["m1"]),
+                json.dumps(_BUDGETS),
+                3,
+                "@stage",
+                True,
+                False,
+            )
+        assert seen["args"][-1] is False
+
+    def test_the_reader_uses_this_function(self):
+        from snowflake.snowpark._internal import document_reader
+
+        session = _DescSession("s3://bucket/pre/")
+        assert document_reader.listed_stage(session, "@ext/") == (
+            "@ext",
+            len("ext/"),
+            "s3://bucket/pre/",
+        )
+        assert not hasattr(document_reader, "external_stage_url")
+
+    def test_a_stage_that_cannot_be_described_is_internal(self):
+        session = _DescSession(error=RuntimeError("does not exist"))
+        assert proc.external_stage_url(session, "@ext") is None
+
+    @pytest.mark.parametrize(
+        "stage", ["@s; DROP TABLE t", "@a.b.c.d", '@"unterminated', "@s -- x"]
+    )
+    def test_a_name_that_is_not_a_plain_stage_name_is_not_described(self, stage):
+        session = _DescSession("s3://bucket/pre/")
+        assert proc.external_stage_url(session, stage) is None
+        assert session.queries == []
+
+    def test_quoted_names_are_described(self):
+        session = _DescSession("s3://bucket/pre/")
+        assert (
+            proc.external_stage_url(session, '@"DB"."My Stage"') == "s3://bucket/pre/"
+        )
+
+    def test_list_files_on_an_external_stage(self):
+        session = _DescSession(
+            "s3://bucket/pre/",
+            names=["s3://bucket/pre/a.pdf", "s3://bucket/pre/sub/b.png"],
+        )
+        listed = _doc_extraction(session).list_files("@DB.SCH.EXT/")
+        assert [name for name, _ in listed] == [
+            "@DB.SCH.EXT/a.pdf",
+            "@DB.SCH.EXT/sub/b.png",
+        ]
+
+    def test_list_files_does_not_describe_user_or_table_stages(self):
+        session = _DescSession(names=["docs/a.pdf"])
+        assert _doc_extraction(session).list_files("@~/docs/") == [
+            ("@~/docs/a.pdf", None)
+        ]
+        assert not any(q.startswith("DESC") for q in session.queries)
+
 
 # ---------------------------------------------------------------------------
 # schema_instruction -- the fixed instruction text sent to claude-sonnet-5-5
