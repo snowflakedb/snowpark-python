@@ -25,7 +25,9 @@ from snowflake.snowpark._internal.document_reader_options import (
     TOTAL_PAGES_COLUMN,
     _EXTRACT_ERROR_COLUMN,
     _PARSE_ERROR_COLUMN,
+    split_column_reference,
 )
+from snowflake.snowpark._internal.error_message import SnowparkClientExceptionMessages
 from snowflake.snowpark._internal.pdf_reader import PAGE_SEPARATOR
 from snowflake.snowpark._internal.udf_utils import get_types_from_type_hints
 from snowflake.snowpark._internal.utils import (
@@ -124,6 +126,7 @@ _PDF_READER_UDTF_NAME = "SNOWPARK_TEMP_TABLE_FUNCTION_PDF_TEXT_READER"
 _ERROR_GUARD_UDF_NAME = "SNOWPARK_TEMP_FUNCTION_RAISE_IF_DOCUMENT_ERROR"
 
 _STAGE_PATH_COLUMN = "_DOC_STAGE_PATH"
+_RELATIVE_PATH_COLUMN = "_DOC_RELATIVE_PATH"
 _PARSED_COLUMN = "_DOC_PARSED"
 _EXTRACTED_COLUMN = "_DOC_EXTRACTED"
 _UDTF_ERROR_COLUMN = "UDTF_ERROR"
@@ -142,11 +145,13 @@ def read_documents(
         and not options.parse_enabled
         and options.extraction_engine == "ai_complete"
     ):
-        df = extract_with_split_procedure(session, path, options)
+        df = extract_with_split_procedure(
+            session, path, options, processed_names(session, options)
+        )
         df = finalize_errors(session, df, options)
         return df.select(output_columns(options))
 
-    df = access(session, path, options)
+    df = access(session, path, options, processed_names(session, options))
 
     if options.parse_enabled:
         df = parse(session, df, options)
@@ -276,8 +281,54 @@ def listed_stage_path(stage: str, listed_prefix: int, url: Optional[str]) -> Col
     return concat(lit(f"{stage}/"), relative)
 
 
+def relative_prefix(path: str) -> str:
+    """What a file's stage reference (see ``listed_stage_path``) starts with that a name
+    in ``processed_files_column`` leaves out: the stage and the directories of ``path`` up
+    to its last ``/``, so ``@s/invoices/`` and ``@s/invoices/a.pdf`` both give
+    ``@s/invoices/``. A copy of ``relative_prefix`` in ``document_extract_proc.py``,
+    which is uploaded standalone."""
+    in_quotes = False
+    end = len(path)
+    for i, char in enumerate(path):
+        if char == '"':
+            in_quotes = not in_quotes
+        elif char == "/" and not in_quotes:
+            end = i
+            break
+    rest = path[end + 1 :]
+    return f"{split_stage(path)[0]}/{rest[: rest.rfind('/') + 1]}"
+
+
+def processed_names(
+    session: "Session", options: DocumentReaderOptions
+) -> Optional["DataFrame"]:
+    """The distinct, non-null names in the ``processed_files_column`` as
+    ``_RELATIVE_PATH_COLUMN``, or None when the option is not set. Raises when the table
+    or column cannot be read or the column is not a string column, before any file is
+    listed, so a mistyped reference costs nothing."""
+    reference = options.processed_files_column
+    if reference is None:
+        return None
+    table, column = split_column_reference(reference)
+    try:
+        names = session.table(table).select(col(column).alias(_RELATIVE_PATH_COLUMN))
+        data_type = names.schema.fields[0].datatype
+    except Exception as exc:
+        raise SnowparkClientExceptionMessages.DF_DOCUMENTS_PROCESSED_FILES_COLUMN_UNREADABLE(
+            reference, str(exc)
+        ) from exc
+    if not isinstance(data_type, StringType):
+        raise SnowparkClientExceptionMessages.DF_DOCUMENTS_PROCESSED_FILES_COLUMN_NOT_STRING(
+            reference, data_type
+        )
+    return names.filter(col(_RELATIVE_PATH_COLUMN).is_not_null()).distinct()
+
+
 def access(
-    session: "Session", path: str, options: DocumentReaderOptions
+    session: "Session",
+    path: str,
+    options: DocumentReaderOptions,
+    processed: Optional["DataFrame"] = None,
 ) -> "DataFrame":
     # The plain string path is kept as its own column because the PDF UDTF takes a
     # path string, not a FILE value. Each file is referenced through the stage as the
@@ -292,6 +343,18 @@ def access(
         to_file(stage_path).alias(SOURCE_FILE_COLUMN),
         stage_path.alias(_STAGE_PATH_COLUMN),
     )
+    if processed is not None:
+        # Before any AI call, so a skipped file costs nothing. A file is skipped when its
+        # path relative to the directory read, exactly, is a processed name.
+        prefix_length = len(relative_prefix(path))
+        files_df = (
+            files_df.with_column(
+                _RELATIVE_PATH_COLUMN,
+                substring(col(_STAGE_PATH_COLUMN), prefix_length + 1),
+            )
+            .join(processed, on=_RELATIVE_PATH_COLUMN, how="leftanti")
+            .select(SOURCE_FILE_COLUMN, _STAGE_PATH_COLUMN)
+        )
     # LIST, like DIRECTORY(@stage), carries no cardinality statistics for the
     # optimizer, which otherwise defaults every downstream AI_PARSE_DOCUMENT/
     # AI_EXTRACT/AI_COMPLETE call in this plan to a single partition/thread
@@ -677,7 +740,10 @@ def project_extracted_fields(
 
 
 def extract_with_split_procedure(
-    session: "Session", path: str, options: DocumentReaderOptions
+    session: "Session",
+    path: str,
+    options: DocumentReaderOptions,
+    processed: Optional["DataFrame"] = None,
 ) -> "DataFrame":
     """Schema extraction straight from the FILE, splitting the PDF across several
     AI_COMPLETE calls when one response cannot hold the whole answer. The loop needs each
@@ -697,6 +763,8 @@ def extract_with_split_procedure(
         options.tokens_enabled,
         options.external_stages,
         options.heic_conversion,
+        # The procedure runs this query to skip the files it names ("" for none).
+        processed.queries["queries"][-1] if processed is not None else "",
     ]
     df = session.sql(
         f"CALL {proc_name}({', '.join(['?'] * len(args))}) {usage_comment(options)}",
@@ -865,6 +933,7 @@ def register_extract_proc(session: "Session") -> str:
             BooleanType(),  # show_details: ask AI_COMPLETE for each call's token usage
             BooleanType(),  # external_stages: name an external stage's files by its URL
             BooleanType(),  # heic_conversion: convert HEIC images to JPEG
+            StringType(),  # processed_query: names of files to skip, or ""
         ],
         name=name,
         # HEIC images are converted by a UDF the procedure registers only when it meets

@@ -22,8 +22,10 @@ from snowflake.snowpark._internal.document_reader import (
     listed_stage,
     merge_extract_error,
     output_columns,
+    processed_names,
     prompt_model,
     quote_stage_path,
+    relative_prefix,
     usage_columns,
     usage_comment,
 )
@@ -33,8 +35,15 @@ from snowflake.snowpark._internal.document_reader_options import (
     DocumentReaderOptions,
     ExtractionSpec,
 )
+from snowflake.snowpark.exceptions import SnowparkDataframeReaderException
 from snowflake.snowpark.functions import col, lit
-from snowflake.snowpark.types import BooleanType, DoubleType, LongType, StringType
+from snowflake.snowpark.types import (
+    BooleanType,
+    DoubleType,
+    IntegerType,
+    LongType,
+    StringType,
+)
 from snowflake.snowpark.version import VERSION
 
 # _CALL_BUDGETS -- the fixed output-token budgets the split procedure runs
@@ -692,8 +701,8 @@ class TestExtractWithSplitProcedureUsageComment:
     def test_the_call_ends_with_the_session_switches(
         self, token_usage, external_stages, heic_conversion
     ):
-        # The last CALL arguments are run()'s show_details, external_stages and
-        # heic_conversion, in that order.
+        # The CALL arguments before the trailing processed_query are run()'s
+        # show_details, external_stages and heic_conversion, in that order.
         session = mock.MagicMock()
         session.get_session_stage.return_value = "@~/session_stage"
         options = DocumentReaderOptions(
@@ -708,8 +717,142 @@ class TestExtractWithSplitProcedureUsageComment:
             return_value="MY_PROC",
         ):
             extract_with_split_procedure(session, "@stage/invoices/", options)
-        assert session.sql.call_args[1]["params"][-3:] == [
-            token_usage,
-            external_stages,
-            heic_conversion,
-        ]
+        params = session.sql.call_args[1]["params"]
+        assert params[-4:-1] == [token_usage, external_stages, heic_conversion]
+        assert params[-1] == ""
+
+
+# ---------------------------------------------------------------------------
+# processed_files_column -- files whose path relative to the directory read is in the
+# column are skipped, on both read paths, before any AI call.
+# ---------------------------------------------------------------------------
+
+
+class TestRelativePrefix:
+    @pytest.mark.parametrize(
+        "path, prefix",
+        [
+            ("@DB.SCH.INVOICE_STAGE/invoices/", "@DB.SCH.INVOICE_STAGE/invoices/"),
+            ("@s/invoices/a.pdf", "@s/invoices/"),
+            ("@s/a/b/c/", "@s/a/b/c/"),
+            ("@s/a/b/c.pdf", "@s/a/b/"),
+            ("@s/a.pdf", "@s/"),
+            ("@s/", "@s/"),
+            ("@s", "@s/"),
+            ("@~/docs/", "@~/docs/"),
+            ("@%tbl/q/", "@%tbl/q/"),
+            ('@"my/stage".sch/x/y/', '@"my/stage".sch/x/y/'),
+        ],
+    )
+    def test_the_stage_and_directories_up_to_the_last_slash(self, path, prefix):
+        assert relative_prefix(path) == prefix
+
+    @pytest.mark.parametrize(
+        "path",
+        ["@DB.SCH.S/invoices/", "@s/invoices/a.pdf", "@s", "@~/docs/", '@"a/b".c/x/'],
+    )
+    def test_the_procedure_uses_the_same_rule(self, path):
+        # document_extract_proc.py is uploaded standalone and keeps its own copy.
+        assert proc.relative_prefix(path) == relative_prefix(path)
+
+
+class TestProcessedNames:
+    @staticmethod
+    def _session(data_type=None, error=None):
+        session = mock.MagicMock()
+        names = session.table.return_value.select.return_value
+        if error is not None:
+            type(names).schema = mock.PropertyMock(side_effect=error)
+        else:
+            names.schema.fields = [mock.MagicMock(datatype=data_type or StringType())]
+        return session, names
+
+    def test_unset_option_gives_none_and_reads_nothing(self):
+        session = mock.MagicMock()
+        assert processed_names(session, DocumentReaderOptions()) is None
+        session.table.assert_not_called()
+
+    def test_distinct_non_null_names_of_the_column(self):
+        session, names = self._session()
+        options = DocumentReaderOptions(
+            processed_files_column="DB.SCH.RESULTS.FILE_NAME"
+        )
+        result = processed_names(session, options)
+        session.table.assert_called_once_with("DB.SCH.RESULTS")
+        names.filter.assert_called_once()
+        assert result is names.filter.return_value.distinct.return_value
+
+    def test_an_unreadable_table_or_column_raises_1121_naming_the_reference(self):
+        session, _ = self._session(error=RuntimeError("Object does not exist"))
+        options = DocumentReaderOptions(processed_files_column="DB.SCH.NOPE.FILE_NAME")
+        with pytest.raises(SnowparkDataframeReaderException) as exc_info:
+            processed_names(session, options)
+        assert exc_info.value.error_code == "1121"
+        assert "DB.SCH.NOPE.FILE_NAME" in exc_info.value.message
+        assert "Object does not exist" in exc_info.value.message
+
+    @pytest.mark.parametrize("data_type", [IntegerType(), DoubleType(), BooleanType()])
+    def test_a_column_that_is_not_a_string_raises_1122(self, data_type):
+        session, _ = self._session(data_type)
+        options = DocumentReaderOptions(processed_files_column="DB.SCH.T.ID")
+        with pytest.raises(SnowparkDataframeReaderException) as exc_info:
+            processed_names(session, options)
+        assert exc_info.value.error_code == "1122"
+        assert "DB.SCH.T.ID" in exc_info.value.message
+
+
+class TestAccessSkipsProcessedFiles:
+    def test_without_processed_names_every_listed_file_is_kept(self):
+        session = mock.MagicMock()
+        access(session, "@stage/docs/", DocumentReaderOptions())
+        files_df = session.sql.return_value.select.return_value
+        files_df.with_column.assert_not_called()
+        files_df.join.assert_not_called()
+
+    def test_files_are_anti_joined_on_their_path_relative_to_the_directory(self):
+        session = mock.MagicMock()
+        processed = mock.MagicMock()
+        access(session, "@stage/invoices/", DocumentReaderOptions(), processed)
+        files_df = session.sql.return_value.select.return_value
+        name, relative = files_df.with_column.call_args[0]
+        assert name == "_DOC_RELATIVE_PATH"
+        # The relative path starts just after "@stage/invoices/".
+        assert len("@stage/invoices/") + 1 in _literal_values(relative)
+        joined = files_df.with_column.return_value.join
+        joined.assert_called_once_with(
+            processed, on="_DOC_RELATIVE_PATH", how="leftanti"
+        )
+
+    def test_the_helper_column_is_dropped_before_the_rest_of_the_read(self):
+        session = mock.MagicMock()
+        access(session, "@stage/invoices/", DocumentReaderOptions(), mock.MagicMock())
+        files_df = session.sql.return_value.select.return_value
+        selected = files_df.with_column.return_value.join.return_value.select
+        selected.assert_called_once_with("SOURCE_FILE", "_DOC_STAGE_PATH")
+
+
+class TestSplitProcedureSkipsProcessedFiles:
+    @staticmethod
+    def _call(processed):
+        session = mock.MagicMock()
+        session.get_session_stage.return_value = "@~/session_stage"
+        options = DocumentReaderOptions(
+            parse_mode="none",
+            extraction=ExtractionSpec.from_response_format({"name": "What is it?"}),
+        )
+        with mock.patch(
+            "snowflake.snowpark._internal.document_reader.register_extract_proc",
+            return_value="MY_PROC",
+        ):
+            extract_with_split_procedure(
+                session, "@stage/invoices/", options, processed
+            )
+        return session.sql.call_args[1]["params"]
+
+    def test_the_procedure_gets_the_names_query(self):
+        processed = mock.MagicMock()
+        processed.queries = {"queries": ["SELECT 1", "SELECT DISTINCT names"]}
+        assert self._call(processed)[-1] == "SELECT DISTINCT names"
+
+    def test_it_gets_an_empty_query_without_processed_names(self):
+        assert self._call(None)[-1] == ""

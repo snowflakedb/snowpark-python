@@ -243,3 +243,31 @@ def test_documents_is_not_supported_in_local_testing(session):
         with pytest.raises(NotImplementedError, match="DataFrameReader.documents"):
             session.read.documents("@stage/docs/")
     read_documents.assert_not_called()
+
+
+class TestProcessedFilesColumnOption:
+    def test_the_option_reaches_the_reader_options(self):
+        reference = "DB.SCH.INVOICE_RESULTS.FILE_NAME"
+        reader = DataFrameReader(_create_fake_session()).option(
+            "processed_files_column", reference
+        )
+        with mock.patch(
+            "snowflake.snowpark.dataframe_reader.document_reader.read_documents"
+        ) as read_documents, mock.patch(
+            "snowflake.snowpark.dataframe_reader.set_api_call_source"
+        ):
+            reader.documents("@stage/invoices/")
+        options = read_documents.call_args[0][2]
+        assert options.processed_files_column == reference
+
+    def test_a_reference_that_is_not_fully_qualified_fails_before_any_read(self):
+        reader = DataFrameReader(_create_fake_session()).option(
+            "processed_files_column", "INVOICE_RESULTS.FILE_NAME"
+        )
+        with mock.patch(
+            "snowflake.snowpark.dataframe_reader.document_reader.read_documents"
+        ) as read_documents:
+            with pytest.raises(SnowparkDataframeReaderException) as exc_info:
+                reader.documents("@stage/invoices/")
+        assert exc_info.value.error_code == "1120"
+        read_documents.assert_not_called()
