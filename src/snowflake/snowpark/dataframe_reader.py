@@ -1589,8 +1589,9 @@ class DataFrameReader:
 
         Note:
             We recommend raising the warehouse's ``MAX_CONCURRENCY_LEVEL`` so that more
-            document reads run at the same time. Each file extraction results in a single
-            call, and a higher concurrency level lets more of those calls run in parallel.
+            document reads run at the same time. Each file extraction results in one or
+            more calls, and a higher concurrency level lets more of those calls run in
+            parallel.
             Increasing the warehouse size doesn't help throughput, since the model runs
             remotely and the warehouse only issues calls and waits for them. The default
             is 8; see `MAX_CONCURRENCY_LEVEL
