@@ -7,6 +7,7 @@ import inspect
 import io
 import os
 import pickle
+import sys
 import typing
 import zipfile
 from copy import deepcopy
@@ -77,7 +78,6 @@ from snowflake.snowpark.context import (
 
 if installed_pandas:
     from snowflake.snowpark.types import (
-        PandasDataFrame,
         PandasDataFrameType,
         PandasSeriesType,
     )
@@ -272,8 +272,11 @@ def extract_return_type_from_udtf_type_hints(
     elif return_type_hint is None:
         return None
     else:
-        if installed_pandas:  # Vectorized UDTF
-            if typing.get_origin(return_type_hint) == PandasDataFrame:
+        if installed_pandas and "pandas" in sys.modules:  # Vectorized UDTF
+            if (
+                typing.get_origin(return_type_hint)
+                == snowflake.snowpark.types.PandasDataFrame
+            ):
                 return PandasDataFrameType(
                     col_types=[
                         python_type_to_snow_type(x)[0]

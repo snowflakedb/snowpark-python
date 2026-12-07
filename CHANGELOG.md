@@ -26,6 +26,7 @@
 - `trace_sql_errors_to_dataframe` of `Session.debug` (Experimental) now maps a SQL compilation error to the single DataFrame operation that caused it when the SQL simplifier merges several operations into one query.
 - `trace_sql_errors_to_dataframe` of `Session.debug` (Experimental) now maps SQL compilation errors that have no line number to the DataFrame operations that caused them, using up to 32 extra describe attempts on failure.
 - `import snowflake.snowpark` no longer imports the local testing modules in `snowflake.snowpark.mock`, which reduces import time for sessions connected to Snowflake. The modules are imported when a local testing session is created, and they still import pandas, so local testing sessions see no change.
+- `import snowflake.snowpark` no longer imports pandas. `snowflake.snowpark.types.PandasSeries` and `PandasDataFrame` are defined the first time they are used. pandas is still imported if the installed `snowflake-connector-python` imports it itself.
 
 #### Bug Fixes
 

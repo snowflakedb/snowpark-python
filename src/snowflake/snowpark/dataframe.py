@@ -1153,7 +1153,6 @@ class DataFrame:
         return result
 
     if installed_pandas:
-        import pandas  # pragma: no cover
 
         @publicapi
         @overload
@@ -1164,7 +1163,7 @@ class DataFrame:
             block: bool = True,
             _emit_ast: bool = True,
             **kwargs: Dict[str, Any],
-        ) -> pandas.DataFrame:
+        ) -> "pandas.DataFrame":
             ...  # pragma: no cover
 
     @publicapi
@@ -1327,7 +1326,6 @@ class DataFrame:
         return result
 
     if installed_pandas:
-        import pandas
 
         @publicapi
         @overload
@@ -1338,7 +1336,7 @@ class DataFrame:
             block: bool = True,
             _emit_ast: bool = True,
             **kwargs: Dict[str, Any],
-        ) -> Iterator[pandas.DataFrame]:
+        ) -> Iterator["pandas.DataFrame"]:
             ...  # pragma: no cover
 
     @publicapi
