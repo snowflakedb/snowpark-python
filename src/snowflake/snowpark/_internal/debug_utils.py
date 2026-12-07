@@ -285,11 +285,11 @@ def _resolve_error_line(
     sql_line_number: int,
     position: int,
     executed_sql: Optional[str],
-) -> Optional[Tuple["SnowflakePlan", Optional[int]]]:
+) -> Optional[Tuple["SnowflakePlan", Optional[int], Optional[List[TraceNode]]]]:
     """Returns the plan whose line intervals describe the line of the executed sql that has the
-    error, and the line number relative to the sql of that plan, or None if the line cannot be
-    mapped reliably. The line number is None when the returned plan is the one responsible for
-    the line.
+    error, the line number relative to the sql of that plan, and its effective trace nodes,
+    or None if the line cannot be mapped reliably. The line number is None when the returned
+    plan is the one responsible for the line.
 
     The line intervals of ``top_plan`` describe the sql it generated itself. When the executed sql
     is different, because the plan compiler rewrote it (a WITH clause for CTE optimization, or the
@@ -299,14 +299,14 @@ def _resolve_error_line(
     line intervals, and an error of a query whose parts are unknown is not mapped.
     """
     if executed_sql is None:
-        return top_plan, sql_line_number
+        return top_plan, sql_line_number, top_plan.df_trace_nodes
     # The sql is stripped before it is sent.
     executed = executed_sql.strip()
     if _same_query(executed, top_plan.queries[-1].sql) or (
         top_plan.schema_query is not None
         and _same_query(executed, top_plan.schema_query)
     ):
-        return top_plan, sql_line_number
+        return top_plan, sql_line_number, top_plan.df_trace_nodes
 
     compiled = top_plan._last_execution_queries or {}
     compiled_query = None
@@ -335,7 +335,7 @@ def _resolve_error_line(
         owner = get_plan_from_pre_query_line_number(
             top_plan, compiled_query, sql_line_number
         )
-        return None if owner is None else (owner, None)
+        return None if owner is None else (owner[0], None, owner[1])
 
     # The lines of the compiled sql: filling in query ids does not change the line breaks.
     lines = compiled_sql.strip().split("\n")
@@ -346,7 +346,7 @@ def _resolve_error_line(
     for segment in segments:
         if segment.start <= offset < segment.end:
             local_line = compiled_sql.count("\n", segment.start, offset)
-            return segment.plan, local_line
+            return segment.plan, local_line, segment.plan.df_trace_nodes
     return None
 
 
@@ -684,7 +684,7 @@ def get_python_source_from_sql_error(
     )
     if resolved is None:
         return ""
-    plan_root, line_number = resolved
+    plan_root, line_number, trace_nodes = resolved
     # The line intervals describe the sql of the plan. A line of another query of the plan
     # (its schema query) only identifies the plan, so all of its operations are reported.
     own_only = executed_sql is not None and (
@@ -697,7 +697,7 @@ def get_python_source_from_sql_error(
     )
 
     if line_number is None:
-        plan, trace_nodes = plan_root, plan_root.df_trace_nodes
+        plan = plan_root
     else:
         plan, trace_nodes = get_plan_from_line_numbers(plan_root, line_number)
     # An error in a SELECT statement that flattens several operations is mapped to the one

@@ -705,11 +705,20 @@ def _plan_with_query(sql, intervals, uuid="top", schema_query=None):
 
 def test_resolve_error_line_uses_the_plan_for_its_own_sql():
     plan = _plan_with_query(" SELECT 1\nFROM t", [QueryLineInterval(0, 1, "top")])
+    plan.df_trace_nodes = [_trace_node(11)]
     # no executed sql known, the same sql (it is stripped before it is sent), the schema query
-    assert _resolve_error_line(plan, 1, 0, None) == (plan, 1)
-    assert _resolve_error_line(plan, 1, 0, "SELECT 1\nFROM t") == (plan, 1)
+    assert _resolve_error_line(plan, 1, 0, None) == (plan, 1, plan.df_trace_nodes)
+    assert _resolve_error_line(plan, 1, 0, "SELECT 1\nFROM t") == (
+        plan,
+        1,
+        plan.df_trace_nodes,
+    )
     plan.schema_query = "SELECT 1\nFROM t LIMIT 0"
-    assert _resolve_error_line(plan, 1, 0, "SELECT 1\nFROM t LIMIT 0") == (plan, 1)
+    assert _resolve_error_line(plan, 1, 0, "SELECT 1\nFROM t LIMIT 0") == (
+        plan,
+        1,
+        plan.df_trace_nodes,
+    )
 
 
 def test_resolve_error_line_fills_in_placeholders():
@@ -719,7 +728,7 @@ def test_resolve_error_line_fills_in_placeholders():
         [QueryLineInterval(0, 1, "top")],
     )
     executed = "SELECT *\nFROM (SELECT * FROM TABLE(RESULT_SCAN('01c83c55-0a1c-4195-000c-a91555b7ea9f')))"
-    assert _resolve_error_line(plan, 1, 0, executed) == (plan, 1)
+    assert _resolve_error_line(plan, 1, 0, executed) == (plan, 1, plan.df_trace_nodes)
     # another query is still not mapped with these intervals
     assert _resolve_error_line(plan, 1, 0, "SELECT *\nFROM other") is None
     # e.g. a reader: the name of its temp file format is filled in when it runs
@@ -730,7 +739,7 @@ def test_resolve_error_line_fills_in_placeholders():
     executed = (
         "SELECT $1\nFROM @s/a.csv( FILE_FORMAT  => 'SNOWPARK_TEMP_FILE_FORMAT_J6N7')"
     )
-    assert _resolve_error_line(plan, 1, 0, executed) == (plan, 1)
+    assert _resolve_error_line(plan, 1, 0, executed) == (plan, 1, plan.df_trace_nodes)
 
 
 def test_resolve_error_line_skips_unknown_rewritten_sql():
@@ -748,6 +757,8 @@ def test_resolve_error_line_maps_through_cte_segments():
     body = "(\nSELECT A\nFROM CTE\nWHERE B > 0\n)"
     definition_plan = _plan_with_query(definition, [], uuid="definition")
     body_plan = _plan_with_query(body, [], uuid="body")
+    definition_plan.df_trace_nodes = [_trace_node(11)]
+    body_plan.df_trace_nodes = [_trace_node(22)]
     prefix = cte_statement([definition], ["CTE"])
     compiled_sql = prefix + body
     start = len("WITH CTE AS (")
@@ -766,18 +777,35 @@ def test_resolve_error_line_maps_through_cte_segments():
 
     # "FROM t" is the second line of the definition
     line = next(i for i, text in enumerate(lines) if text.startswith("FROM t"))
-    assert _resolve_error_line(top, line, 0, compiled_sql) == (definition_plan, 1)
+    assert _resolve_error_line(top, line, 0, compiled_sql) == (
+        definition_plan,
+        1,
+        definition_plan.df_trace_nodes,
+    )
     # "WHERE B > 0" is the fourth line of the body
     line = next(i for i, text in enumerate(lines) if text.startswith("WHERE"))
-    assert _resolve_error_line(top, line, 6, compiled_sql) == (body_plan, 3)
+    assert _resolve_error_line(top, line, 6, compiled_sql) == (
+        body_plan,
+        3,
+        body_plan.df_trace_nodes,
+    )
     # a line with the end of the definition and the start of the body: the position decides
     line = next(i for i, text in enumerate(lines) if text.startswith("FROM t"))
-    assert _resolve_error_line(top, line, 0, compiled_sql) == (definition_plan, 1)
+    assert _resolve_error_line(top, line, 0, compiled_sql) == (
+        definition_plan,
+        1,
+        definition_plan.df_trace_nodes,
+    )
     assert _resolve_error_line(top, line, len(lines[line]) - 1, compiled_sql) == (
         body_plan,
         0,
+        body_plan.df_trace_nodes,
     )
-    assert _resolve_error_line(top, 0, start, compiled_sql) == (definition_plan, 0)
+    assert _resolve_error_line(top, 0, start, compiled_sql) == (
+        definition_plan,
+        0,
+        definition_plan.df_trace_nodes,
+    )
     # a line past the end is not mapped
     assert _resolve_error_line(top, len(lines) + 3, 0, compiled_sql) is None
 
@@ -787,6 +815,8 @@ def test_resolve_error_line_single_line_query():
     body = "SELECT A FROM CTE WHERE B > 0"
     definition_plan = _plan_with_query(definition, [], uuid="definition")
     body_plan = _plan_with_query(body, [], uuid="body")
+    definition_plan.df_trace_nodes = [_trace_node(11)]
+    body_plan.df_trace_nodes = [_trace_node(22)]
     prefix = cte_statement([definition], ["CTE"])
     compiled_sql = prefix + body
     start = len("WITH CTE AS (")
@@ -802,10 +832,12 @@ def test_resolve_error_line_single_line_query():
     assert _resolve_error_line(top, 0, compiled_sql.index("FROM t"), compiled_sql) == (
         definition_plan,
         0,
+        definition_plan.df_trace_nodes,
     )
     assert _resolve_error_line(top, 0, compiled_sql.index("WHERE"), compiled_sql) == (
         body_plan,
         0,
+        body_plan.df_trace_nodes,
     )
 
 
@@ -1856,7 +1888,7 @@ def test_resolve_error_line_maps_a_query_before_the_last_through_its_own_interva
     last = Query("SELECT *\nFROM x")
     top._last_execution_queries = {PlanQueryType.QUERIES: [pre_action, last]}
     # line 2 only exists in the pre-action
-    assert _resolve_error_line(top, 2, 0, pre_action_sql) == (owner, None)
+    assert _resolve_error_line(top, 2, 0, pre_action_sql) == (owner, None, None)
     # the owner of the line is not part of the plan (e.g. large query breakdown)
     pre_action.query_line_intervals = [QueryLineInterval(0, 2, "not_in_plan")]
     assert _resolve_error_line(top, 2, 0, pre_action_sql) is None
@@ -1913,8 +1945,224 @@ def test_get_plan_from_pre_query_line_number(
     if expected_uuid is None:
         assert result is None
     else:
-        assert result.uuid == expected_uuid
-        assert result.df_trace_nodes == expected_trace_nodes
+        owner, trace_nodes = result
+        assert owner.uuid == expected_uuid
+        assert trace_nodes == expected_trace_nodes
+
+
+@pytest.mark.parametrize("wrapped_owner", [False, True])
+@pytest.mark.parametrize("selectable_has_nodes", [False, True])
+@pytest.mark.parametrize("converted_nodes", [None, [], [_trace_node(33)]])
+def test_pre_query_selectable_conversion_preserves_effective_nodes(
+    wrapped_owner, selectable_has_nodes, converted_nodes
+):
+    from snowflake.snowpark._internal.analyzer.select_statement import Selectable
+
+    converted = _plan_with_query("SELECT 1", [], uuid="converted")
+    converted.df_trace_nodes = converted_nodes
+    selectable = mock.Mock(spec=Selectable)
+    selectable.uuid = "selectable"
+    selectable.df_trace_nodes = [_trace_node(22)] if selectable_has_nodes else None
+    selectable._snowflake_plan = converted if wrapped_owner else None
+    selectable.children_plan_nodes = []
+    selectable.get_snowflake_plan.return_value = converted
+    top = _plan_with_query("SELECT 1", [])
+    top.df_trace_nodes = [_trace_node(11)]
+    top.children_plan_nodes = [selectable]
+    query = _pre_query((0, 0, converted.uuid if wrapped_owner else selectable.uuid))
+    top._last_execution_queries = {PlanQueryType.QUERIES: [query, top.queries[-1]]}
+    expected = converted_nodes or selectable.df_trace_nodes or top.df_trace_nodes
+    before = _pre_query_trace_snapshot([top, selectable, converted])
+
+    owner, trace_nodes = get_plan_from_pre_query_line_number(top, query, 0)
+    assert owner is converted
+    assert trace_nodes is expected
+    selectable.get_snowflake_plan.assert_called_once_with(skip_schema_query=False)
+    assert _resolve_error_line(top, 0, 0, query.sql) == (converted, None, expected)
+    assert get_python_source_from_sql_error(
+        top, "SQL compilation error: error line 1 at position 0", query.sql
+    ) == (
+        "\nSQL compilation error corresponds to Python source at "
+        f"f.py: line {expected[0].src.start_line}.\n"
+    )
+    assert _pre_query_trace_snapshot([top, selectable, converted]) == before
+
+
+@pytest.mark.parametrize("nodes", [None, []])
+def test_pre_query_owner_without_provenance(nodes):
+    owner = _plan_with_query("SELECT 1", [], uuid="owner")
+    owner.df_trace_nodes = nodes
+    top = _plan_with_query("SELECT 1", [])
+    top.children_plan_nodes = [owner]
+    query = _pre_query((0, 0, owner.uuid))
+    top._last_execution_queries = {PlanQueryType.QUERIES: [query, top.queries[-1]]}
+    assert get_plan_from_pre_query_line_number(top, query, 0) == (owner, None)
+    assert _resolve_error_line(top, 0, 0, query.sql) == (owner, None, None)
+    assert (
+        get_python_source_from_sql_error(
+            top, "SQL compilation error: error line 1 at position 0", query.sql
+        )
+        == ""
+    )
+    assert owner.df_trace_nodes is nodes
+
+
+@pytest.mark.parametrize("intervals", [[], [(0, 0, "not_found")]])
+def test_pre_query_unmapped_cyclic_plan(intervals):
+    top = _plan_node("top", df_trace_nodes=[_trace_node(11)])
+    child = _plan_node("child", children=[top])
+    top.children_plan_nodes = [child]
+    before = _pre_query_trace_snapshot([top, child])
+    assert get_plan_from_pre_query_line_number(top, _pre_query(*intervals), 0) is None
+    assert _pre_query_trace_snapshot([top, child]) == before
+
+
+def test_pre_query_inherited_nodes_survive_own_only_fallback():
+    child = _plan_with_query("SELECT 1", [], uuid="child")
+    child.df_trace_nodes = [_trace_node(11)]
+    owner = _plan_with_query("SELECT 1", [], uuid="owner")
+    owner.children_plan_nodes = [child]
+    top = _plan_with_query("SELECT 1", [])
+    top.df_trace_nodes = child.df_trace_nodes
+    top.children_plan_nodes = [owner]
+    query = _pre_query((0, 0, owner.uuid))
+    top._last_execution_queries = {PlanQueryType.QUERIES: [query, top.queries[-1]]}
+    before = _pre_query_trace_snapshot([top, owner, child])
+    assert (
+        get_python_source_from_sql_error(
+            top, "SQL compilation error: error line 1 at position 0", query.sql
+        )
+        == "\nSQL compilation error corresponds to Python source at f.py: line 11.\n"
+    )
+    assert _pre_query_trace_snapshot([top, owner, child]) == before
+
+
+@pytest.fixture(params=["none", "empty", "own"])
+def shared_pre_query_plans(request):
+    owner = _plan_with_query("SELECT 1", [], uuid="shared")
+    owner.df_trace_nodes = {
+        "none": None,
+        "empty": [],
+        "own": [_trace_node(33)],
+    }[request.param]
+    pre_query = Query(
+        "CREATE TEMP TABLE t AS\nSELECT\nbad",
+        query_line_intervals=[QueryLineInterval(0, 2, owner.uuid)],
+    )
+    parents = []
+    plans = [owner]
+    for line in (11, 22):
+        middle = _plan_with_query("SELECT 1", [], uuid=f"middle-{line}")
+        middle.df_trace_nodes = [_trace_node(line)]
+        middle.children_plan_nodes = [owner]
+        unvisited = _plan_with_query("SELECT 1", [], uuid=f"unvisited-{line}")
+        unvisited.df_trace_nodes = None if line == 11 else []
+        parent = _plan_with_query("SELECT 1", [], uuid=f"parent-{line}")
+        parent.df_trace_nodes = [_trace_node(line + 100)]
+        # The stack visits middle first; the other branch must remain untouched too.
+        parent.children_plan_nodes = [unvisited, middle]
+        parent._last_execution_queries = {
+            PlanQueryType.QUERIES: [pre_query, parent.queries[-1]]
+        }
+        parents.append(parent)
+        plans.extend([parent, middle, unvisited])
+    return owner, parents, pre_query, plans
+
+
+def _pre_query_trace_snapshot(plans):
+    # TraceNode.__deepcopy__ returns self, so snapshot its fields explicitly.
+    return [
+        (
+            id(plan.df_trace_nodes),
+            [
+                (
+                    id(node),
+                    node.src,
+                    id(node.parents),
+                    tuple(node.parents),
+                    node.kind,
+                    node.node_id,
+                    node.trace_call_id,
+                )
+                for node in plan.df_trace_nodes or []
+            ],
+        )
+        for plan in plans
+    ]
+
+
+def _run_shared_pre_query_lookups(parents, lookup, order):
+    if order == "concurrent":
+        from threading import Barrier
+
+        barrier = Barrier(2)
+
+        def run(parent):
+            results = []
+            for _ in range(10):
+                barrier.wait(timeout=10)
+                results.append((parent, lookup(parent)))
+            return results
+
+        # Assert only after both workers finish, so a failure cannot strand a barrier.
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            return [result for batch in executor.map(run, parents) for result in batch]
+    ordered = parents if order == "a-b" else parents[::-1]
+    return [(parent, lookup(parent)) for parent in ordered * 3]
+
+
+@pytest.mark.parametrize("order", ["a-b", "b-a", "concurrent"])
+def test_pre_query_lookup_preserves_shared_provenance(shared_pre_query_plans, order):
+    owner, parents, pre_query, plans = shared_pre_query_plans
+    before = _pre_query_trace_snapshot(plans)
+    expected_nodes = {
+        id(parent): owner.df_trace_nodes
+        or parent.children_plan_nodes[-1].df_trace_nodes
+        for parent in parents
+    }
+    results = _run_shared_pre_query_lookups(
+        parents,
+        lambda parent: get_plan_from_pre_query_line_number(parent, pre_query, 2),
+        order,
+    )
+    # Check the actual mutation before checking the planned tuple return contract.
+    assert _pre_query_trace_snapshot(plans) == before
+    for parent, result in results:
+        assert result is not None
+        resolved_owner, trace_nodes = result
+        assert resolved_owner is owner
+        assert trace_nodes is expected_nodes[id(parent)]
+
+
+@pytest.mark.parametrize("order", ["a-b", "b-a", "concurrent"])
+def test_pre_query_error_source_preserves_shared_provenance(
+    shared_pre_query_plans, order
+):
+    owner, parents, pre_query, plans = shared_pre_query_plans
+    before = _pre_query_trace_snapshot(plans)
+    expected_lines = {
+        id(parent): (
+            owner.df_trace_nodes or parent.children_plan_nodes[-1].df_trace_nodes
+        )[0].src.start_line
+        for parent in parents
+    }
+    results = _run_shared_pre_query_lookups(
+        parents,
+        lambda parent: get_python_source_from_sql_error(
+            parent,
+            "SQL compilation error: error line 3 at position 0\ninvalid identifier 'BAD'",
+            pre_query.sql,
+        ),
+        order,
+    )
+    for parent, message in results:
+        expected = expected_lines[id(parent)]
+        assert message == (
+            f"\nSQL compilation error corresponds to Python source at f.py: line {expected}.\n"
+        )
+        for other in {11, 22, 33, 111, 122} - {expected}:
+            assert f"f.py: line {other}." not in message
+    assert _pre_query_trace_snapshot(plans) == before
 
 
 def _line_less_error(message="Invalid identifier TYPE", errno=2004):
