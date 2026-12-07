@@ -6165,7 +6165,7 @@ class DataFrame:
         )
 
         return self._session._conn.execute(
-            self._session._analyzer.resolve(cmd), **kwargs
+            self._with_plan(cmd, _ast_stmt=_ast_stmt)._plan, **kwargs
         )
 
     def _do_create_or_replace_dynamic_table(

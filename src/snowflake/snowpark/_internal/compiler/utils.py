@@ -5,6 +5,7 @@
 import copy
 import logging
 import tempfile
+from dataclasses import replace
 from typing import Dict, List, Optional, Set, Union
 
 import snowflake.snowpark.context as context
@@ -101,6 +102,20 @@ def resolve_and_update_snowflake_plan(
 
     # copy over the newly resolved fields to make it an in-place update
     node.queries = new_snowflake_plan.queries
+    if new_snowflake_plan.uuid != node.uuid and any(
+        interval.uuid == new_snowflake_plan.uuid
+        for query in node.queries
+        for interval in query.query_line_intervals
+    ):
+        # Parents still refer to node.uuid; retain it when adopting regenerated SQL.
+        node.queries = [copy.copy(query) for query in node.queries]
+        for query in node.queries:
+            query.query_line_intervals = [
+                replace(interval, uuid=node.uuid)
+                if interval.uuid == new_snowflake_plan.uuid
+                else interval
+                for interval in query.query_line_intervals
+            ]
     node.post_actions = new_snowflake_plan.post_actions
     node.expr_to_alias = new_snowflake_plan.expr_to_alias
     node.is_ddl_on_temp_object = new_snowflake_plan.is_ddl_on_temp_object
@@ -351,6 +366,9 @@ def get_snowflake_plan_queries(
         # make a copy of the original query to avoid any update to the
         # original query object
         plan_queries = copy.copy(plan.queries)
+        # Keep the segment owner's SQL in the coordinate system of its intervals.
+        # Copying only the list would prepend WITH to the owner's Query as well.
+        plan_queries[-1] = copy.copy(plan_queries[-1])
         post_action_queries = copy.copy(plan.post_actions)
         table_names = []
         definition_queries = []

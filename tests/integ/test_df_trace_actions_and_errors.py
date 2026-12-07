@@ -213,21 +213,37 @@ def test_create_or_replace_view(session, trace_settings):
     df = fail(base(session))
     with pytest.raises(SnowparkSQLException) as ex:
         df.create_or_replace_view(random_name("DF_TRACE_V"))
-    assert_debug_output(ex, trace=[])
+    assert_debug_output(
+        ex,
+        trace=[src('df.create_or_replace_view(random_name("DF_TRACE_V"))'), FAIL, BASE],
+        mapped=[FAIL],
+    )
 
 
 def test_create_or_replace_temp_view(session, trace_settings):
     df = fail(base(session))
     with pytest.raises(SnowparkSQLException) as ex:
         df.create_or_replace_temp_view(random_name("DF_TRACE_V"))
-    assert_debug_output(ex, trace=[])
+    assert_debug_output(
+        ex,
+        trace=[
+            src('df.create_or_replace_temp_view(random_name("DF_TRACE_V"))'),
+            FAIL,
+            BASE,
+        ],
+        mapped=[FAIL],
+    )
 
 
 def test_create_temp_view(session, trace_settings):
     df = fail(base(session))
     with pytest.raises(SnowparkSQLException) as ex:
         df.create_temp_view(random_name("DF_TRACE_V"))
-    assert_debug_output(ex, trace=[])
+    assert_debug_output(
+        ex,
+        trace=[src('df.create_temp_view(random_name("DF_TRACE_V"))'), FAIL, BASE],
+        mapped=[FAIL],
+    )
 
 
 def test_write_save_as_table(session, trace_settings):
@@ -251,7 +267,7 @@ def test_write_copy_into_location(session, trace_settings):
     assert_debug_output(
         ex,
         trace=[src("df.write.copy_into_location..."), FAIL, BASE],
-        mapped=[src("df.write.copy_into_location...")],
+        mapped=[FAIL],
     )
 
 
@@ -266,7 +282,7 @@ def test_write_csv_json_parquet(session, trace_settings):
             FAIL,
             BASE,
         ],
-        mapped=[src('df.write.option("overwrite", True).csv("@~/df_trace_out_csv/")')],
+        mapped=[FAIL],
     )
 
 
@@ -281,7 +297,7 @@ def test_write_json(session, trace_settings):
             FAIL,
             BASE,
         ],
-        mapped=[src('df.write.json("@~/df_trace_out_json/", overwrite=True)')],
+        mapped=[FAIL],
     )
 
 
@@ -296,7 +312,7 @@ def test_write_parquet(session, trace_settings):
             FAIL,
             BASE,
         ],
-        mapped=[src('df.write.parquet("@~/df_trace_out_pq/", overwrite=True)')],
+        mapped=[FAIL],
     )
 
 
@@ -331,9 +347,7 @@ def test_write_options(session, trace_settings):
             FAIL,
             BASE,
         ],
-        mapped=[
-            src('df.write.options({"overwrite": True}).csv("@~/df_trace_out_opts/")')
-        ],
+        mapped=[FAIL],
     )
 
 
@@ -364,14 +378,18 @@ def test_exists_sql(session, trace_settings):
 
 
 def test_exists_temp_view_twice(session, trace_settings):
+    name = random_name("DF_TRACE_EXV")
+    d = base(session).select("ID")
+    d.create_temp_view(name)
     with pytest.raises(SnowparkSQLException) as ex:
-        name = random_name("DF_TRACE_EXV")
-        d = base(session).select("ID")
-        d.create_temp_view(name)
         d.create_temp_view(name)
     assert_debug_output(
         ex,
-        trace=[],
+        trace=[
+            src("d.create_temp_view(name)", nth=2),
+            src('base(session).select("ID")'),
+            BASE,
+        ],
         existing_object=(
             "DF_TRACE_EXV_[0-9A-F]{12}",
             src("d.create_temp_view(name)", nth=1),
