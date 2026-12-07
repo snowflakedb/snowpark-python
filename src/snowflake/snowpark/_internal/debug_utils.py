@@ -663,7 +663,8 @@ def get_python_source_from_sql_error(
         Error message with the affected Python lines numbers if found, otherwise an empty string.
     """
     sql_compilation_error_regex = re.compile(
-        r""".*SQL compilation error:\s*error line (\d+) at position (\d+).*""",
+        r"""[^'"\r\n]*?SQL compilation error:[ \t]*(?:\r?\n[ \t]*)?"""
+        r"""(?:[A-Za-z]+[ \t]+)*?error line (\d+) at position (\d+)(?=\s|$)""",
     )
     match = sql_compilation_error_regex.match(error_msg)
     if not match:

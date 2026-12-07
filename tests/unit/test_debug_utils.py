@@ -7,9 +7,12 @@ import os
 import re
 import tempfile
 import types
+from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
 import pytest
+
+import snowflake.snowpark.context as context
 
 from snowflake.snowpark._internal.analyzer.analyzer_utils import cte_statement
 from snowflake.snowpark._internal.analyzer.snowflake_plan import (
@@ -22,7 +25,10 @@ from snowflake.snowpark._internal.analyzer.snowflake_plan import (
 from snowflake.snowpark._internal import debug_utils
 from snowflake.snowpark.context import configure_development_features
 from snowflake.snowpark._internal.df_trace import SrcPosition, TraceNode
-from snowflake.snowpark._internal.utils import get_plan_from_pre_query_line_number
+from snowflake.snowpark._internal.utils import (
+    get_plan_from_pre_query_line_number,
+    is_ast_enabled,
+)
 from snowflake.snowpark._internal.debug_utils import (
     DataFrameTraceNode,
     QueryProfiler,
@@ -822,6 +828,234 @@ def _plan(trace_nodes, children=(), sql="SELECT 1", schema_query=None):
         schema_query=schema_query,
         _last_execution_queries=None,
     )
+
+
+@pytest.mark.parametrize(
+    "error_kind",
+    [
+        "error",
+        "syntax error",
+        "parse error",
+        pytest.param("xxxx error", id="synthetic-future-prefix"),
+        pytest.param("new multiword diagnostic error", id="synthetic-multiword-prefix"),
+    ],
+)
+@pytest.mark.parametrize("separator", [" ", "\n", "\r\n", "\t\r\n\t"])
+@pytest.mark.parametrize("position", [0, 8, 10])
+def test_sql_error_coordinates_map_source(error_kind, separator, position):
+    sql = "SELECT 1 +"
+    plan = _plan([_trace_node(42)], sql=sql)
+    message = (
+        f"001003 (42000): SQL compilation error:{separator}"
+        f"{error_kind} line 1 at position {position} unexpected '<EOF>'."
+    )
+    with mock.patch(
+        "snowflake.snowpark._internal.utils.get_plan_from_line_numbers",
+        return_value=plan,
+    ) as lookup:
+        assert get_python_source_from_sql_error(plan, message, sql) == (
+            "\nSQL compilation error corresponds to Python source at f.py: line 42.\n"
+        )
+    lookup.assert_called_once_with(plan, 0)
+
+
+@pytest.mark.parametrize("worker_thread", [False, True])
+@pytest.mark.parametrize("tracing", [False, True])
+@pytest.mark.parametrize(
+    "sql, detail, expected_code",
+    [
+        ("SELECT 1 +", "error line 1 at position 0\ninvalid argument types", "1304"),
+        ("SELECT 1 +", "syntax error line 1 at position 8 unexpected ')'.", "1304"),
+        ("SELECT 1 +", "syntax error line 1 at position 9 unexpected '<EOF>'.", "1304"),
+        ("SELECT 1 +", "syntax error line 1 at position 8 unexpected 'AS'.", "1301"),
+        # These five parse diagnostics were observed on server 10.43.102.
+        pytest.param(
+            "SELECT 'unterminated",
+            "parse error line 1 at position 20 near '<EOF>'.",
+            "1304",
+            id="observed-unterminated-string",
+        ),
+        pytest.param(
+            'SELECT "unterminated',
+            "parse error line 1 at position 20 near '<EOF>'.\n"
+            "syntax error line 1 at position 20 unexpected '<EOF>'.",
+            "1304",
+            id="observed-unterminated-identifier",
+        ),
+        pytest.param(
+            "SELECT 1 /* unterminated",
+            "parse error line 1 at position 24 near '<EOF>'.",
+            "1304",
+            id="observed-unterminated-comment",
+        ),
+        pytest.param(
+            "SELECT\n 'unterminated",
+            "parse error line 2 at position 13 near '<EOF>'.",
+            "1304",
+            id="observed-multiline-string",
+        ),
+        pytest.param(
+            "SELECT $$unterminated",
+            "parse error line 1 at position 21 near '<EOF>'.",
+            "1304",
+            id="observed-unterminated-dollar-string",
+        ),
+        pytest.param(
+            "SELECT 1 +",
+            "xxxx error line 1 at position 9 unexpected '<EOF>'.",
+            "1304",
+            id="synthetic-future-prefix",
+        ),
+        pytest.param(
+            "SELECT 1 +",
+            "new multiword diagnostic error line 1 at position 9 unexpected '<EOF>'.",
+            "1304",
+            id="synthetic-multiword-prefix",
+        ),
+    ],
+)
+def test_sql_coordinate_dispatch_preserves_exception(
+    line_less_session, tracing, sql, detail, expected_code, worker_thread
+):
+    from snowflake.connector.errors import ProgrammingError
+    from snowflake.snowpark._internal.analyzer import snowflake_plan
+    from snowflake.snowpark.exceptions import (
+        SnowparkSQLException,
+        SnowparkSQLUnexpectedAliasException,
+    )
+
+    session = line_less_session
+    original_ast = is_ast_enabled()
+    configure_development_features(enable_trace_sql_errors_to_dataframe=tracing)
+    plan = SnowflakePlan([Query(sql)], sql, session=session)
+    plan.df_trace_nodes = [_trace_node(42)]
+    original = ProgrammingError(
+        msg=f"SQL compilation error:\n{detail}",
+        errno=1003,
+        sqlstate="42000",
+        sfqid="syntax-query-id",
+    )
+    original.query = sql
+
+    @SnowflakePlan.Decorator.wrap_exception
+    def fail(plan):
+        raise original
+
+    with (
+        mock.patch.object(snowflake_plan, "get_line_less_error_context") as line_less,
+        pytest.raises(SnowparkSQLException) as exc,
+    ):
+        if worker_thread:
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                executor.submit(fail, plan).result(timeout=10)
+        else:
+            fail(plan)
+    line_less.assert_not_called()
+    assert is_ast_enabled() == original_ast
+    assert plan.queries[0].sql == sql
+    assert exc.value.query == sql
+    assert exc.value.error_code == expected_code
+    assert ("f.py: line 42" in (exc.value.debug_context or "")) == tracing
+    if expected_code == "1301":
+        assert isinstance(exc.value, SnowparkSQLUnexpectedAliasException)
+        assert "You can only define aliases for the root Columns" in exc.value.message
+    else:
+        assert exc.value.conn_error is original
+        assert exc.value.message == original.msg
+        assert exc.value.raw_message == original.raw_msg
+        assert exc.value.sfqid == original.sfqid
+        assert exc.value.sql_error_code == original.errno
+    session._conn._cursor._describe_internal.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "error_kind",
+    [
+        "error",
+        "syntax error",
+        "parse error",
+        pytest.param("future multiword error", id="synthetic-multiword-prefix"),
+    ],
+)
+@pytest.mark.parametrize("separator", [" ", "\n", "\r\n"])
+def test_sql_error_coordinates_use_first_diagnostic(error_kind, separator):
+    sql = "SELECT 1\nFROM t"
+    plan = _plan([_trace_node(42)], sql=sql)
+    # Synthetic conflicting coordinates distinguish the first diagnostic from
+    # quoted text on its line, a second diagnostic, and SQL in later details.
+    message = (
+        f"001003 (42000): SQL compilation error:{separator}"
+        f"{error_kind} line 2 at position 3 unexpected "
+        "'error line 9 at position 99'.\n"
+        "syntax error line 4 at position 40 unexpected '<EOF>'.\n"
+        'SELECT "error line 5 at position 50"'
+    )
+    with mock.patch.object(
+        debug_utils, "_resolve_error_line", wraps=debug_utils._resolve_error_line
+    ) as resolve, mock.patch(
+        "snowflake.snowpark._internal.utils.get_plan_from_line_numbers",
+        return_value=plan,
+    ) as lookup:
+        assert get_python_source_from_sql_error(plan, message, sql) == (
+            "\nSQL compilation error corresponds to Python source at f.py: line 42.\n"
+        )
+    resolve.assert_called_once_with(plan, 1, 3, sql)
+    lookup.assert_called_once_with(plan, 1)
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "error line 1 at position 0",
+        "SQL execution error: error line 1 at position 0",
+        "SQL compilation error: invalid identifier 'error line 1 at position 0'",
+        'SQL compilation error: invalid identifier "error line 1 at position 0"',
+        "SQL compilation error: invalid identifier\nerror line 1 at position 0",
+        "SQL compilation error:\ninvalid identifier\nerror line 1 at position 0",
+        "SQL compilation error:\r\ninvalid identifier\r\nerror line 1 at position 0",
+        "SQL compilation error:\n\nerror line 1 at position 0",
+        'SQL compilation error:\nSELECT "error line 1 at position 0"',
+        "SQL compilation error:\nSELECT 'error line 1 at position 0'",
+        "SQL compilation error: syntax\nerror line 1 at position 0",
+        "SQL compilation error: error line -1 at position 0",
+        "SQL compilation error: error line x at position 0",
+        "SQL compilation error: error line 1.5 at position 0",
+        "SQL compilation error: error line 1 at position -1",
+        "SQL compilation error: error line 1 at position x",
+        "SQL compilation error: error line 1 at position 1x",
+        "SQL compilation error: error line 1 at position 1.5",
+        "SQL compilation error: error line 1 at position",
+        "SQL compilation error: parse error line 1 at position nope\n"
+        "syntax error line 1 at position 0",
+        "SQL compilation error: invalid identifier "
+        "'SQL compilation error: error line 1 at position 0'",
+    ],
+)
+def test_sql_error_coordinates_reject_non_diagnostics(line_less_session, message):
+    from snowflake.connector.errors import ProgrammingError
+    from snowflake.snowpark.exceptions import SnowparkSQLException
+
+    sql = "SELECT 1"
+    plan = SnowflakePlan([Query(sql)], sql, session=line_less_session)
+    plan.df_trace_nodes = [_trace_node(42)]
+    original = ProgrammingError(msg=message, errno=1003)
+    original.query = sql
+
+    @SnowflakePlan.Decorator.wrap_exception
+    def fail(plan):
+        raise original
+
+    with mock.patch.object(
+        debug_utils, "_resolve_error_line", wraps=debug_utils._resolve_error_line
+    ) as resolve:
+        assert get_python_source_from_sql_error(plan, original.msg, sql) == ""
+        with pytest.raises(SnowparkSQLException) as exc:
+            fail(plan)
+    resolve.assert_not_called()
+    assert not exc.value.debug_context
+    assert exc.value.conn_error is original
+    assert exc.value.message == original.msg
+    line_less_session._conn._cursor._describe_internal.assert_not_called()
 
 
 def test_get_own_trace_nodes_leaves_out_child_nodes():
@@ -1661,9 +1895,35 @@ def test_line_less_error_describe_limit(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def reset_development_features():
-    yield
-    configure_development_features()
+def reset_development_features(monkeypatch):
+    for flag in (
+        "_debug_eager_schema_validation",
+        "_enable_dataframe_trace_on_error",
+        "_enable_trace_sql_errors_to_dataframe",
+    ):
+        monkeypatch.setattr(context, flag, False)
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("raises", [False, True])
+def test_development_feature_fixture_restores_globals(monkeypatch, enabled, raises):
+    flags = (
+        "_debug_eager_schema_validation",
+        "_enable_dataframe_trace_on_error",
+        "_enable_trace_sql_errors_to_dataframe",
+    )
+    for flag in flags:
+        monkeypatch.setattr(context, flag, enabled)
+    try:
+        with monkeypatch.context() as scoped:
+            reset_development_features.__wrapped__(scoped)
+            assert not any(getattr(context, flag) for flag in flags)
+            configure_development_features(enable_trace_sql_errors_to_dataframe=True)
+            if raises:
+                raise RuntimeError("test failure")
+    except RuntimeError:
+        assert raises
+    assert all(getattr(context, flag) == enabled for flag in flags)
 
 
 @pytest.fixture
@@ -1682,8 +1942,7 @@ def line_less_session(mock_server_connection):
         Session._get_result_attributes, session
     )
     configure_development_features(enable_trace_sql_errors_to_dataframe=True)
-    yield session
-    configure_development_features()
+    return session
 
 
 @pytest.mark.parametrize("child_fails", [False, True])
