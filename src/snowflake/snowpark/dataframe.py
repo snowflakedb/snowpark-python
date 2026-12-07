@@ -4434,7 +4434,7 @@ class DataFrame:
 
         Args:
 
-            func_name: The SQL function name.
+            func: The SQL function name.
             func_arguments: The positional arguments for the SQL function.
             func_named_arguments: The named arguments for the SQL function, if it accepts named arguments.
 
