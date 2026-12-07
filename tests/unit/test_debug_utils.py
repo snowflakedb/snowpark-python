@@ -851,7 +851,7 @@ def test_sql_error_coordinates_map_source(error_kind, separator, position):
         f"{error_kind} line 1 at position {position} unexpected '<EOF>'."
     )
     with mock.patch(
-        "snowflake.snowpark._internal.utils._get_plan_and_trace_nodes_from_line_numbers",
+        "snowflake.snowpark._internal.utils.get_plan_from_line_numbers",
         return_value=(plan, plan.df_trace_nodes),
     ) as lookup:
         assert get_python_source_from_sql_error(plan, message, sql) == (
@@ -994,7 +994,7 @@ def test_sql_error_coordinates_use_first_diagnostic(error_kind, separator):
     with mock.patch.object(
         debug_utils, "_resolve_error_line", wraps=debug_utils._resolve_error_line
     ) as resolve, mock.patch(
-        "snowflake.snowpark._internal.utils._get_plan_and_trace_nodes_from_line_numbers",
+        "snowflake.snowpark._internal.utils.get_plan_from_line_numbers",
         return_value=(plan, plan.df_trace_nodes),
     ) as lookup:
         assert get_python_source_from_sql_error(plan, message, sql) == (
