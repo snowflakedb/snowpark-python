@@ -82,7 +82,7 @@ def process_diff(diff_lines):
 stale = datetime.today() - timedelta(days=10)
 comment_limit = 50
 diff_limit = 450
-prs = get_all("https://github.com/snowflakedb/snowpark-python/pulls")
+prs = get_all("https://api.github.com/repos/snowflakedb/snowpark-python/pulls")
 
 # Flag PRS that are older than stale, or have more than comment_limit comments
 # or have a diff more than diff_limit lines
