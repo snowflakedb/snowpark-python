@@ -2,12 +2,25 @@
 # Copyright (c) 2012-2025 Snowflake Computing Inc. All rights reserved.
 #
 
+import math
+from decimal import Decimal
+
+import pytest
+
 from snowflake.snowpark.functions import (
     array_agg,
     col,
     when,
 )
+from snowflake.snowpark.mock._snowflake_data_type import ColumnEmulator, ColumnType
 from snowflake.snowpark.row import Row
+from snowflake.snowpark.types import (
+    DecimalType,
+    DoubleType,
+    LongType,
+    StructField,
+    StructType,
+)
 from tests.utils import Utils
 
 
@@ -121,3 +134,66 @@ def test_isin_after_join(session):
             Row("Charlie", 1, "Active"),
         ],
     )
+
+
+def test_mod_takes_sign_of_dividend_for_integers(session):
+    df = session.create_dataframe(
+        [[3, 2], [-3, 2], [-7, 3], [7, -3], [-6, 3], [None, 2]],
+        schema=StructType([StructField("a", LongType()), StructField("b", LongType())]),
+    )
+    result = [r[0] for r in df.select(col("a") % col("b")).collect()]
+    assert result[:5] == [1, -1, -1, 1, 0]
+    assert math.isnan(result[5])
+
+
+def test_mod_takes_sign_of_dividend_with_literal_operands(session):
+    df = session.create_dataframe([[5], [-5]], schema=["a"])
+    assert df.select(col("a") % -3, 7 % -col("a"), -7 % col("a")).collect() == [
+        Row(2, 2, -2),
+        Row(-2, 2, -2),
+    ]
+
+
+def test_mod_takes_sign_of_dividend_for_decimals(session):
+    df = session.create_dataframe(
+        [[Decimal("-4.5"), Decimal("1.2")], [Decimal("4.5"), Decimal("-1.2")]],
+        schema=StructType(
+            [StructField("a", DecimalType(2, 1)), StructField("b", DecimalType(2, 1))]
+        ),
+    )
+    assert df.select(col("a") % col("b")).collect() == [
+        Row(Decimal("-0.9")),
+        Row(Decimal("0.9")),
+    ]
+
+
+def test_mod_takes_sign_of_dividend_for_floats(session):
+    df = session.create_dataframe(
+        [[-3.5, 2.0], [3.5, -2.0], [-5.0, float("inf")], [float("nan"), 2.0]],
+        schema=StructType(
+            [StructField("a", DoubleType()), StructField("b", DoubleType())]
+        ),
+    )
+    result = [r[0] for r in df.select(col("a") % col("b")).collect()]
+    assert result[:3] == [-1.5, 1.5, -5.0]
+    assert math.isnan(result[3])
+
+
+def test_mod_with_same_sign_operands_is_unchanged(session):
+    df = session.create_dataframe([[7, 3], [0, 3], [-7, -3]], schema=["a", "b"])
+    assert df.select(col("a") % col("b")).collect() == [Row(1), Row(0), Row(-1)]
+
+
+@pytest.mark.parametrize(
+    "datatype,dividend,divisor,expected",
+    [
+        (LongType(), [-3, 7], [2, -3], [-1, 1]),
+        (DoubleType(), [-7.5, 7.5], [2.0, -2.0], [-1.5, 1.5]),
+    ],
+)
+def test_column_emulator_rmod_computes_other_mod_self(
+    datatype, dividend, divisor, expected
+):
+    left = ColumnEmulator(dividend, sf_type=ColumnType(datatype, False))
+    right = ColumnEmulator(divisor, sf_type=ColumnType(datatype, False))
+    assert list(right.__rmod__(left)) == expected
