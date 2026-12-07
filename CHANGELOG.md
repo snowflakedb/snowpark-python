@@ -77,6 +77,12 @@
 - Fixed a bug in `DataFrameReader.jdbc` where a read with many partitions failed with `This connection has been closed`.
 - Fixed a bug in `DataFrameReader.jdbc` where JDBC connections were not closed when ingestion failed or a stream was closed before exhaustion.
 
+### Snowpark Local Testing Updates
+
+#### Bug Fixes
+
+- Fixed a bug where expressions on `ShortType` columns raised `OverflowError` for values outside the 8-bit integer range, and arithmetic on `ShortType` and `ByteType` columns could wrap because operands were narrowed to 8-bit integers.
+
 ## 1.58.0 (2026-11-19)
 
 ### Snowpark Python API Updates
