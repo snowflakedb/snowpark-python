@@ -272,12 +272,41 @@ def _same_query(executed: str, sql: str) -> bool:
     return re.fullmatch(pattern, executed) is not None
 
 
+def _original_query_offset(executed: str, sql: str, offset: int) -> Optional[int]:
+    """Map a submitted offset back through placeholder expansion in stripped SQL.
+
+    Only unchanged text and replacement boundaries have exact source coordinates.
+    A position inside a replacement cannot be mapped character-for-character.
+    """
+    sql = sql.strip()
+    if executed == sql:
+        return offset
+    placeholders = list(_PLACEHOLDER.finditer(sql))
+    if not placeholders:
+        return None
+    pattern = r'([0-9A-Za-z_$."-]+)'.join(
+        re.escape(part) for part in _PLACEHOLDER.split(sql)
+    )
+    match = re.fullmatch(pattern, executed)
+    if match is None:
+        return None
+    adjustment = 0
+    for index, placeholder in enumerate(placeholders, 1):
+        start, end = match.span(index)
+        if offset <= start:
+            break
+        if offset < end:
+            return None
+        adjustment += placeholder.end() - placeholder.start() - (end - start)
+    return offset + adjustment
+
+
 def _resolve_error_line(
     top_plan: "SnowflakePlan",
     sql_line_number: int,
     position: int,
     executed_sql: Optional[str],
-) -> Optional[Tuple["SnowflakePlan", Optional[int]]]:
+) -> Optional[Tuple["SnowflakePlan", Optional[int], int]]:
     """Returns the plan whose line intervals describe the line of the executed sql that has the
     error, and the line number relative to the sql of that plan, or None if the line cannot be
     mapped reliably. The line number is None when the returned plan is the one responsible for
@@ -290,15 +319,34 @@ def _resolve_error_line(
     the last one (e.g. the statement of ``session.sql(<non-select>)``) is mapped through its own
     line intervals, and an error of a query whose parts are unknown is not mapped.
     """
+    coordinate_sql = (
+        executed_sql if executed_sql is not None else top_plan.queries[-1].sql
+    )
+    lines = coordinate_sql.strip().split("\n")
+    if not 0 <= sql_line_number < len(lines) or not 0 <= position <= len(
+        lines[sql_line_number]
+    ):
+        return None
     if executed_sql is None:
-        return top_plan, sql_line_number
+        return top_plan, sql_line_number, position
     # The sql is stripped before it is sent.
     executed = executed_sql.strip()
-    if _same_query(executed, top_plan.queries[-1].sql) or (
-        top_plan.schema_query is not None
-        and _same_query(executed, top_plan.schema_query)
+    executed_offset = sum(len(line) + 1 for line in lines[:sql_line_number]) + position
+    original_sql = top_plan.queries[-1].sql.strip()
+    original_offset = _original_query_offset(executed, original_sql, executed_offset)
+    if original_offset is not None:
+        return (
+            top_plan,
+            original_sql.count("\n", 0, original_offset),
+            original_offset - original_sql.rfind("\n", 0, original_offset) - 1,
+        )
+    if _same_query(executed, original_sql):
+        # The error is inside substituted text, not an original SQL character.
+        return None
+    if top_plan.schema_query is not None and _same_query(
+        executed, top_plan.schema_query
     ):
-        return top_plan, sql_line_number
+        return top_plan, sql_line_number, position
 
     compiled = top_plan._last_execution_queries or {}
     compiled_query = None
@@ -327,18 +375,24 @@ def _resolve_error_line(
         owner = get_plan_from_pre_query_line_number(
             top_plan, compiled_query, sql_line_number
         )
-        return None if owner is None else (owner, None)
+        return None if owner is None else (owner, None, position)
 
-    # The lines of the compiled sql: filling in query ids does not change the line breaks.
-    lines = compiled_sql.strip().split("\n")
-    if sql_line_number >= len(lines):
+    original_offset = _original_query_offset(executed, compiled_sql, executed_offset)
+    if original_offset is None:
         return None
     leading = len(compiled_sql) - len(compiled_sql.lstrip())
-    offset = leading + sum(len(line) + 1 for line in lines[:sql_line_number]) + position
+    offset = leading + original_offset
     for segment in segments:
         if segment.start <= offset < segment.end:
             local_line = compiled_sql.count("\n", segment.start, offset)
-            return segment.plan, local_line
+            line_start = compiled_sql.rfind("\n", segment.start, offset) + 1
+            local_position = offset - max(segment.start, line_start)
+            segment_sql = compiled_sql[segment.start : segment.end]
+            leading_text = segment_sql[: len(segment_sql) - len(segment_sql.lstrip())]
+            local_line -= leading_text.count("\n")
+            if local_line == 0:
+                local_position -= len(leading_text.rsplit("\n", 1)[-1])
+            return segment.plan, local_line, local_position
     return None
 
 
@@ -662,11 +716,11 @@ def get_python_source_from_sql_error(
     Returns:
         Error message with the affected Python lines numbers if found, otherwise an empty string.
     """
-    sql_compilation_error_regex = re.compile(
-        r""".*SQL compilation error:\s*error line (\d+) at position (\d+).*""",
+    match = re.search(
+        r"SQL compilation error:\s*(?:syntax )?error line (\d+) at position (\d+)\b",
+        error_msg,
     )
-    match = sql_compilation_error_regex.match(error_msg)
-    if not match:
+    if match is None or int(match.group(1)) < 1:
         return ""
 
     sql_line_number = int(match.group(1)) - 1
@@ -675,7 +729,7 @@ def get_python_source_from_sql_error(
     )
     if resolved is None:
         return ""
-    plan_root, line_number = resolved
+    plan_root, line_number, local_position = resolved
     # The line intervals describe the sql of the plan. A line of another query of the plan
     # (its schema query) only identifies the plan, so all of its operations are reported.
     own_only = executed_sql is not None and (
@@ -684,26 +738,41 @@ def get_python_source_from_sql_error(
     )
 
     from snowflake.snowpark._internal.utils import (
-        get_plan_from_line_numbers,
+        _get_plan_from_sql_coordinates,
     )
 
-    plan = (
-        plan_root
-        if line_number is None
-        else get_plan_from_line_numbers(plan_root, line_number)
-    )
+    if line_number is None or (executed_sql is not None and not own_only):
+        # A different schema query has no offsets in the executable query.
+        plan = plan_root
+        owner_line, owner_position = None, local_position
+    else:
+        # Submission strips outer whitespace; interval offsets refer to the
+        # original SQL, including its leading spaces and newlines.
+        root_sql = plan_root.queries[-1].sql
+        leading_text = root_sql[: len(root_sql) - len(root_sql.lstrip())]
+        root_line = line_number + leading_text.count("\n")
+        root_position = local_position
+        if line_number == 0:
+            root_position += len(leading_text.rsplit("\n", 1)[-1])
+        plan, owner_line, owner_position = _get_plan_from_sql_coordinates(
+            plan_root, root_line, root_position
+        )
     # An error in a SELECT statement that flattens several operations is mapped to the one
     # that wrote the part of the statement with the error, found from the executed line.
-    if own_only and executed_sql is not None:
-        executed_lines = executed_sql.strip().split("\n")
-        if sql_line_number < len(executed_lines):
+    if own_only and executed_sql is not None and owner_position is not None:
+        owner_sql = plan.queries[-1].sql
+        leading_text = owner_sql[: len(owner_sql) - len(owner_sql.lstrip())]
+        if owner_line is not None:
+            owner_line -= leading_text.count("\n")
+            if owner_line == 0:
+                owner_position -= len(leading_text.rsplit("\n", 1)[-1])
+        owner_lines = owner_sql.strip().split("\n")
+        if owner_line is not None and 0 <= owner_line < len(owner_lines):
             clause_node = _get_clause_trace_node(
                 plan,
-                int(match.group(2)),
-                executed_lines[sql_line_number],
-                sql_line_number
-                if _same_query(executed_sql.strip(), plan.queries[-1].sql)
-                else None,
+                owner_position,
+                owner_lines[owner_line],
+                owner_line,
             )
             if clause_node is not None:
                 location = _format_source_location(clause_node.src)
@@ -882,9 +951,10 @@ def get_missing_object_context(top_plan: "SnowflakePlan", error_msg: str) -> str
 
     """
     sql_compilation_error_regex = re.compile(
-        r""".*SQL compilation error:\s*Object '([^']+)' does not exist or not authorized.*""",
+        r"""SQL compilation error:\s*Object '(.+)' does not exist or not authorized(?:\.|$)""",
+        re.DOTALL,
     )
-    match = sql_compilation_error_regex.match(error_msg)
+    match = sql_compilation_error_regex.search(error_msg)
     if not match:
         return ""
 
@@ -922,9 +992,10 @@ def get_existing_object_context(top_plan: "SnowflakePlan", error_msg: str) -> st
         otherwise an empty string.
     """
     sql_compilation_error_regex = re.compile(
-        r""".*SQL compilation error:\s*Object '([^']+)' already exists.*""",
+        r"""SQL compilation error:\s*Object '(.+)' already exists(?:\.|$)""",
+        re.DOTALL,
     )
-    match = sql_compilation_error_regex.match(error_msg)
+    match = sql_compilation_error_regex.search(error_msg)
     if not match:
         return ""
 

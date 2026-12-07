@@ -70,6 +70,218 @@ def setup(request, session, monkeypatch):
         set_ast_state(AstFlagSource.TEST, original)
 
 
+@pytest.mark.parametrize("simplifier", [False, True])
+@pytest.mark.parametrize("cte", [False, True])
+@pytest.mark.parametrize("emit_ast", [False, True])
+def test_trace_markers_preserve_submitted_sql(
+    session, multiline, simplifier, cte, emit_ast
+):
+    old_simplifier, old_cte = (
+        session.sql_simplifier_enabled,
+        session._cte_optimization_enabled,
+    )
+    old_ast = is_ast_enabled()
+    old_tracing = context._enable_trace_sql_errors_to_dataframe
+    try:
+        session.sql_simplifier_enabled = simplifier
+        session._cte_optimization_enabled = cte
+        set_ast_state(AstFlagSource.TEST, emit_ast)
+        statements, results = [], []
+        for tracing in (False, True):
+            context.configure_development_features(
+                enable_trace_sql_errors_to_dataframe=tracing
+            )
+            df = (
+                session.sql("SELECT 1 AS A, 'a\n\n-- ordinary comment\nb' AS B")
+                .filter(col("A") > 0)
+                .select("A", "B")
+                .sort("A")
+            )
+            with session.query_history(include_error=True) as history:
+                results.append(df.collect())
+            statements.append(
+                [query.sql_text for query in history.queries if not query.is_describe]
+            )
+        assert statements[0] == statements[1]
+        assert results[0] == results[1] == [Row(A=1, B="a\n\n-- ordinary comment\nb")]
+    finally:
+        context.configure_development_features(
+            enable_trace_sql_errors_to_dataframe=old_tracing
+        )
+        session.sql_simplifier_enabled, session._cte_optimization_enabled = (
+            old_simplifier,
+            old_cte,
+        )
+        set_ast_state(AstFlagSource.TEST, old_ast)
+
+
+@pytest.mark.parametrize("simplifier", [False, True])
+@pytest.mark.parametrize("cte", [False, True])
+@pytest.mark.parametrize("emit_ast", [False, True])
+@pytest.mark.parametrize("identifier", ["A$$B", "A$$"])
+def test_dollar_identifier_marker_cleanup(
+    session, multiline, simplifier, cte, emit_ast, identifier
+):
+    old_simplifier, old_cte = (
+        session.sql_simplifier_enabled,
+        session._cte_optimization_enabled,
+    )
+    old_ast = is_ast_enabled()
+    old_tracing = context._enable_trace_sql_errors_to_dataframe
+    try:
+        session.sql_simplifier_enabled, session._cte_optimization_enabled = (
+            simplifier,
+            cte,
+        )
+        set_ast_state(AstFlagSource.TEST, emit_ast)
+        statements, results = [], []
+        for tracing in (False, True):
+            context.configure_development_features(
+                enable_trace_sql_errors_to_dataframe=tracing
+            )
+            source = session.sql(f"SELECT 1 AS {identifier}")
+            with session.query_history(include_error=True) as history:
+                results.append(source.filter(col(identifier) > 0).collect())
+            statements.append(
+                [query.sql_text for query in history.queries if not query.is_describe]
+            )
+        assert statements[0] == statements[1]
+        assert results[0] == results[1] == [Row(1)]
+        broken = source.filter(sql_expr("TO_DATE(1,2,3,4) IS NULL"))
+        line = Utils.get_current_line_number_sys() - 1
+        with session.query_history(include_error=True) as history:
+            with pytest.raises(SnowparkSQLException) as ex:
+                broken.collect()
+        assert not re.search(r"\n-- [0-9a-f-]{36}\n", ex.value.query)
+        assert any(
+            query.query_id == ex.value.sfqid and query.sql_text == ex.value.query
+            for query in history.queries
+        )
+        assert _mapped_lines(ex) == [line]
+    finally:
+        context.configure_development_features(
+            enable_trace_sql_errors_to_dataframe=old_tracing
+        )
+        session.sql_simplifier_enabled, session._cte_optimization_enabled = (
+            old_simplifier,
+            old_cte,
+        )
+        set_ast_state(AstFlagSource.TEST, old_ast)
+
+
+@pytest.mark.parametrize("simplifier", [False, True])
+@pytest.mark.parametrize("cte", [False, True])
+@pytest.mark.parametrize("emit_ast", [False, True])
+def test_result_scan_placeholder_source_coordinates(
+    session, multiline, simplifier, cte, emit_ast
+):
+    old_simplifier, old_cte = (
+        session.sql_simplifier_enabled,
+        session._cte_optimization_enabled,
+    )
+    old_ast = is_ast_enabled()
+    try:
+        session.sql_simplifier_enabled, session._cte_optimization_enabled = (
+            simplifier,
+            cte,
+        )
+        set_ast_state(AstFlagSource.TEST, emit_ast)
+        source = session.sql("SHOW PARAMETERS LIKE 'TIMEZONE' IN SESSION")
+        broken = source.filter(sql_expr("x"))
+        line = Utils.get_current_line_number_sys() - 1
+        with session.query_history(include_error=True) as history:
+            with pytest.raises(SnowparkSQLException) as ex:
+                broken.collect()
+        assert "RESULT_SCAN" in ex.value.query
+        assert "query_id_place_holder_" not in ex.value.query
+        assert any(
+            query.query_id == ex.value.sfqid and query.sql_text == ex.value.query
+            for query in history.queries
+        )
+        assert _mapped_lines(ex) == [line]
+    finally:
+        session.sql_simplifier_enabled, session._cte_optimization_enabled = (
+            old_simplifier,
+            old_cte,
+        )
+        set_ast_state(AstFlagSource.TEST, old_ast)
+
+
+@pytest.mark.parametrize("attempt", range(3))
+def test_trace_marker_cleanup_after_concurrent_disable(session, attempt):
+    import threading
+
+    ready, resume = threading.Event(), threading.Event()
+    result = {}
+    old_simplifier = session.sql_simplifier_enabled
+    old_tracing = context._enable_trace_sql_errors_to_dataframe
+    session.sql_simplifier_enabled = False
+    context.configure_development_features(enable_trace_sql_errors_to_dataframe=True)
+
+    def trace(frame, event, arg):
+        if event == "call" and frame.f_code.co_name == "set_last_query_line_intervals":
+            plan = frame.f_locals.get("self")
+            if plan and re.search(r"\n-- [0-9a-f-]{36}\n", plan.queries[-1].sql):
+                result["marked"] = plan.queries[-1].sql
+                ready.set()
+                assert resume.wait(10)
+        return trace
+
+    def build():
+        sys.settrace(trace)
+        try:
+            result["df"] = session.range(1).filter(col("id") >= 0)
+        except BaseException as error:
+            result["error"] = error
+        finally:
+            sys.settrace(None)
+
+    worker = threading.Thread(target=build)
+    worker.start()
+    try:
+        assert ready.wait(10)
+        context.configure_development_features(
+            enable_trace_sql_errors_to_dataframe=False
+        )
+        resume.set()
+        worker.join(10)
+        assert not worker.is_alive()
+        assert "error" not in result
+        with session.query_history() as history:
+            assert result["df"].collect() == [Row(ID=0)]
+        assert history.queries
+        assert all(
+            not re.search(r"\n-- [0-9a-f-]{36}\n", query.sql_text)
+            for query in history.queries
+        )
+        assert all(
+            not re.search(r"\n-- [0-9a-f-]{36}\n", sql)
+            for sql in result["df"].queries["queries"]
+        )
+    finally:
+        resume.set()
+        worker.join(10)
+        session.sql_simplifier_enabled = old_simplifier
+        context.configure_development_features(
+            enable_trace_sql_errors_to_dataframe=old_tracing
+        )
+
+
+def test_missing_object_with_apostrophe(session):
+    name = '"' + Utils.random_table_name() + "'B\""
+    df = session.table(name)
+    line = Utils.get_current_line_number_sys() - 1
+    with session.query_history(include_error=True) as history:
+        with pytest.raises(SnowparkSQLException) as ex:
+            df.collect()
+    assert ex.value.sfqid
+    assert any(
+        query.query_id == ex.value.sfqid and query.sql_text == ex.value.query
+        for query in history.queries
+    )
+    assert _mapped_lines(ex) == [line]
+
+
 def test_python_source_location_in_sql_error(session):
     df = session.create_dataframe([[1, 2], [3, 4]], schema=["a", "b"])
     df1 = df.select(col("a").alias("x"), col("b").alias("y"))
