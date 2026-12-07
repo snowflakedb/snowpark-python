@@ -1588,14 +1588,11 @@ class DataFrameReader:
             DataFrame to a table first.
 
         Note:
-            To read more documents at the same time, raise the warehouse's
-            ``MAX_CONCURRENCY_LEVEL`` (the default is 8). A read with a ``schema`` sends
-            each AI call from a stored procedure as its own query, so that setting caps how
-            many run at once and the rest wait in the warehouse's queue. A larger
-            warehouse does not help these calls on its own: the model runs remotely, and
-            the warehouse only issues the calls and waits for them. A higher level can
-            reduce the compute each statement gets, so consider a dedicated warehouse for
-            document reads.
+            We recommend raising the warehouse's ``MAX_CONCURRENCY_LEVEL`` so that more
+            document reads run at the same time. Each file extraction results in a single
+            call, and a higher concurrency level lets more of those calls run in parallel.
+            Increasing the warehouse size doesn't help throughput, since the model runs
+            remotely and the warehouse only issues calls and waits for them.
 
         Note:
             With a ``schema``, the supported file types are ``.txt``, ``.md``, ``.pdf``,

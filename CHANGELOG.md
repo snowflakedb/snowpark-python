@@ -11,7 +11,7 @@
 #### Improvements
 
 - Removed the experimental `Session.debug` API.
-- The `DataFrameReader.documents()` (Private Preview) docstring now explains how to read more documents at the same time: raise the warehouse's `MAX_CONCURRENCY_LEVEL`, since a read with a schema sends each AI call as its own query.
+- The `DataFrameReader.documents()` (Private Preview) docstring now recommends raising the warehouse's `MAX_CONCURRENCY_LEVEL` to read more documents at the same time, since a larger warehouse does not help throughput.
 - Improved the `DataFrameReader.documents()` (Private Preview) docstring: it now describes what the reader does for you, how stage paths are matched, the type of each output column, and has a call-transcript schema example.
 
 #### Bug Fixes
