@@ -1,6 +1,7 @@
 #
 # Copyright (c) 2012-2025 Snowflake Computing Inc. All rights reserved.
 #
+import math
 from typing import Any, Dict, Iterable, NamedTuple, Optional, Union
 
 from snowflake.snowpark.mock._options import (
@@ -233,6 +234,11 @@ def to_truncated_remainder(dividend, divisor, floor_remainder):
     """Snowflake's MOD takes the sign of the dividend; pandas' takes the sign of the divisor."""
     positions, values = [], []
     for idx, (a, b, r) in enumerate(zip(dividend, divisor, floor_remainder)):
+        if isinstance(b, float) and math.isinf(b):
+            # Snowflake returns NaN for an infinite divisor; IEEE remainder returns the dividend
+            positions.append(idx)
+            values.append(float("nan"))
+            continue
         if pd.isna(r) or r == 0 or (r < 0) == (a < 0):
             continue
         magnitude = abs(a) % abs(b)

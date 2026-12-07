@@ -169,14 +169,26 @@ def test_mod_takes_sign_of_dividend_for_decimals(session):
 
 def test_mod_takes_sign_of_dividend_for_floats(session):
     df = session.create_dataframe(
-        [[-3.5, 2.0], [3.5, -2.0], [-5.0, float("inf")], [float("nan"), 2.0]],
+        [[-3.5, 2.0], [3.5, -2.0], [float("nan"), 2.0]],
         schema=StructType(
             [StructField("a", DoubleType()), StructField("b", DoubleType())]
         ),
     )
     result = [r[0] for r in df.select(col("a") % col("b")).collect()]
-    assert result[:3] == [-1.5, 1.5, -5.0]
-    assert math.isnan(result[3])
+    assert result[:2] == [-1.5, 1.5]
+    assert math.isnan(result[2])
+
+
+def test_mod_by_infinite_divisor_is_nan(session):
+    inf = float("inf")
+    df = session.create_dataframe(
+        [[-5.0, inf], [5.0, inf], [5.0, -inf], [0.0, inf], [inf, 2.0]],
+        schema=StructType(
+            [StructField("a", DoubleType()), StructField("b", DoubleType())]
+        ),
+    )
+    result = [r[0] for r in df.select(col("a") % col("b")).collect()]
+    assert all(math.isnan(v) for v in result)
 
 
 def test_mod_with_same_sign_operands_is_unchanged(session):
