@@ -26,6 +26,7 @@
 
 #### Bug Fixes
 
+- Fixed a bug where `lag` and `lead` raised `ValueError` when the window was partitioned by more than one column, and where window functions over a `rows_between` frame returned wrong results with multiple partition columns.
 - Fixed a bug where `SnowflakeFile` raised `AttributeError` on cleanup after its constructor failed, and accepted unsupported modes.
 
 ## 1.59.0 (2026-11-30)
