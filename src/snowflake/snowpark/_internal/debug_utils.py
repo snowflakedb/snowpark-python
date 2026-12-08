@@ -198,7 +198,9 @@ def _format_source_location(src: Optional[SrcPosition]) -> str:
 
 
 def _get_own_trace_nodes(
-    plan: "SnowflakePlan", strict: bool = False
+    plan: "SnowflakePlan",
+    strict: bool = False,
+    trace_nodes: Optional[List[TraceNode]] = None,
 ) -> List[TraceNode]:
     """
     Return the trace nodes of the DataFrame operations that produced this plan's
@@ -214,7 +216,8 @@ def _get_own_trace_nodes(
     """
     from snowflake.snowpark._internal.analyzer.select_statement import SelectSQL
 
-    trace_nodes = plan.df_trace_nodes or []
+    if trace_nodes is None:
+        trace_nodes = plan.df_trace_nodes or []
     inherited_ids = set()
     for child in plan.children_plan_nodes:
         if isinstance(child, SelectSQL):
@@ -226,7 +229,9 @@ def _get_own_trace_nodes(
 
 
 def _extract_source_locations_from_plan(
-    plan: "SnowflakePlan", own_only: bool = False
+    plan: "SnowflakePlan",
+    own_only: bool = False,
+    trace_nodes: Optional[List[TraceNode]] = None,
 ) -> List[str]:
     """
     Extract source locations from the trace nodes of a SnowflakePlan.
@@ -235,6 +240,7 @@ def _extract_source_locations_from_plan(
         plan: The SnowflakePlan object to extract source locations from
         own_only: Only use the trace nodes of the operations that produced the plan's
             own SQL text (see ``_get_own_trace_nodes``).
+        trace_nodes: Effective trace nodes from a line lookup, if different from the plan's.
 
     Returns:
         List of unique source location strings (e.g., "file.py: line 42")
@@ -242,13 +248,15 @@ def _extract_source_locations_from_plan(
     source_locations = []
     found_locations = set()
 
-    if plan.df_trace_nodes is not None:
-        trace_nodes = _get_own_trace_nodes(plan) if own_only else plan.df_trace_nodes
-        for trace_node in trace_nodes:
-            location = _format_source_location(trace_node.src)
-            if location and location not in found_locations:
-                found_locations.add(location)
-                source_locations.append(location)
+    if trace_nodes is None:
+        trace_nodes = plan.df_trace_nodes or []
+    if own_only:
+        trace_nodes = _get_own_trace_nodes(plan, trace_nodes=trace_nodes)
+    for trace_node in trace_nodes:
+        location = _format_source_location(trace_node.src)
+        if location and location not in found_locations:
+            found_locations.add(location)
+            source_locations.append(location)
 
     return source_locations
 
@@ -277,11 +285,11 @@ def _resolve_error_line(
     sql_line_number: int,
     position: int,
     executed_sql: Optional[str],
-) -> Optional[Tuple["SnowflakePlan", Optional[int]]]:
+) -> Optional[Tuple["SnowflakePlan", Optional[int], Optional[List[TraceNode]]]]:
     """Returns the plan whose line intervals describe the line of the executed sql that has the
-    error, and the line number relative to the sql of that plan, or None if the line cannot be
-    mapped reliably. The line number is None when the returned plan is the one responsible for
-    the line.
+    error, the line number relative to the sql of that plan, and its effective trace nodes,
+    or None if the line cannot be mapped reliably. The line number is None when the returned
+    plan is the one responsible for the line.
 
     The line intervals of ``top_plan`` describe the sql it generated itself. When the executed sql
     is different, because the plan compiler rewrote it (a WITH clause for CTE optimization, or the
@@ -291,14 +299,14 @@ def _resolve_error_line(
     line intervals, and an error of a query whose parts are unknown is not mapped.
     """
     if executed_sql is None:
-        return top_plan, sql_line_number
+        return top_plan, sql_line_number, top_plan.df_trace_nodes
     # The sql is stripped before it is sent.
     executed = executed_sql.strip()
     if _same_query(executed, top_plan.queries[-1].sql) or (
         top_plan.schema_query is not None
         and _same_query(executed, top_plan.schema_query)
     ):
-        return top_plan, sql_line_number
+        return top_plan, sql_line_number, top_plan.df_trace_nodes
 
     compiled = top_plan._last_execution_queries or {}
     compiled_query = None
@@ -327,7 +335,7 @@ def _resolve_error_line(
         owner = get_plan_from_pre_query_line_number(
             top_plan, compiled_query, sql_line_number
         )
-        return None if owner is None else (owner, None)
+        return None if owner is None else (owner[0], None, owner[1])
 
     # The lines of the compiled sql: filling in query ids does not change the line breaks.
     lines = compiled_sql.strip().split("\n")
@@ -338,7 +346,7 @@ def _resolve_error_line(
     for segment in segments:
         if segment.start <= offset < segment.end:
             local_line = compiled_sql.count("\n", segment.start, offset)
-            return segment.plan, local_line
+            return segment.plan, local_line, segment.plan.df_trace_nodes
     return None
 
 
@@ -676,7 +684,7 @@ def get_python_source_from_sql_error(
     )
     if resolved is None:
         return ""
-    plan_root, line_number = resolved
+    plan_root, line_number, trace_nodes = resolved
     # The line intervals describe the sql of the plan. A line of another query of the plan
     # (its schema query) only identifies the plan, so all of its operations are reported.
     own_only = executed_sql is not None and (
@@ -688,11 +696,10 @@ def get_python_source_from_sql_error(
         get_plan_from_line_numbers,
     )
 
-    plan = (
-        plan_root
-        if line_number is None
-        else get_plan_from_line_numbers(plan_root, line_number)
-    )
+    if line_number is None:
+        plan = plan_root
+    else:
+        plan, trace_nodes = get_plan_from_line_numbers(plan_root, line_number)
     # An error in a SELECT statement that flattens several operations is mapped to the one
     # that wrote the part of the statement with the error, found from the executed line.
     if own_only and executed_sql is not None:
@@ -710,9 +717,13 @@ def get_python_source_from_sql_error(
                 location = _format_source_location(clause_node.src)
                 # Lifted clauses can belong to an inherited operation. Its provenance
                 # must still identify an operation present in this plan's trace nodes.
-                if location and location in _extract_source_locations_from_plan(plan):
+                if location and location in _extract_source_locations_from_plan(
+                    plan, trace_nodes=trace_nodes
+                ):
                     return f"\nSQL compilation error corresponds to Python source at {location}.\n"
-    source_locations = _extract_source_locations_from_plan(plan, own_only=own_only)
+    source_locations = _extract_source_locations_from_plan(
+        plan, own_only=own_only, trace_nodes=trace_nodes
+    )
 
     if source_locations:
         if len(source_locations) == 1:
