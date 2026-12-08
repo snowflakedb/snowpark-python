@@ -655,8 +655,6 @@ class UDTFRegistration:
                 The default is ``False``. ``if_not_exists`` and ``replace`` are mutually exclusive
                 and a ``ValueError`` is raised when both are set. If it is ``True`` and a UDTF with
                 the same signature exists, the UDTF creation is skipped.
-            session: Use this session to register the UDTF. If it's not specified, the session that you created before calling this function will be used.
-                You need to specify this parameter if you have created multiple sessions before calling this method.
             parallel: The number of threads to use for uploading UDTF files with the
                 `PUT <https://docs.snowflake.com/en/sql-reference/sql/put.html#put>`_
                 command. The default value is 4 and supported values are from 1 to 99.
@@ -838,8 +836,6 @@ class UDTFRegistration:
                 The default is ``False``. ``if_not_exists`` and ``replace`` are mutually exclusive
                 and a ``ValueError`` is raised when both are set. If it is ``True`` and a UDTF with
                 the same signature exists, the UDTF creation is skipped.
-            session: Use this session to register the UDTF. If it's not specified, the session that you created before calling this function will be used.
-                You need to specify this parameter if you have created multiple sessions before calling this method.
             parallel: The number of threads to use for uploading UDTF files with the
                 `PUT <https://docs.snowflake.com/en/sql-reference/sql/put.html#put>`_
                 command. The default value is 4 and supported values are from 1 to 99.

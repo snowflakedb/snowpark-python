@@ -2295,7 +2295,7 @@ def mock_concat_ws(*columns: ColumnEmulator) -> ColumnEmulator:
     if len(columns) < 2:
         SnowparkLocalTestingException.raise_from_error(
             ValueError(
-                "concat_ws expects a seperator column and one or more value column(s) to be passed in."
+                "concat_ws expects a separator column and one or more value column(s) to be passed in."
             )
         )
     pdf = pandas.concat(columns, axis=1)

@@ -11,6 +11,7 @@
 #### Improvements
 
 - Removed the experimental `Session.debug` API.
+- The `DataFrameReader.documents()` (Private Preview) docstring now recommends raising the warehouse's `MAX_CONCURRENCY_LEVEL` to read more documents at the same time, since a larger warehouse does not help throughput.
 - Improved the `DataFrameReader.documents()` (Private Preview) docstring: it now describes what the reader does for you, how stage paths are matched, the type of each output column, and has a call-transcript schema example.
 
 #### Bug Fixes
@@ -27,7 +28,9 @@
 
 #### Bug Fixes
 
+- Fixed a bug where `lag` and `lead` raised `ValueError` when the window was partitioned by more than one column, and where window functions over a `rows_between` frame returned wrong results with multiple partition columns.
 - Fixed a bug where `SnowflakeFile` raised `AttributeError` on cleanup after its constructor failed, and accepted unsupported modes.
+- Fixed a bug where the `%` operator returned the floor modulo instead of Snowflake's truncated remainder for negative operands.
 
 ## 1.59.0 (2026-11-30)
 

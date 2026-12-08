@@ -3708,6 +3708,10 @@ class Session:
                 I.e. identifiers will be coerced to uppercase by Snowflake.  (Default value = True)
             auto_create_table: When true, will automatically create a table with corresponding columns for each column in
                 the passed in DataFrame. The table will not be created if it already exists
+            overwrite: Default value is ``False`` and the pyarrow Table data is appended to the existing table. If set to ``True`` and if auto_create_table is also set to ``True``,
+                then it drops the table. If set to ``True`` and if auto_create_table is set to ``False``,
+                then it truncates the table. Note that in both cases (when overwrite is set to ``True``) it will replace the existing
+                contents of the table with that of the passed in pyarrow Table.
             table_type: The table type of to-be-created table. The supported table types include ``temp``/``temporary``
                 and ``transient``. Empty means permanent table as per SQL convention.
             use_logical_type: Boolean that specifies whether to use Parquet logical types. With this file format option,
