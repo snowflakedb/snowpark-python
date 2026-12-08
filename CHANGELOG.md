@@ -1,6 +1,6 @@
 # Release History
 
-## 1.60.0 (2026-12-07)
+## 1.60.0 (2026-12-09)
 
 ### Snowpark Python API Updates
 
