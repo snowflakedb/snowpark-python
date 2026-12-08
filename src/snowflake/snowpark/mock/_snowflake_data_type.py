@@ -1,6 +1,7 @@
 #
 # Copyright (c) 2012-2025 Snowflake Computing Inc. All rights reserved.
 #
+import math
 from typing import Any, Dict, Iterable, NamedTuple, Optional, Union
 
 from snowflake.snowpark.mock._options import (
@@ -227,6 +228,28 @@ def replace_pd_na_with_nan(res_col):
     )
     restored._sf_type = res_col._sf_type
     return restored
+
+
+def to_truncated_remainder(dividend, divisor, floor_remainder):
+    """Snowflake's MOD takes the sign of the dividend; pandas' takes the sign of the divisor."""
+    positions, values = [], []
+    for idx, (a, b, r) in enumerate(zip(dividend, divisor, floor_remainder)):
+        if isinstance(b, float) and math.isinf(b):
+            # Snowflake returns NaN for an infinite divisor; IEEE remainder returns the dividend
+            positions.append(idx)
+            values.append(float("nan"))
+            continue
+        if pd.isna(r) or r == 0 or (r < 0) == (a < 0):
+            continue
+        magnitude = abs(a) % abs(b)
+        if hasattr(magnitude, "item"):
+            # numpy scalar -> python scalar, so object columns keep python ints/floats
+            magnitude = magnitude.item()
+        positions.append(idx)
+        values.append(-magnitude if a < 0 else magnitude)
+    if positions:
+        floor_remainder.iloc[positions] = values
+    return floor_remainder
 
 
 def infer_column_type_from_python_object(obj: Any) -> ColumnType:
@@ -732,13 +755,15 @@ class ColumnEmulator(PandasSeriesType):
 
     def __mod__(self, other):
         other = broadcast_value(other, len(self))
-        result = replace_pd_na_with_nan(super().__mod__(other))
+        result = to_truncated_remainder(self, other, super().__mod__(other))
+        result = replace_pd_na_with_nan(result)
         result.sf_type = calculate_type(self.sf_type, other.sf_type, op="%")
         return result
 
     def __rmod__(self, other):
         other = broadcast_value(other, len(self))
-        result = replace_pd_na_with_nan(super().__mod__(other))
+        result = to_truncated_remainder(other, self, super().__rmod__(other))
+        result = replace_pd_na_with_nan(result)
         result.sf_type = calculate_type(other.sf_type, self.sf_type, op="%")
         return result
 
