@@ -1588,6 +1588,19 @@ class DataFrameReader:
             DataFrame to a table first.
 
         Note:
+            We recommend raising the warehouse's ``MAX_CONCURRENCY_LEVEL`` so that more
+            document reads run at the same time. Each file extraction results in one or
+            more calls, and a higher concurrency level lets more of those calls run in
+            parallel.
+            Increasing the warehouse size doesn't help throughput, since the model runs
+            remotely and the warehouse only issues calls and waits for them. The default
+            is 8; see `MAX_CONCURRENCY_LEVEL
+            <https://docs.snowflake.com/en/sql-reference/parameters#max_concurrency_level>`_.
+            To raise it, run this with a role that can modify the warehouse::
+
+                session.sql("ALTER WAREHOUSE my_wh SET MAX_CONCURRENCY_LEVEL = 32").collect()
+
+        Note:
             With a ``schema``, the supported file types are ``.txt``, ``.md``, ``.pdf``,
             ``.doc``, ``.docx``, ``.xls``, ``.xlsx``, ``.csv`` and ``.xhtml``, and the
             images ``.jpg``, ``.jpeg``, ``.png``, ``.gif``, ``.webp``, ``.heic`` and
