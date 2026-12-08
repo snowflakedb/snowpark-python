@@ -1,6 +1,6 @@
 # Release History
 
-## 1.60.0 (TBD)
+## 1.60.0 (2026-12-07)
 
 ### Snowpark Python API Updates
 
