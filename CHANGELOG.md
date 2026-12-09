@@ -8,6 +8,8 @@
 
 - `DataFrameReader.documents()` (Private Preview) reads with a schema now support `.heic` and `.heif` images, the format phones save photos in. Each one is converted to a JPEG before it is sent to `AI_COMPLETE`, which does not accept HEIC.
 
+- ``DataFrameWriter.save_as_table`` defaults ``copy_grants`` to true and emits ``COPY GRANTS`` on ``CREATE OR REPLACE``. Older Snowpark versions omit the clause, so once BCR-2433 is enabled they copy grants on replace; this default matches that behavior. ``copy_grants=False`` emits ``IGNORE GRANTS`` so privileges on the replaced table are dropped.
+
 #### Improvements
 
 - Removed the experimental `Session.debug` API.
