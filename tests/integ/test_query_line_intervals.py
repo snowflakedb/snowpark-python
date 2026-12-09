@@ -122,7 +122,7 @@ def test_get_plan_from_line_numbers_sql_content(
     df = op(generate_test_data(session, sql_simplifier))
 
     for line_num, expected_sql in line_to_expected_sql.items():
-        plan = get_plan_from_line_numbers(df._plan, line_num)
+        plan, _ = get_plan_from_line_numbers(df._plan, line_num)
         assert (
             plan is not None
         ), f"get_plan_from_line_numbers returned None for line {line_num}"
@@ -161,7 +161,7 @@ def test_get_plan_from_line_numbers_join_operations(session):
     }
 
     for line_num, expected_pattern in line_to_expected_pattern.items():
-        plan = get_plan_from_line_numbers(df._plan, line_num)
+        plan, _ = get_plan_from_line_numbers(df._plan, line_num)
         assert (
             plan is not None
         ), f"get_plan_from_line_numbers returned None for line {line_num}"

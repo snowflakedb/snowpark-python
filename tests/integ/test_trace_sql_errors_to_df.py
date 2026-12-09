@@ -70,6 +70,109 @@ def setup(request, session, monkeypatch):
         set_ast_state(AstFlagSource.TEST, original)
 
 
+@pytest.mark.parametrize("simplifier", [False, True])
+@pytest.mark.parametrize("cte", [False, True])
+@pytest.mark.parametrize("emit_ast", [False, True])
+@pytest.mark.parametrize("tracing", [False, True])
+@pytest.mark.parametrize("case", ["raw", "raw_multiline", "eof", "pivot"])
+def test_syntax_error_source_location(
+    session, multiline, simplifier, cte, emit_ast, tracing, case
+):
+    original_simplifier = session.sql_simplifier_enabled
+    original_cte = session._cte_optimization_enabled
+    original_ast = is_ast_enabled()
+    original_tracing = context._enable_trace_sql_errors_to_dataframe
+    try:
+        session.sql_simplifier_enabled = simplifier
+        session._cte_optimization_enabled = cte
+        set_ast_state(AstFlagSource.TEST, emit_ast)
+        context.configure_development_features(
+            enable_trace_sql_errors_to_dataframe=tracing
+        )
+        if case == "pivot":
+            source = session.create_dataframe([(1, "x")], schema=["b", "s"])
+            df = source.pivot("s", ["x", "z"]).agg(sum(col("b") + lit(5)))
+            line = Utils.get_current_line_number_sys() - 1
+        else:
+            sql = {
+                "raw": "select )",
+                "raw_multiline": "select 1\nfrom (\nselect )",
+                "eof": "select 1 +",
+            }[case]
+            df = session.sql(sql)
+            line = Utils.get_current_line_number_sys() - 1
+        with session.query_history(include_error=True) as history:
+            with pytest.raises(SnowparkSQLException) as ex:
+                df.collect()
+        assert "syntax error line" in ex.value.message
+        if case == "eof":
+            assert "<EOF>" in ex.value.message
+        assert ex.value.sfqid
+        assert any(
+            query.query_id == ex.value.sfqid and query.sql_text == ex.value.query
+            for query in history.queries
+        )
+        assert _mapped_lines(ex) == ([line] if tracing else [])
+        assert is_ast_enabled() == emit_ast
+    finally:
+        session.sql_simplifier_enabled = original_simplifier
+        session._cte_optimization_enabled = original_cte
+        set_ast_state(AstFlagSource.TEST, original_ast)
+        context.configure_development_features(
+            enable_trace_sql_errors_to_dataframe=original_tracing
+        )
+
+
+@pytest.mark.parametrize("simplifier", [False, True])
+@pytest.mark.parametrize("cte", [False, True])
+def test_error_lookup_does_not_mutate_plan_provenance(session, simplifier, cte):
+    from snowflake.snowpark._internal.analyzer.select_statement import Selectable
+
+    original_simplifier = session.sql_simplifier_enabled
+    original_cte = session.cte_optimization_enabled
+    session.sql_simplifier_enabled = simplifier
+    session.cte_optimization_enabled = cte
+    try:
+        df = session.range(3)
+        result = df.filter(col("MISSING_LOOKUP_COLUMN") > 0)
+        line = Utils.get_current_line_number_sys() - 1
+        plan = result._plan
+        stack, seen, snapshots = [plan], set(), []
+        while stack:
+            node = stack.pop()
+            if id(node) in seen:
+                continue
+            seen.add(id(node))
+            if isinstance(node, Selectable):
+                stack.append(node.get_snowflake_plan(skip_schema_query=False))
+            snapshots.append(
+                (node, node.df_trace_nodes, list(node.df_trace_nodes or []))
+            )
+            stack.extend(node.children_plan_nodes)
+        sql = plan.queries[-1].sql
+        for _ in range(2):
+            with session.query_history(
+                include_describe=True, include_error=True
+            ) as history:
+                with pytest.raises(SnowparkSQLException) as ex:
+                    result.collect()
+            assert _mapped_lines(ex) == [line]
+            assert any(
+                query.query_id == ex.value.sfqid
+                and query.sql_text == ex.value.query
+                and not query.is_describe
+                for query in history.queries
+            )
+            assert plan.queries[-1].sql == sql
+            for node, nodes, contents in snapshots:
+                assert node.df_trace_nodes is nodes
+                assert list(node.df_trace_nodes or []) == contents
+        assert df.collect() == [Row(ID=0), Row(ID=1), Row(ID=2)]
+    finally:
+        session.sql_simplifier_enabled = original_simplifier
+        session.cte_optimization_enabled = original_cte
+
+
 @pytest.mark.parametrize("action", ["schema", "with_column", "collect"])
 @pytest.mark.parametrize("simplifier", [False, True])
 @pytest.mark.parametrize("cte", [False, True])
@@ -1474,18 +1577,20 @@ def test_sql_error_in_query_before_or_after_pre_actions(
 
 
 def test_pre_action_owner_carries_session_sql_trace_node(session):
-    # The source location of a pre-action error comes from the trace nodes of the plan
-    # that owns the pre-action, which must include the session.sql() call.
+    # The effective trace nodes for a pre-action must include the session.sql() call.
     if not session.sql_simplifier_enabled:
         pytest.skip("SQL simplifier must be enabled for this test")
     from snowflake.snowpark._internal.utils import get_plan_from_pre_query_line_number
 
     df = session.sql(_create_temp_table_sql(["1 as a"]))
     filtered = df.filter(col("a") > 1)
-    owner = get_plan_from_pre_query_line_number(
+    result = get_plan_from_pre_query_line_number(
         filtered._plan, filtered._plan.queries[0], 1
     )
-    assert any(node is df._trace_node for node in owner.df_trace_nodes)
+    assert result is not None
+    _, trace_nodes = result
+    assert trace_nodes is not None
+    assert any(node is df._trace_node for node in trace_nodes)
 
 
 def test_empty_lines_in_literals_are_kept(session, multiline):

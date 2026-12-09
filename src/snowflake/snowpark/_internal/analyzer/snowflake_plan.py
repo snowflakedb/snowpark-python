@@ -186,66 +186,57 @@ class SnowflakePlan(LogicalPlan):
                     if top_plan is not None and top_plan.df_trace_nodes:
                         trace_node = top_plan.df_trace_nodes[-1]
                     debug_context_arr = []
-                    try:
-                        if top_plan is not None:
-                            trace_sql_errors = (
-                                context._enable_trace_sql_errors_to_dataframe
+
+                    def add_debug_context(builder, *builder_args):
+                        # Each diagnostic is independent: one failure must not hide the others.
+                        try:
+                            if context := builder(*builder_args):
+                                debug_context_arr.append(context)
+                        except Exception as trace_error:
+                            _logger.debug(
+                                "Error when getting the %s context: %s",
+                                getattr(builder, "__name__", "debug"),
+                                trace_error,
                             )
-                            if (
-                                "SQL compilation error:" in e.msg
-                                and "error line" in e.msg
-                                and trace_sql_errors
-                            ):
-                                if error_source_context := get_python_source_from_sql_error(
-                                    top_plan, e.msg, query
-                                ):
-                                    debug_context_arr.append(error_source_context)
-                            elif (
-                                "SQL compilation error:" in e.msg
-                                and trace_sql_errors
-                                # these errors have their own context below
-                                and "does not exist or not authorized" not in e.msg
-                                and "already exists" not in e.msg
-                            ):
-                                try:
-                                    if line_less_error_context := get_line_less_error_context(
-                                        top_plan, e, query
-                                    ):
-                                        debug_context_arr.append(
-                                            line_less_error_context
-                                        )
-                                except Exception as trace_error:
-                                    _logger.debug(
-                                        f"Error when getting the line-less SQL error context: {trace_error}"
-                                    )
-                            if (
-                                trace_node is not None
-                                and context._enable_dataframe_trace_on_error
-                            ):
-                                if df_transform_trace := get_df_transform_trace_message(
-                                    trace_node
-                                ):
-                                    debug_context_arr.append(df_transform_trace)
-                            if (
-                                "does not exist or not authorized" in e.msg
-                                and trace_sql_errors
-                            ):
-                                if missing_object_context := get_missing_object_context(
-                                    top_plan, e.msg
-                                ):
-                                    debug_context_arr.append(missing_object_context)
-                            if ("already exists" in e.msg) and trace_sql_errors:
-                                if existing_object_context := get_existing_object_context(
-                                    top_plan, e.msg
-                                ):
-                                    debug_context_arr.append(existing_object_context)
-                    except Exception as trace_error:
-                        # If we encounter an error when getting the df_transform_debug_trace,
-                        # we will ignore the error and not add the debug trace to the error message.
-                        _logger.info(
-                            f"Error when getting the df_transform_debug_trace: {trace_error}"
-                        )
-                        pass
+
+                    if top_plan is not None:
+                        trace_sql_errors = context._enable_trace_sql_errors_to_dataframe
+                        if (
+                            "SQL compilation error:" in e.msg
+                            and "error line" in e.msg
+                            and trace_sql_errors
+                        ):
+                            add_debug_context(
+                                get_python_source_from_sql_error, top_plan, e.msg, query
+                            )
+                        elif (
+                            "SQL compilation error:" in e.msg
+                            and trace_sql_errors
+                            # these errors have their own context below
+                            and "does not exist or not authorized" not in e.msg
+                            and "already exists" not in e.msg
+                        ):
+                            add_debug_context(
+                                get_line_less_error_context, top_plan, e, query
+                            )
+                        if (
+                            trace_node is not None
+                            and context._enable_dataframe_trace_on_error
+                        ):
+                            add_debug_context(
+                                get_df_transform_trace_message, trace_node
+                            )
+                        if (
+                            "does not exist or not authorized" in e.msg
+                            and trace_sql_errors
+                        ):
+                            add_debug_context(
+                                get_missing_object_context, top_plan, e.msg
+                            )
+                        if ("already exists" in e.msg) and trace_sql_errors:
+                            add_debug_context(
+                                get_existing_object_context, top_plan, e.msg
+                            )
 
                     if debug_context_arr:
                         debug_header = "\n\n--- Additional Debug Information ---\n"
