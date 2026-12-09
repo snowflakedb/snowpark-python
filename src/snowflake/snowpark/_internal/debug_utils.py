@@ -17,7 +17,6 @@ from ast import literal_eval
 if TYPE_CHECKING:
     from snowflake.snowpark._internal.analyzer.select_statement import SelectStatement
     from snowflake.snowpark._internal.analyzer.snowflake_plan import (
-        QueryLineInterval,
         SnowflakePlan,
     )
     from snowflake.snowpark._internal.analyzer.select_statement import Selectable
@@ -289,11 +288,15 @@ def _resolve_error_line(
     sql_line_number: int,
     position: int,
     executed_sql: Optional[str],
-) -> Optional[Tuple["SnowflakePlan", Optional[int], bool, Optional[List[TraceNode]], bool]]:
+) -> Optional[
+    Tuple["SnowflakePlan", Optional[int], bool, Optional[List[TraceNode]], bool]
+]:
     """Returns the plan whose line intervals describe the line of the executed sql that has the
     error, the line number relative to its sql, whether it was resolved against schema SQL,
     and its effective trace nodes, or None if the line cannot be mapped reliably. The line
-    number is None when the returned plan is the one responsible for the line.
+    number is None when the returned plan is the one responsible for the line. The final
+    boolean requires cached-only traversal of the matched execution segment, independent
+    of later replacements of the shared execution cache.
 
     The line intervals of ``top_plan`` describe the sql it generated itself. When the executed sql
     is different, because the plan compiler rewrote it (a WITH clause for CTE optimization, or the
@@ -389,7 +392,13 @@ def _resolve_error_line(
     for segment in segments:
         if segment.start <= offset < segment.end:
             local_line = compiled_sql.count("\n", segment.start, offset)
-            return segment.plan, local_line, False, segment.plan.df_trace_nodes, segment.cached_only
+            return (
+                segment.plan,
+                local_line,
+                False,
+                segment.plan.df_trace_nodes,
+                segment.cached_only,
+            )
     return None
 
 
@@ -704,26 +713,10 @@ def _cached_sql(plan: Union["SnowflakePlan", "Selectable"]) -> Optional[str]:
     return plan.queries[-1].sql
 
 
-def _renders_verbatim(
-    parent_sql: str,
-    child: Union["SnowflakePlan", "Selectable"],
-    interval: "QueryLineInterval",
-) -> bool:
-    """Whether the cached SQL of the child is the SQL at the lines of its interval.
-
-    The SQL of a child can be rendered with another layout, e.g. single-line SQL
-    embedded in multiline SQL. Its intervals do not locate lines of the child then.
-    """
-    child_sql = _cached_sql(child)
-    return child_sql is not None and parent_sql.split("\n")[
-        interval.start : interval.end + 1
-    ] == child_sql.split("\n")
-
-
 def _get_cached_plan_from_line_number(
     plan: Union["SnowflakePlan", "Selectable"], line_number: int
-) -> Optional["SnowflakePlan"]:
-    """Descend a compiled query without resolving plans or generating SQL.
+) -> Optional[Tuple["SnowflakePlan", Optional[List[TraceNode]]]]:
+    """Return the cached owner and effective trace nodes without mutating either.
 
     An LQB SetStatement can have cached SQL but no SnowflakePlan. Its operands
     already have cached SQL; validate their exact placement before descending.
@@ -735,13 +728,18 @@ def _get_cached_plan_from_line_number(
         SetStatement,
     )
 
+    trace_nodes = None
     while True:
+        if plan.df_trace_nodes:
+            trace_nodes = plan.df_trace_nodes
         if isinstance(plan, Selectable):
             cached: Optional["SnowflakePlan"] = plan._snowflake_plan or getattr(
                 plan, "_sql_error_plan", None
             )
             if cached is not None:
                 plan = cached
+                if plan.df_trace_nodes:
+                    trace_nodes = plan.df_trace_nodes
             elif isinstance(plan, SetStatement):
                 sql = plan._sql_query
                 if sql is None:
@@ -791,7 +789,7 @@ def _get_cached_plan_from_line_number(
         if interval.uuid == plan.uuid or (
             isinstance(source, Selectable) and interval.uuid == source.uuid
         ):
-            return plan
+            return plan, trace_nodes
         child = next(
             (
                 child
@@ -800,9 +798,13 @@ def _get_cached_plan_from_line_number(
             ),
             None,
         )
-        if child is None or not _renders_verbatim(
-            plan.queries[-1].sql, child, interval
-        ):
+        if child is None:
+            return None
+        child_sql = _cached_sql(child)
+        # The child's intervals are valid only when its cached layout is verbatim.
+        if child_sql is None or plan.queries[-1].sql.split("\n")[
+            interval.start : interval.end + 1
+        ] != child_sql.split("\n"):
             return None
         plan, line_number = child, line_number - interval.start
 
@@ -858,7 +860,10 @@ def get_python_source_from_sql_error(
     if line_number is None:
         plan = plan_root
     elif cached_only:
-        plan = _get_cached_plan_from_line_number(plan_root, line_number)
+        cached = _get_cached_plan_from_line_number(plan_root, line_number)
+        if cached is None:
+            return ""
+        plan, trace_nodes = cached
     else:
         plan, trace_nodes = get_plan_from_line_numbers(plan_root, line_number)
     if plan is None:

@@ -3,6 +3,7 @@
 # Copyright (c) 2012-2025 Snowflake Computing Inc. All rights reserved.
 #
 import copy
+from dataclasses import replace
 import logging
 import tempfile
 from typing import Dict, List, Optional, Set, Union
@@ -24,7 +25,6 @@ from snowflake.snowpark._internal.analyzer.snowflake_plan import (
     CteSegment,
     PlanQueryType,
     Query,
-    QueryLineInterval,
     SnowflakePlan,
 )
 from snowflake.snowpark._internal.analyzer.snowflake_plan_node import (
@@ -109,10 +109,9 @@ def resolve_and_update_snowflake_plan(
         node.queries = list(node.queries)
         node.queries[-1] = copy.copy(node.queries[-1])
         node.queries[-1].query_line_intervals = [
-            QueryLineInterval(
-                interval.start,
-                interval.end,
-                node.uuid
+            replace(
+                interval,
+                uuid=node.uuid
                 if interval.uuid == new_snowflake_plan.uuid
                 else interval.uuid,
             )

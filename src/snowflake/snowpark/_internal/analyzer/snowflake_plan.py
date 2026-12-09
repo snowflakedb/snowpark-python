@@ -10,7 +10,7 @@ import sys
 import uuid as uuid_lib
 from collections import defaultdict, deque
 from enum import Enum
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cached_property
 from typing import (
     TYPE_CHECKING,
@@ -801,19 +801,11 @@ class SnowflakePlan(LogicalPlan):
                 )
             )
             copied.queries[-1].query_line_intervals = [
-                QueryLineInterval(
-                    interval.start,
-                    interval.end,
-                    owners.get(interval.uuid, interval.uuid),
-                )
+                replace(interval, uuid=owners.get(interval.uuid, interval.uuid))
                 for interval in self.queries[-1].query_line_intervals
             ]
             copied._schema_query_line_intervals = [
-                QueryLineInterval(
-                    interval.start,
-                    interval.end,
-                    owners.get(interval.uuid, interval.uuid),
-                )
+                replace(interval, uuid=owners.get(interval.uuid, interval.uuid))
                 for interval in self._schema_query_line_intervals
             ]
 
