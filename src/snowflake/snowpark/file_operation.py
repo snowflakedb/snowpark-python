@@ -416,7 +416,7 @@ class FileOperation:
           Column names are not significant; Snowflake interprets columns by position:
 
               - First column (required): The existing url of the source file location (scoped URL, stage name, or stage URL).
-              - Second column (optional): Then new file name which is the relative output path from the ``target`` stage. The file is
+              - Second column (optional): Then new file name which is the relative output path from the ``target_stage_location`` stage. The file is
                 copied to ``@[<namespace>.]<stage_name>[/<path>]<new_filename>``.
 
           If the second column is not provided, Snowflake uses the relative path of the first column's value.
@@ -432,7 +432,7 @@ class FileOperation:
             source: The source to copy from. Either a stage location string, or a DataFrame with
                 1–2 string columns where the first column is required (existing url) and the
                 second column is optional (new file name).
-            target: The target stage and path where files will be copied.
+            target_stage_location: The target stage and path where files will be copied.
             files: Optional list of specific file names to copy; only applicable when ``source``
                 is a stage location string.
             pattern: Optional regular expression pattern for filtering files to copy; only
