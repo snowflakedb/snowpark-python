@@ -4,6 +4,7 @@
 
 import sys
 import uuid
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest import mock
 from unittest.mock import MagicMock
@@ -23,7 +24,10 @@ from snowflake.snowpark._internal.analyzer.snowflake_plan import (
 from snowflake.snowpark._internal.debug_utils import snapshot_async_plan
 from snowflake.snowpark._internal.df_trace import SrcPosition, TraceNode
 from snowflake.snowpark.async_job import AsyncJob, _AsyncResultType
-from snowflake.snowpark.exceptions import SnowparkSQLException
+from snowflake.snowpark.exceptions import (
+    SnowparkFetchDataException,
+    SnowparkSQLException,
+)
 from snowflake.snowpark.session import Session
 
 
@@ -59,7 +63,9 @@ def _sql_error(query_id="job", query=None):
 
 
 @pytest.mark.parametrize("stage", ["status", "fetch", "pandas", "no_result", "nextset"])
-def test_async_error_conversion_and_repeated_results(stage):
+@pytest.mark.parametrize("error_type", [DatabaseError, ProgrammingError])
+@pytest.mark.parametrize("trace", [False, True])
+def test_async_error_identity_and_repeated_results(stage, error_type, trace):
     session, cursor = _make_session_with_cursor()
     snowpark_context.configure_development_features(
         enable_trace_sql_errors_to_dataframe=True
@@ -67,8 +73,12 @@ def test_async_error_conversion_and_repeated_results(stage):
     try:
         plan = _error_plan(session)
         queries = {PlanQueryType.QUERIES: plan.queries, PlanQueryType.POST_ACTIONS: []}
-        context = snapshot_async_plan(plan, queries)
-        error = _sql_error()
+        context = snapshot_async_plan(plan, queries) if trace else None
+        error = error_type(
+            msg=_sql_error().msg, errno=1044, sqlstate="22000", sfqid="job"
+        )
+        original_fields = vars(error).copy()
+        original_args, original_message = error.args, str(error)
         result_type = _AsyncResultType.ROW
         num_statements = None
         if stage == "status":
@@ -84,9 +94,10 @@ def test_async_error_conversion_and_repeated_results(stage):
             result_type = _AsyncResultType.NO_RESULT
         else:
             num_statements = 2
-            context._last_execution_queries[PlanQueryType.QUERIES].insert(
-                0, Query("select 1")
-            )
+            if context is not None:
+                context._last_execution_queries[PlanQueryType.QUERIES].insert(
+                    0, Query("select 1")
+                )
             cursor.multi_statement_savedIds = ["first", "job"]
             cursor.nextset.side_effect = error
         job = AsyncJob(
@@ -103,12 +114,19 @@ def test_async_error_conversion_and_repeated_results(stage):
         plan.df_trace_nodes.clear()
         plan.queries[-1].query_line_intervals.clear()
         for _ in range(2):
-            with pytest.raises(SnowparkSQLException) as caught:
+            with pytest.raises(error_type) as caught:
                 job.result()
-            assert caught.value.sql_error_code == 1044
-            assert caught.value.sfqid == "job"
-            assert caught.value.query == "select bad"
-            assert "async_source.py: line 42" in caught.value.debug_context
+            assert caught.value is error
+            assert error.args == original_args
+            assert str(error) == original_message
+            for field, value in original_fields.items():
+                assert getattr(error, field) == value
+            if trace:
+                assert "async_source.py: line 42" in error.debug_context
+                if sys.version_info >= (3, 11):
+                    assert error.__notes__ == [error.debug_context]
+            else:
+                assert not hasattr(error, "debug_context")
             session._conn.run_query.assert_not_called()
     finally:
         snowpark_context.configure_development_features()
@@ -146,10 +164,10 @@ def test_async_result_uses_submission_flags(
         enable_dataframe_trace_on_error=later_df,
     )
     for _ in range(2):
-        with pytest.raises(
-            SnowparkSQLException if submitted_sql or submitted_df else ProgrammingError
-        ) as caught:
+        with pytest.raises(ProgrammingError) as caught:
             job.result()
+        assert caught.value is error
+        assert error.query is None
         if submitted_sql or submitted_df:
             debug_context = caught.value.debug_context
             assert ("async_source.py: line 42" in debug_context) == submitted_sql
@@ -234,14 +252,14 @@ def test_async_multistatement_requires_child_identity(identified):
             num_statements=2,
             _error_context=context,
         )
-        with pytest.raises(SnowparkSQLException) as caught:
+        with pytest.raises(ProgrammingError) as caught:
             job.result()
         if identified:
             assert "async_source.py: line 42" in caught.value.debug_context
             assert "line 90" not in caught.value.debug_context
-            assert caught.value.query == "select bad"
+            assert caught.value.query is None
         else:
-            assert not caught.value.debug_context
+            assert not getattr(caught.value, "debug_context", None)
             assert caught.value.query is None
     finally:
         snowpark_context.configure_development_features()
@@ -276,9 +294,9 @@ def test_async_duplicate_or_batch_sql_has_no_statement_context(query):
             num_statements=2,
             _error_context=context,
         )
-        with pytest.raises(SnowparkSQLException) as caught:
+        with pytest.raises(ProgrammingError) as caught:
             job.result()
-        assert not caught.value.debug_context
+        assert not getattr(caught.value, "debug_context", None)
     finally:
         snowpark_context.configure_development_features()
 
@@ -488,14 +506,23 @@ def test_async_snapshot_deep_shared_tuples():
 def test_async_no_data_matches_connector_retry_budget(mock_server_connection, traced):
     from snowflake.connector import SnowflakeConnection
     from snowflake.connector.constants import QueryStatus
-    from snowflake.connector.cursor import ASYNC_NO_DATA_MAX_RETRY, SnowflakeCursor
+    from snowflake.snowpark._internal.utils import IS_V5_DRIVER
+
+    from snowflake.connector.cursor import SnowflakeCursor
 
     session = Session(mock_server_connection)
     connection = session.connection
     connection._reuse_results = False
     connection.is_still_running.side_effect = SnowflakeConnection.is_still_running
     connection.get_query_status_throw_if_error.return_value = QueryStatus.NO_DATA
-    connection._get_query_status.return_value = (QueryStatus.NO_DATA, {})
+    if IS_V5_DRIVER:
+        from snowflake.connector._internal.cursor.query_result_waiter import (
+            _NO_DATA_MAX_RETRY as retry_budget,
+        )
+    else:
+        from snowflake.connector.cursor import ASYNC_NO_DATA_MAX_RETRY as retry_budget
+
+        connection._get_query_status.return_value = (QueryStatus.NO_DATA, {})
     connection.cursor.return_value = SnowflakeCursor(connection)
     job = AsyncJob(
         str(uuid.uuid4()),
@@ -505,106 +532,59 @@ def test_async_no_data_matches_connector_retry_budget(mock_server_connection, tr
     )
 
     def guard_retry_budget(_):
-        assert sleep.call_count <= ASYNC_NO_DATA_MAX_RETRY
+        assert sleep.call_count <= retry_budget
 
     with mock.patch("time.sleep", side_effect=guard_retry_budget) as sleep:
         with pytest.raises(DatabaseError, match="Cannot retrieve data on the status"):
             job.result()
-    assert sleep.call_count == ASYNC_NO_DATA_MAX_RETRY
-    if traced:
-        # One initial cursor status request, then the bounded completion loop.
-        assert connection.get_query_status_throw_if_error.call_count == (
-            ASYNC_NO_DATA_MAX_RETRY + 2
-        )
+    assert sleep.call_count == retry_budget
+    if IS_V5_DRIVER:
+        assert connection.get_query_status_throw_if_error.call_count == retry_budget + 2
     else:
-        assert connection._get_query_status.call_count == ASYNC_NO_DATA_MAX_RETRY + 1
+        assert connection._get_query_status.call_count == retry_budget + 1
+        connection.get_query_status_throw_if_error.assert_called_once()
 
 
-@pytest.mark.parametrize("terminal", ["success", "error", "no_data"])
-@pytest.mark.parametrize(
-    "result_type", [_AsyncResultType.COUNT, _AsyncResultType.NO_RESULT]
-)
-def test_async_no_data_budget_across_running_statuses(terminal, result_type):
+@pytest.mark.parametrize("traced", [False, True])
+@pytest.mark.parametrize("terminal", ["success", "error", "unknown"])
+def test_async_no_result_preserves_status_path(traced, terminal):
     from snowflake.connector import SnowflakeConnection
     from snowflake.connector.constants import QueryStatus
-    from snowflake.connector.cursor import ASYNC_NO_DATA_MAX_RETRY
 
     session, cursor = _make_session_with_cursor()
     connection = session.connection
     connection.is_still_running.side_effect = SnowflakeConnection.is_still_running
-    statuses = [QueryStatus.NO_DATA, QueryStatus.RUNNING] * ASYNC_NO_DATA_MAX_RETRY
-    error = _sql_error()
-    statuses.append(
-        {
-            "success": QueryStatus.SUCCESS,
-            "error": error,
-            "no_data": QueryStatus.NO_DATA,
-        }[terminal]
-    )
-    connection.get_query_status_throw_if_error.side_effect = statuses
-    cursor.fetchall.return_value = [(1,)]
-    connection.get_query_status.side_effect = AssertionError("redundant status poll")
-    plan = _error_plan(session, "select 1")
+    error = _sql_error() if terminal == "error" else ValueError("unknown query status")
+    connection.get_query_status.side_effect = [
+        QueryStatus.NO_DATA,
+        QueryStatus.RUNNING,
+        QueryStatus.SUCCESS if terminal == "success" else QueryStatus.FAILED_WITH_ERROR,
+    ]
+    if terminal != "success":
+        connection.get_query_status_throw_if_error.side_effect = error
+    plan = _error_plan(session)
     context = snapshot_async_plan(plan, {PlanQueryType.QUERIES: plan.queries})
     job = AsyncJob(
         "job",
-        "select 1",
+        "select bad",
         session,
-        result_type,
+        _AsyncResultType.NO_RESULT,
         post_actions=[Query("drop table temp")],
-        _error_context=context,
+        _error_context=context if traced else None,
     )
     with mock.patch("time.sleep") as sleep:
         if terminal == "success":
-            assert job.result() == (
-                1 if result_type == _AsyncResultType.COUNT else None
-            )
-        elif terminal == "error":
-            with pytest.raises(SnowparkSQLException) as caught:
-                job.result()
-            assert caught.value.sql_error_code == error.errno
-            assert caught.value.sfqid == "job"
+            assert job.result() is None
+            session._conn.run_query.assert_called_once()
         else:
-            with pytest.raises(
-                DatabaseError, match="Cannot retrieve data on the status"
-            ):
+            with pytest.raises(type(error)) as caught:
                 job.result()
-    assert sleep.call_args_list == [
-        mock.call(delay)
-        for delay in [0.5, 0.5, 1, 1.5, 2, 4] + [5] * (2 * ASYNC_NO_DATA_MAX_RETRY - 6)
-    ]
-    assert connection.get_query_status_throw_if_error.call_args_list == [
-        mock.call("job")
-    ] * (2 * ASYNC_NO_DATA_MAX_RETRY + 1)
+            assert caught.value is error
+            session._conn.run_query.assert_not_called()
+    assert sleep.call_args_list == [mock.call(0.5), mock.call(0.5)]
+    assert connection.get_query_status.call_count == 3
+    connection.get_query_status_throw_if_error.assert_called_once_with("job")
     cursor.get_results_from_sfqid.assert_called_once_with("job")
-    if terminal == "success":
-        session._conn.run_query.assert_called_once()
-    else:
-        session._conn.run_query.assert_not_called()
-    if terminal == "success" and result_type == _AsyncResultType.COUNT:
-        cursor.fetchall.assert_called_once()
-    else:
-        cursor.fetchall.assert_not_called()
-
-
-def test_async_traced_no_result_uses_completed_status():
-    from snowflake.connector import SnowflakeConnection
-    from snowflake.connector.constants import QueryStatus
-
-    session, cursor = _make_session_with_cursor()
-    connection = session.connection
-    connection.is_still_running.side_effect = SnowflakeConnection.is_still_running
-    connection.get_query_status_throw_if_error.side_effect = [
-        QueryStatus.RUNNING,
-        QueryStatus.SUCCESS,
-    ]
-    # After the bounded wait completes, do not enter the legacy unbounded loop.
-    connection.get_query_status.side_effect = AssertionError("redundant status poll")
-    job = AsyncJob("job", "select 1", session, _error_context=_error_plan(session))
-    with mock.patch("time.sleep") as sleep:
-        assert job.result("no_result") is None
-    sleep.assert_called_once_with(0.5)
-    assert connection.get_query_status_throw_if_error.call_count == 2
     cursor.fetchall.assert_not_called()
 
 
@@ -636,35 +616,253 @@ def test_async_pandas_fallback_query_is_not_mapped_to_job():
             "other", "select * from table(result_scan('job'))"
         )
         job = AsyncJob("job", "select bad", session, _error_context=context)
-        with pytest.raises(SnowparkSQLException) as caught:
+        with pytest.raises(ProgrammingError) as caught:
             job.result()
-        assert not caught.value.debug_context
+        assert not getattr(caught.value, "debug_context", None)
         assert "result_scan" in caught.value.query
     finally:
         snowpark_context.configure_development_features()
 
 
-def test_async_wait_checks_failure_before_deferred_fetch():
+@pytest.mark.parametrize("trace", [False, True])
+@pytest.mark.parametrize(
+    "result_type", [_AsyncResultType.COUNT, _AsyncResultType.ITERATOR]
+)
+def test_async_failure_stays_in_deferred_fetch(trace, result_type):
+    session, cursor = _make_session_with_cursor()
+    snowpark_context.configure_development_features(
+        enable_trace_sql_errors_to_dataframe=trace
+    )
+    plan = _error_plan(session)
+    context = snapshot_async_plan(plan, {PlanQueryType.QUERIES: plan.queries})
+    error = DatabaseError(msg=_sql_error().msg, errno=1044, sfqid="job")
+    original_traceback = None
+
+    def deferred_fetch():
+        nonlocal original_traceback
+        try:
+            raise error
+        except DatabaseError:
+            original_traceback = error.__traceback__
+            raise
+
+    cursor.fetchall.side_effect = deferred_fetch
+    session.connection.get_query_status_throw_if_error.side_effect = AssertionError(
+        "extra status poll"
+    )
+    job = AsyncJob(
+        "job",
+        "select bad",
+        session,
+        result_type,
+        _error_context=context if trace else None,
+    )
+    with pytest.raises(DatabaseError) as caught:
+        job.result()
+    assert type(caught.value) is DatabaseError
+    assert caught.value is error
+    traceback = error.__traceback__
+    while traceback.tb_next:
+        traceback = traceback.tb_next
+    assert traceback is original_traceback
+    assert traceback.tb_frame.f_code.co_name == "deferred_fetch"
+    cursor.fetchall.assert_called_once()
+    session.connection.get_query_status_throw_if_error.assert_not_called()
+
+
+@pytest.mark.parametrize("trace", [False, True])
+@pytest.mark.parametrize(
+    "result_type", [_AsyncResultType.PANDAS, _AsyncResultType.PANDAS_BATCH]
+)
+@pytest.mark.parametrize("error_type", [DatabaseError, ProgrammingError, ValueError])
+def test_async_pandas_preserves_fetch_wrapper(
+    mock_server_connection, trace, result_type, error_type
+):
+    session = Session(mock_server_connection)
+    cursor = session.connection.cursor.return_value
+    snowpark_context.configure_development_features(
+        enable_trace_sql_errors_to_dataframe=trace
+    )
+    plan = _error_plan(session)
+    context = snapshot_async_plan(plan, {PlanQueryType.QUERIES: plan.queries})
+    error = error_type(_sql_error().msg)
+    original_fields = vars(error).copy()
+    cursor.fetch_pandas_all.side_effect = error
+    cursor.fetch_pandas_batches.side_effect = error
+    cursor.connection.cursor.return_value = cursor
+    job = AsyncJob(
+        "job",
+        "select bad",
+        session,
+        result_type,
+        _error_context=context if trace else None,
+    )
+    with pytest.raises(SnowparkFetchDataException) as caught:
+        job.result()
+    assert type(caught.value) is SnowparkFetchDataException
+    assert caught.value.__context__ is error
+    assert str(error) in str(caught.value)
+    assert vars(error) == original_fields
+    assert bool(getattr(caught.value, "debug_context", None)) == (
+        trace and error_type is not ValueError
+    )
+
+
+@pytest.mark.parametrize("trace", [False, True])
+def test_async_pandas_batch_iteration_remains_lazy(mock_server_connection, trace):
+    session = Session(mock_server_connection)
+    cursor = session.connection.cursor.return_value
+    cursor.connection.cursor.return_value = cursor
+    snowpark_context.configure_development_features(
+        enable_trace_sql_errors_to_dataframe=trace
+    )
+    plan = _error_plan(session)
+    context = snapshot_async_plan(plan, {PlanQueryType.QUERIES: plan.queries})
+    error = _sql_error()
+    visited = []
+
+    def batches():
+        visited.append(True)
+        raise error
+        yield  # pragma: no cover
+
+    cursor.fetch_pandas_batches.return_value = batches()
+    job = AsyncJob(
+        "job",
+        "select bad",
+        session,
+        _AsyncResultType.PANDAS_BATCH,
+        _error_context=context if trace else None,
+    )
+    result = job.result()
+    assert not visited
+    with pytest.raises(ProgrammingError) as caught:
+        next(result)
+    assert caught.value is error
+    assert visited == [True]
+    assert not hasattr(error, "debug_context")
+
+
+@pytest.mark.parametrize("failure", ["matching", "builder", "metadata", "attachment"])
+def test_async_diagnostic_failure_cannot_mask_original(failure):
     session, cursor = _make_session_with_cursor()
     snowpark_context.configure_development_features(
         enable_trace_sql_errors_to_dataframe=True
     )
-    try:
-        plan = _error_plan(session)
+    plan = _error_plan(session)
+    context = snapshot_async_plan(plan, {PlanQueryType.QUERIES: plan.queries})
+    error = _sql_error()
+    cursor.fetchall.side_effect = error
+    job = AsyncJob("job", "select bad", session, _error_context=context)
+    if failure == "metadata":
+        context._last_execution_queries = None
+    elif failure == "attachment":
+        error.__notes__ = 42
+    target = (
+        "snowflake.snowpark._internal.debug_utils._same_query"
+        if failure == "matching"
+        else "snowflake.snowpark._internal.analyzer.snowflake_plan.SnowflakePlan.Decorator._get_debug_context"
+    )
+    with mock.patch(
+        target, side_effect=RuntimeError("diagnostics failed")
+    ) if failure in ("matching", "builder") else nullcontext():
+        with pytest.raises(ProgrammingError) as caught:
+            job.result()
+    assert caught.value is error
+    assert error.query is None
+
+
+def test_async_diagnostic_builders_are_independent():
+    session, cursor = _make_session_with_cursor()
+    snowpark_context.configure_development_features(
+        enable_trace_sql_errors_to_dataframe=True, enable_dataframe_trace_on_error=True
+    )
+    plan = _error_plan(session)
+    context = snapshot_async_plan(plan, {PlanQueryType.QUERIES: plan.queries})
+    error = _sql_error()
+    cursor.fetchall.side_effect = error
+    with mock.patch(
+        "snowflake.snowpark._internal.analyzer.snowflake_plan.get_python_source_from_sql_error",
+        side_effect=RuntimeError("source failed"),
+    ):
+        with pytest.raises(ProgrammingError) as caught:
+            AsyncJob("job", "select bad", session, _error_context=context).result()
+    assert caught.value is error
+    assert "Trace of the most recent dataframe operations" in error.debug_context
+
+
+def test_async_shared_exception_diagnostics_are_not_overwritten():
+    session, cursor = _make_session_with_cursor()
+    snowpark_context.configure_development_features(
+        enable_trace_sql_errors_to_dataframe=True
+    )
+    error = _sql_error()
+    shared_notes = ["user note"]
+    error.__notes__ = shared_notes
+    cursor.fetchall.side_effect = error
+    diagnostic = None
+    for line in (42, 90, 42):
+        plan = _error_plan(session, line=line)
         context = snapshot_async_plan(plan, {PlanQueryType.QUERIES: plan.queries})
-        session.connection.is_still_running.return_value = True
-        session.connection.get_query_status_throw_if_error.side_effect = [
-            "RUNNING",
-            _sql_error(),
-        ]
-        job = AsyncJob("job", "select bad", session, _error_context=context)
-        with mock.patch("snowflake.snowpark.async_job.time.sleep") as sleep:
-            with pytest.raises(SnowparkSQLException):
-                job.result()
-        sleep.assert_called_once_with(0.5)
-        cursor.fetchall.assert_not_called()
-    finally:
-        snowpark_context.configure_development_features()
+        with pytest.raises(ProgrammingError) as caught:
+            AsyncJob("job", "select bad", session, _error_context=context).result()
+        assert caught.value is error
+        diagnostic = diagnostic or error.debug_context
+        assert error.debug_context == diagnostic
+        assert "line 42" in diagnostic
+        assert shared_notes == ["user note"]
+        if sys.version_info >= (3, 11):
+            assert error.__notes__ == ["user note", diagnostic]
+        assert error.query is None
+
+
+def test_async_snapshot_failure_does_not_prevent_submission(mock_server_connection):
+    session = Session(mock_server_connection)
+    snowpark_context.configure_development_features(
+        enable_trace_sql_errors_to_dataframe=True
+    )
+    plan = _error_plan(session)
+    mock_server_connection.execute_async_and_notify_query_listener = MagicMock(
+        return_value={"queryId": "job"}
+    )
+    with mock.patch(
+        "snowflake.snowpark._internal.debug_utils.snapshot_async_plan",
+        side_effect=RuntimeError("snapshot failed"),
+    ):
+        job, _ = mock_server_connection._execute_queries(
+            plan,
+            {PlanQueryType.QUERIES: plan.queries, PlanQueryType.POST_ACTIONS: []},
+            action_id=1,
+            block=False,
+        )
+    assert job._error_context is None
+    mock_server_connection.execute_async_and_notify_query_listener.assert_called_once()
+
+
+@pytest.mark.parametrize("trace", [False, True])
+def test_async_cancelled_error_keeps_metadata(trace):
+    session, cursor = _make_session_with_cursor()
+    snowpark_context.configure_development_features(
+        enable_trace_sql_errors_to_dataframe=trace
+    )
+    plan = _error_plan(session)
+    context = snapshot_async_plan(plan, {PlanQueryType.QUERIES: plan.queries})
+    error = ProgrammingError(
+        msg="SQL execution canceled", errno=604, sqlstate="57014", sfqid="job"
+    )
+    cursor.fetchall.side_effect = error
+    job = AsyncJob(
+        "job", "select bad", session, _error_context=context if trace else None
+    )
+    job.cancel()
+    with pytest.raises(ProgrammingError) as caught:
+        job.result()
+    assert caught.value is error
+    assert error.errno == 604
+    assert error.sqlstate == "57014"
+    assert error.sfqid == "job"
+    assert error.query is None
+    assert not hasattr(error, "debug_context")
 
 
 @pytest.mark.parametrize(
@@ -697,6 +895,97 @@ def test_async_cleanup_is_not_attributed_to_result(result_type, traced):
         job.result()
     assert caught.value is error
     session._conn.run_query.assert_called_once()
+
+
+@pytest.mark.parametrize("trace", [False, True])
+@pytest.mark.parametrize("deferred", [False, True])
+@pytest.mark.parametrize("pandas_result", [False, True])
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_async_real_connector_error_path(
+    mock_server_connection, trace, deferred, pandas_result, cancelled
+):
+    """Run the installed connector's cursor and status code, mocking only responses."""
+    from snowflake.connector import SnowflakeConnection
+    from snowflake.connector.constants import QueryStatus
+    from snowflake.connector.cursor import SnowflakeCursor
+    from snowflake.connector.errors import Error
+    from snowflake.snowpark._internal.utils import IS_V5_DRIVER
+
+    session = Session(mock_server_connection)
+    connection = session.connection
+    connection._reuse_results = False
+    connection.is_still_running.side_effect = SnowflakeConnection.is_still_running
+    connection.is_an_error.side_effect = SnowflakeConnection.is_an_error
+    connection.get_query_status_throw_if_error.side_effect = (
+        lambda qid: SnowflakeConnection.get_query_status_throw_if_error(connection, qid)
+    )
+    message = "SQL execution canceled" if cancelled else _sql_error().msg
+    errno = 604 if cancelled else 1044
+    if IS_V5_DRIVER:
+        # The response is normally produced by the connector's transport.
+        response = SimpleNamespace(
+            error_message=message, error_code=errno, HasField=lambda _: True
+        )
+        statuses = [(QueryStatus.FAILED_WITH_ERROR, response)]
+        if deferred:
+            statuses.insert(0, (QueryStatus.RUNNING, response))
+        connection._get_query_status_with_response = MagicMock(side_effect=statuses)
+    else:
+        connection._async_sfqids = {}
+        connection.errorhandler = Error.default_errorhandler
+        connection.messages = []
+        connection._process_error_query_status.side_effect = (
+            lambda *args, **kwargs: SnowflakeConnection._process_error_query_status(
+                connection, *args, **kwargs
+            )
+        )
+        response = {
+            "data": {
+                "queries": [{"errorCode": errno, "errorMessage": message}],
+                "sqlState": "57014" if cancelled else "22000",
+            }
+        }
+        statuses = [(QueryStatus.FAILED_WITH_ERROR, response)]
+        if deferred:
+            statuses.insert(0, (QueryStatus.RUNNING, response))
+        connection._get_query_status.side_effect = statuses
+    cursor = SnowflakeCursor(connection)
+    connection.cursor.return_value = cursor
+    snowpark_context.configure_development_features(
+        enable_trace_sql_errors_to_dataframe=trace
+    )
+    plan = _error_plan(session)
+    context = snapshot_async_plan(plan, {PlanQueryType.QUERIES: plan.queries})
+    job = AsyncJob(
+        "job",
+        "select bad",
+        session,
+        _AsyncResultType.PANDAS if pandas_result else _AsyncResultType.COUNT,
+        _error_context=context if trace else None,
+    )
+    expected = (
+        SnowparkFetchDataException
+        if deferred and pandas_result
+        else (ProgrammingError if IS_V5_DRIVER or not deferred else DatabaseError)
+    )
+    with pytest.raises(expected) as caught:
+        job.result()
+    assert type(caught.value) is expected
+    connector_error = (
+        caught.value.__context__
+        if expected is SnowparkFetchDataException
+        else caught.value
+    )
+    assert connector_error.errno == errno
+    assert connector_error.sfqid == "job"
+    assert message in str(connector_error)
+    assert connector_error.query is None
+    assert bool(getattr(caught.value, "debug_context", None)) == (
+        trace and not cancelled
+    )
+    assert connection.get_query_status_throw_if_error.call_count == (
+        2 if IS_V5_DRIVER and deferred else 1
+    )
 
 
 class CancelQueryErrorType(Enum):

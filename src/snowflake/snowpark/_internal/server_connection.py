@@ -590,7 +590,6 @@ class ServerConnection:
         to_iter: bool = False,
         to_arrow: bool = False,
         from_query_id: bool = False,
-        preserve_sql_error: bool = False,
     ) -> Dict[str, Any]:
         qid = results_cursor.sfqid
         if to_iter:
@@ -633,8 +632,6 @@ class ServerConnection:
             except KeyboardInterrupt:
                 raise
             except BaseException as ex:
-                if preserve_sql_error and isinstance(ex, ProgrammingError):
-                    raise
                 raise SnowparkClientExceptionMessages.SERVER_FAILED_FETCH_PANDAS(
                     str(ex)
                 )
@@ -869,7 +866,11 @@ class ServerConnection:
                 from snowflake.snowpark._internal.debug_utils import snapshot_async_plan
 
                 if is_tracing_enabled(plan.session):
-                    async_error_context = snapshot_async_plan(plan, plan_queries)
+                    try:
+                        async_error_context = snapshot_async_plan(plan, plan_queries)
+                    except Exception:
+                        # Optional diagnostics must not prevent query submission.
+                        pass
             is_batch_insert = False
             for q in main_queries:
                 if isinstance(q, BatchInsertQuery):

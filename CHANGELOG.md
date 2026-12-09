@@ -18,6 +18,7 @@
 
 - Fixed a bug where `enable_trace_sql_errors_to_dataframe` in `context.configure_development_features` (Experimental) reported no Python source position when large query breakdown split a query. The source is omitted when the SQL of an operation is not rendered at the lines it was generated with, as can happen with single-line queries.
 - Fixed SQL error tracing for existing objects to respect quoted names and qualifiers and exclude the failing call from prior-reference hints.
+- Async jobs submitted with DataFrame tracing enabled now attach available source diagnostics while preserving existing exception types, messages, and metadata, including connector errors and pandas `SnowparkFetchDataException`. Jobs created from query IDs have no source context; multi-statement source mapping requires an identified failing statement.
 - Fixed schema-inference SQL error attribution to use schema-query coordinates and preserve independent diagnostic context when a context builder fails.
 - Fixed a bug where SQL error tracing, enabled with `snowflake.snowpark.context.configure_development_features(enable_trace_sql_errors_to_dataframe=True)` (Experimental), changed shared plan provenance during final-query and pre-query lookups, causing later lookups to inherit another parent's source locations.
 - Fixed input validation in `DataFrameReader.jdbc` for incomplete partition options, invalid query timeouts and missing required UDTF configuration. Package lists and pinned Snowpark versions are now preserved.
@@ -79,7 +80,6 @@
 - Fixed a bug where `DataFrameReader.table` failed when a time travel reader option was set to `None`, e.g. `option("time_travel_mode", None)` together with `option("as-of-timestamp", ...)`. Time travel options set to `None` are now treated as unset.
 - Fixed a bug where `trace_sql_errors_to_dataframe` did not map SQL syntax errors, including unexpected end-of-input errors, to the Python operation that generated the failing SQL.
 - Fixed a bug where `trace_sql_errors_to_dataframe` of `Session.debug` (Experimental) removed empty lines inside string literals of raw SQL, which changed query results.
-- Async jobs submitted with DataFrame tracing enabled now convert SQL programming errors to `SnowparkSQLException` using the submitted plan's source context. Jobs created from query IDs or submitted without tracing retain their existing exception behavior. Multi-statement source mapping requires an identified failing statement.
 - Fixed a bug in `DataFrameReader.jdbc` where a `query` that contained string literals, backslashes or newlines failed with a SQL compilation error during schema inference.
 - Fixed a bug in `DataFrameReader.jdbc` where reading failed when `DEFAULT_DDL_COLLATION` was set.
 - Fixed a bug in `DataFrameReader.jdbc` where a read with many partitions failed with `This connection has been closed`.

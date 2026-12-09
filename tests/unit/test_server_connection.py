@@ -28,9 +28,8 @@ from snowflake.snowpark.exceptions import (
 )
 
 
-@pytest.mark.parametrize("preserve", [False, True])
 @pytest.mark.parametrize("sql_error", [False, True])
-def test_pandas_async_sql_error_contract(mock_server_connection, preserve, sql_error):
+def test_pandas_async_sql_error_contract(mock_server_connection, sql_error):
     from snowflake.connector.errors import ProgrammingError
 
     cursor = MagicMock()
@@ -40,13 +39,11 @@ def test_pandas_async_sql_error_contract(mock_server_connection, preserve, sql_e
         else ValueError("conversion")
     )
     cursor.fetch_pandas_all.side_effect = error
-    expected = (
-        ProgrammingError if preserve and sql_error else SnowparkFetchDataException
-    )
-    with pytest.raises(expected):
+    with pytest.raises(SnowparkFetchDataException) as caught:
         mock_server_connection._to_data_or_iter(
-            cursor, to_pandas=True, from_query_id=True, preserve_sql_error=preserve
+            cursor, to_pandas=True, from_query_id=True
         )
+    assert caught.value.__context__ is error
 
 
 def test_wrap_exception(mock_server_connection):

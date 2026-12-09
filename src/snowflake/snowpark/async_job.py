@@ -7,9 +7,7 @@ from logging import getLogger
 from typing import TYPE_CHECKING, Iterator, List, Literal, Optional, Union
 
 import snowflake.snowpark
-from snowflake.connector.constants import QueryStatus
-from snowflake.connector.cursor import ASYNC_NO_DATA_MAX_RETRY
-from snowflake.connector.errors import DatabaseError, ProgrammingError
+from snowflake.connector.errors import DatabaseError
 from snowflake.snowpark._internal.options import pandas
 from snowflake.snowpark._internal.analyzer.analyzer_utils import result_scan_statement
 from snowflake.snowpark._internal.analyzer.snowflake_plan import (
@@ -22,7 +20,10 @@ from snowflake.snowpark._internal.utils import (
     result_set_to_iter,
     result_set_to_rows,
 )
-from snowflake.snowpark.exceptions import SnowparkSQLException
+from snowflake.snowpark.exceptions import (
+    SnowparkFetchDataException,
+    SnowparkSQLException,
+)
 from snowflake.snowpark.functions import col
 from snowflake.snowpark.row import Row
 
@@ -403,11 +404,15 @@ class AsyncJob:
                 the original result data type.
 
         Note:
-            Jobs submitted with a DataFrame tracing feature enabled convert SQL programming
-            errors to :class:`~snowflake.snowpark.exceptions.SnowparkSQLException`, using
-            the submitted plan's diagnostic snapshot and tracing flags. Later changes to
-            the global development features do not change that context. Jobs recreated
-            from a query ID do not have source context and retain connector exceptions.
+            Jobs submitted with a DataFrame tracing feature enabled retain existing
+            exception types, messages, and metadata, including connector errors and
+            :class:`~snowflake.snowpark.exceptions.SnowparkFetchDataException` from pandas
+            fetching. Available diagnostics are attached as ``debug_context`` and, on
+            Python 3.11 and later, an exception note. The submitted plan's snapshot and
+            tracing flags are used; later global feature changes do not change that
+            context. Jobs recreated from a query ID do not have source context.
+            Errors raised while consuming a returned pandas-batch iterator retain
+            their existing lazy timing and are not enriched by this method.
             For multi-statement jobs, source mapping requires the failing statement's SQL
             or a child query ID; a batch-level error alone is not attributed to a statement.
         """
@@ -416,42 +421,57 @@ class AsyncJob:
         )
         try:
             result = self._result(async_result_type)
-        except ProgrammingError as error:
-            if self._error_context is None:
-                raise
-            # Status checks often omit the SQL. Never use a later compilation or
-            # assume that a multi-statement error belongs to the final statement.
-            query = getattr(error, "query", None)
-            if query is None and self._num_statements is None:
-                if error.sfqid in (None, self.query_id):
-                    query = self._query
-            if query is None and self._num_statements is not None:
-                query_ids = self._cursor.multi_statement_savedIds
-                if error.sfqid in query_ids:
-                    queries = self._error_context._last_execution_queries[
-                        PlanQueryType.QUERIES
-                    ]
-                    if len(query_ids) == len(queries):
-                        query = queries[query_ids.index(error.sfqid)].sql
-            error.query = query
+        except (DatabaseError, SnowparkFetchDataException) as error:
+            if self._error_context is not None:
+                try:
+                    # Pandas keeps its fetch exception; its connector error is only
+                    # consulted for diagnostics, never modified or re-raised.
+                    sql_error = (
+                        error.__context__
+                        if isinstance(error, SnowparkFetchDataException)
+                        else error
+                    )
+                    if isinstance(sql_error, DatabaseError) and not getattr(
+                        error, "debug_context", None
+                    ):
+                        from snowflake.snowpark._internal.debug_utils import _same_query
 
-            @SnowflakePlan.Decorator.wrap_exception
-            def convert(plan, exception):
-                raise exception
-
-            # A batch status error without a child query identity has no reliable
-            # source coordinates. It is still converted, without invented context.
-            from snowflake.snowpark._internal.debug_utils import _same_query
-
-            submitted = self._error_context._last_execution_queries[
-                PlanQueryType.QUERIES
-            ]
-            matches = sum(
-                query is not None and _same_query(query.strip(), statement.sql)
-                for statement in submitted
-            )
-            identified = matches == 1
-            return convert(self._error_context if identified else None, error)
+                        query = getattr(sql_error, "query", None)
+                        if query is None and self._num_statements is None:
+                            if sql_error.sfqid in (None, self.query_id):
+                                query = self._query
+                        submitted = self._error_context._last_execution_queries[
+                            PlanQueryType.QUERIES
+                        ]
+                        if query is None and self._num_statements is not None:
+                            query_ids = self._cursor.multi_statement_savedIds
+                            if sql_error.sfqid in query_ids and len(query_ids) == len(
+                                submitted
+                            ):
+                                query = submitted[query_ids.index(sql_error.sfqid)].sql
+                        # Never invent source coordinates for a batch-level error,
+                        # duplicate SQL, or a result-scan failure.
+                        matches = sum(
+                            query is not None
+                            and _same_query(query.strip(), statement.sql)
+                            for statement in submitted
+                        )
+                        if matches == 1:
+                            diagnostic = SnowflakePlan.Decorator._get_debug_context(
+                                self._error_context, sql_error, query
+                            )
+                            if diagnostic:
+                                # First attribution wins if a connector reuses an
+                                # exception. Do not overwrite fields or shared notes.
+                                error.debug_context = diagnostic
+                                if hasattr(error, "add_note"):
+                                    notes = getattr(error, "__notes__", [])
+                                    if diagnostic not in notes:
+                                        error.__notes__ = [*notes, diagnostic]
+                except Exception:
+                    # Diagnostics must never replace the original result failure.
+                    pass
+            raise
 
         for action in self._post_actions:
             self._session._conn.run_query(
@@ -464,30 +484,6 @@ class AsyncJob:
 
     def _result(self, async_result_type: _AsyncResultType):
         self._cursor.get_results_from_sfqid(self.query_id)
-        if self._error_context is not None:
-            # Check failure through the status API before fetch: older connectors'
-            # deferred fetch hooks raise a generic DatabaseError instead of the
-            # ProgrammingError (with SQL diagnostics) returned by this API.
-            no_data_counter = 0
-            retry_pattern_pos = 0
-            while True:
-                status = self._session.connection.get_query_status_throw_if_error(
-                    self.query_id
-                )
-                if not self._session.connection.is_still_running(status):
-                    break
-                # Match the connector's deferred-fetch budget, including NO_DATA
-                # responses separated by running statuses (the counter is not reset).
-                if status == QueryStatus.NO_DATA:
-                    no_data_counter += 1
-                    if no_data_counter > ASYNC_NO_DATA_MAX_RETRY:
-                        raise DatabaseError(
-                            "Cannot retrieve data on the status of this query. No information returned "
-                            "from server for query '{}'"
-                        )
-                time.sleep(0.5 * ASYNC_RETRY_PATTERN[retry_pattern_pos])
-                if retry_pattern_pos < len(ASYNC_RETRY_PATTERN) - 1:
-                    retry_pattern_pos += 1
         if self._num_statements is not None:
             for _ in range(self._num_statements - 1):
                 self._cursor.nextset()
@@ -505,9 +501,6 @@ class AsyncJob:
                 )
 
         if async_result_type == _AsyncResultType.NO_RESULT:
-            if self._error_context is not None:
-                # The bounded status wait above already checked for failure.
-                return None
             # The following section is copied from python connector.
             # Later we should expose it from python connector and reuse it.
             retry_pattern_pos = 0
@@ -533,7 +526,6 @@ class AsyncJob:
                 to_pandas=True,
                 to_iter=False,
                 from_query_id=True,
-                preserve_sql_error=self._error_context is not None,
             )["data"]
         elif async_result_type == _AsyncResultType.PANDAS_BATCH:
             result = self._session._conn._to_data_or_iter(
@@ -541,7 +533,6 @@ class AsyncJob:
                 to_pandas=True,
                 to_iter=True,
                 from_query_id=True,
-                preserve_sql_error=self._error_context is not None,
             )["data"]
         else:
             result_data = self._cursor.fetchall()
