@@ -2098,6 +2098,154 @@ def test_cached_plan_diagnostics_require_known_interval_owner(
     )
 
 
+@pytest.mark.parametrize("cte", [False, True])
+@pytest.mark.parametrize("clone", [None, copy.copy, copy.deepcopy])
+@pytest.mark.parametrize("late_error", [False, True])
+def test_lqb_limit_over_sort_preserves_filter_owner(
+    offline_compiler_session, cte, clone, late_error, request
+):
+    session = offline_compiler_session
+    session.sql_simplifier_enabled = False
+    session._cte_optimization_enabled = cte
+    session._enable_multiline_queries()
+    df = session.sql("SELECT 1 AS A")
+    if not late_error:
+        df = df.filter(col("LIMIT_CHILD_BAD") > 0)
+        df._plan.df_trace_nodes = [_trace_node(10)]
+    for index in range(14):
+        if late_error and index == 12:
+            df = df.filter(col("LIMIT_CHILD_BAD") > 0)
+            df._plan.df_trace_nodes = [_trace_node(10)]
+        df = df.filter(col("A") > index).sort("A").limit(100 - index)
+        df._plan.df_trace_nodes = [_trace_node(100 + index)]
+    plan = clone(df._plan) if clone else df._plan
+    queries = plan.execution_queries[PlanQueryType.QUERIES]
+    assert len(queries) == 3
+    request.getfixturevalue("cached_plan_no_resolution")
+    hits = 0
+    for query in queries:
+        sql = query.sql.strip()
+        for match in re.finditer('"LIMIT_CHILD_BAD"', sql):
+            offset = match.start()
+            line = sql.count("\n", 0, offset) + 1
+            position = offset - sql.rfind("\n", 0, offset) - 1
+            message = get_python_source_from_sql_error(
+                plan,
+                f"SQL compilation error: error line {line} at position {position}",
+                sql,
+            )
+            assert re.findall(r"f\.py: line (\d+)", message) == ["10"]
+            hits += 1
+    assert hits
+
+
+@pytest.mark.parametrize(
+    "operation", ["limit_sort", "limit_append", "sort_append", "limit"]
+)
+@pytest.mark.parametrize("cache", ["valid", "different", "missing"])
+@pytest.mark.parametrize("child_layout", ["last_line", "earlier_line"])
+def test_cached_appended_unary_ownership(
+    offline_compiler_session, operation, cache, child_layout, request
+):
+    from snowflake.snowpark._internal.analyzer.expression import Literal
+    from snowflake.snowpark._internal.analyzer.snowflake_plan_node import Limit
+    from snowflake.snowpark._internal.analyzer.sort_expression import (
+        SortOrder,
+        Ascending,
+    )
+    from snowflake.snowpark._internal.analyzer.unary_plan_node import Sort
+
+    session = offline_compiler_session
+    session.sql_simplifier_enabled = False
+    session._enable_multiline_queries()
+    child = session.sql(
+        "SELECT\n 1 AS CHILD_BAD"
+        + ("\nFROM source_table" if child_layout == "earlier_line" else "")
+    )._plan
+    child.df_trace_nodes = [_trace_node(10)]
+    if operation == "limit_sort":
+        child = session._analyzer.resolve(
+            Sort([SortOrder(col("CHILD_BAD")._expression, Ascending())], child)
+        )
+        child.df_trace_nodes = [_trace_node(20)]
+    source = (
+        Sort([SortOrder(col("SORT_BAD")._expression, Ascending())], child, True)
+        if operation == "sort_append"
+        else Limit(Literal(5), Literal(0), child, operation == "limit_append")
+    )
+    plan = session._analyzer.resolve(source)
+    plan.df_trace_nodes = [_trace_node(30)]
+    sql = plan.queries[-1].sql
+    child_sql = child.queries[-1].sql
+    if cache == "different":
+        child.queries[-1].sql = child_sql.replace("CHILD_BAD", "STALE_BAD")
+    elif cache == "missing":
+        child.queries[-1].query_line_intervals = []
+    before = [
+        (
+            node.df_trace_nodes,
+            node.queries[-1].sql,
+            list(node.queries[-1].query_line_intervals),
+        )
+        for node in (plan, child)
+    ]
+    request.getfixturevalue("cached_plan_no_resolution")
+    child_line = sql.count("\n", 0, sql.index("CHILD_BAD"))
+    result = _get_cached_plan_from_line_number(plan, child_line)
+    if cache != "valid" or (
+        operation == "limit_append" and child_layout == "last_line"
+    ):
+        # LIMIT shares the child's last line; line-only metadata cannot choose
+        # between the child's expression and the appended LIMIT/OFFSET.
+        assert result is None
+    else:
+        assert result is not None
+        assert result[1][0].src.start_line == 10
+    own_line = sql.count(
+        "\n", 0, sql.index("SORT_BAD" if operation == "sort_append" else "LIMIT")
+    )
+    own = _get_cached_plan_from_line_number(plan, own_line)
+    if operation in ("limit_sort", "limit_append") or (
+        operation == "sort_append" and cache == "different"
+    ):
+        assert own is None
+    else:
+        assert own == (plan, plan.df_trace_nodes)
+    assert before == [
+        (
+            node.df_trace_nodes,
+            node.queries[-1].sql,
+            list(node.queries[-1].query_line_intervals),
+        )
+        for node in (plan, child)
+    ]
+
+
+@pytest.mark.parametrize("clone", [None, copy.copy, copy.deepcopy])
+def test_cached_limit_ownership_keeps_join_siblings_separate(
+    offline_compiler_session, clone, request
+):
+    session = offline_compiler_session
+    session.sql_simplifier_enabled = False
+    session._enable_multiline_queries()
+    left = session.sql("SELECT 1 AS A").filter(col("LEFT_BAD") > 0)
+    left._plan.df_trace_nodes = [_trace_node(10)]
+    right = session.sql("SELECT 1 AS B").filter(col("RIGHT_BAD") > 0)
+    right._plan.df_trace_nodes = [_trace_node(20)]
+    left = left.sort("A").limit(5)
+    right = right.sort("B").limit(6)
+    df = left.cross_join(right).filter(col("ROOT_BAD") > 0)
+    df._plan.df_trace_nodes = [_trace_node(30)]
+    plan = clone(df._plan) if clone else df._plan
+    sql = plan.queries[-1].sql
+    request.getfixturevalue("cached_plan_no_resolution")
+    for token, expected in (("LEFT_BAD", 10), ("RIGHT_BAD", 20), ("ROOT_BAD", 30)):
+        line = sql.count("\n", 0, sql.index(token))
+        result = _get_cached_plan_from_line_number(plan, line)
+        assert result is not None
+        assert result[1][0].src.start_line == expected
+
+
 def test_lqb_nonsimplifier_unary_partition_is_precise(offline_compiler_session):
     session = offline_compiler_session
     session.sql_simplifier_enabled = False

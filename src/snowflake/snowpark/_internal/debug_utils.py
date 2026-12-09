@@ -728,6 +728,10 @@ def _get_cached_plan_from_line_number(
         SetStatement,
     )
 
+    from snowflake.snowpark._internal.analyzer.snowflake_plan import SnowflakePlan
+    from snowflake.snowpark._internal.analyzer.snowflake_plan_node import Limit
+    from snowflake.snowpark._internal.analyzer.unary_plan_node import Sort
+
     trace_nodes = None
     while True:
         if plan.df_trace_nodes:
@@ -786,6 +790,36 @@ def _get_cached_plan_from_line_number(
             # These renderers do not emit child UUID intervals. A self-owned
             # interval cannot identify which operand caused the error.
             return None
+        if (
+            isinstance(source, Limit)
+            and (
+                source.is_limit_append
+                or (
+                    isinstance(source.child, SnowflakePlan)
+                    and isinstance(source.child.source_plan, Sort)
+                )
+            )
+        ) or (isinstance(source, Sort) and source.is_order_by_append):
+            # Append renderers omit child markers, so even a self-owned interval
+            # includes child SQL. Descend only through its exact cached prefix.
+            children = plan.children_plan_nodes
+            if len(children) != 1:
+                return None
+            child = children[0]
+            child_sql = _cached_sql(child)
+            if not child_sql or not plan.queries[-1].sql.startswith(child_sql):
+                return None
+            child_end_line = child_sql.count("\n")
+            if line_number < child_end_line or (
+                line_number == child_end_line
+                and plan.queries[-1].sql[len(child_sql) :].startswith("\n")
+            ):
+                plan = child
+                continue
+            if line_number == child_end_line:
+                # LIMIT may share the child's last line. Without column offsets
+                # neither owner is proven, even when the prefix matches.
+                return None
         if interval.uuid == plan.uuid or (
             isinstance(source, Selectable) and interval.uuid == source.uuid
         ):
