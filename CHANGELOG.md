@@ -11,7 +11,7 @@
 #### Improvements
 
 - Removed the experimental `Session.debug` API.
-- `enable_trace_sql_errors_to_dataframe` in `snowflake.snowpark.context.configure_development_features` (Experimental) now reports the mapped Python source under a `DataFrame operation that produced the failing SQL:` heading, as `File "<path>", line N` (or `lines N-M`) followed by the source code of the operation, for both line-numbered and line-less SQL errors. The `--- Additional Debug Information ---` separator is no longer added before the debug information of an error.
+- SQL error tracing now displays the mapped DataFrame operation's Python source code and location for errors with or without SQL line numbers. Removed the `Additional Debug Information` separator.
 - The `DataFrameReader.documents()` (Private Preview) docstring now recommends raising the warehouse's `MAX_CONCURRENCY_LEVEL` to read more documents at the same time, since a larger warehouse does not help throughput.
 - Improved the `DataFrameReader.documents()` (Private Preview) docstring: it now describes what the reader does for you, how stage paths are matched, the type of each output column, and has a call-transcript schema example.
 
