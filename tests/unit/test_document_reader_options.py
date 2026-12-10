@@ -8,6 +8,7 @@ from snowflake.snowpark._internal.document_reader_options import (
     _DEFAULT_CORRUPT_RECORD_COLUMN,
     DocumentReaderOptions,
     ExtractionSpec,
+    split_column_reference,
 )
 from snowflake.snowpark.exceptions import SnowparkDataframeReaderException
 from snowflake.snowpark.types import BooleanType, DoubleType, LongType, StringType
@@ -867,3 +868,84 @@ class TestDocumentedNonGuards:
         # is a no-op, not a guarded combination.
         options = _build_direct(page_filter=[{"start": 0, "end": 1}], parse_mode="none")
         assert options.parse_enabled is False
+
+
+# ---------------------------------------------------------------------------
+# PROCESSED_FILES_COLUMN -- a fully qualified DATABASE.SCHEMA.TABLE.COLUMN reference.
+# ---------------------------------------------------------------------------
+
+
+class TestProcessedFilesColumn:
+    def test_unset_by_default(self):
+        assert _build({}).processed_files_column is None
+        assert _build({"PROCESSED_FILES_COLUMN": None}).processed_files_column is None
+
+    def test_a_fully_qualified_reference_is_kept_as_given(self):
+        reference = "DB.SCH.INVOICE_RESULTS.FILE_NAME"
+        options = _build({"PROCESSED_FILES_COLUMN": reference})
+        assert options.processed_files_column == reference
+
+    def test_it_works_with_a_schema_or_a_prompt(self):
+        reference = "DB.SCH.T.C"
+        assert (
+            _build(
+                {"SCHEMA": FLAT_SCHEMA, "PROCESSED_FILES_COLUMN": reference}
+            ).processed_files_column
+            == reference
+        )
+        assert (
+            _build(
+                {"PROMPT": "Summarize.", "PROCESSED_FILES_COLUMN": reference}
+            ).processed_files_column
+            == reference
+        )
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "FILE_NAME",
+            "T.FILE_NAME",
+            "SCH.T.FILE_NAME",
+            "A.B.C.D.E",
+            "DB..T.C",
+            ".SCH.T.C",
+            "DB.SCH.T.",
+            "DB.SCH.T. ",
+            '"DB.SCH.T.C',
+            "",
+            "   ",
+        ],
+    )
+    def test_a_reference_that_is_not_fully_qualified_raises_1120(self, value):
+        error = _expect_error("1120", {"PROCESSED_FILES_COLUMN": value})
+        assert "processed_files_column" in error.message
+        assert "DATABASE.SCHEMA.TABLE.COLUMN" in error.message
+
+    @pytest.mark.parametrize("value", [42, True, ["DB.SCH.T.C"], {"a": "b"}])
+    def test_a_non_string_raises_1120(self, value):
+        error = _expect_error("1120", {"PROCESSED_FILES_COLUMN": value})
+        assert repr(value) in error.message
+
+
+class TestSplitColumnReference:
+    @pytest.mark.parametrize(
+        "reference, expected",
+        [
+            ("DB.SCH.T.C", ("DB.SCH.T", "C")),
+            ("db.sch.t.c", ("db.sch.t", "c")),
+            (" DB . SCH . T . C ", ("DB.SCH.T", "C")),
+            (
+                '"my db"."my.sch"."T"."file name"',
+                ('"my db"."my.sch"."T"', '"file name"'),
+            ),
+            ('DB.SCH."a.b"."c.d"', ('DB.SCH."a.b"', '"c.d"')),
+        ],
+    )
+    def test_splits_off_the_column(self, reference, expected):
+        assert split_column_reference(reference) == expected
+
+    @pytest.mark.parametrize(
+        "reference", ["C", "T.C", "S.T.C", "A.B.C.D.E", "DB..T.C", '"DB.SCH.T.C']
+    )
+    def test_anything_else_is_none(self, reference):
+        assert split_column_reference(reference) is None

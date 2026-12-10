@@ -69,6 +69,25 @@ _RESERVED_OUTPUT_COLUMNS = frozenset(
 )
 
 
+def split_column_reference(reference: str) -> Optional[Tuple[str, str]]:
+    """``(table name, column name)`` of a fully qualified ``DATABASE.SCHEMA.TABLE.COLUMN``
+    reference, each part either unquoted or double-quoted (a quoted part may contain
+    dots), or None when it does not have exactly those four non-empty parts."""
+    parts = []
+    start = 0
+    in_quotes = False
+    for i, char in enumerate(reference):
+        if char == '"':
+            in_quotes = not in_quotes
+        elif char == "." and not in_quotes:
+            parts.append(reference[start:i].strip())
+            start = i + 1
+    parts.append(reference[start:].strip())
+    if in_quotes or len(parts) != 4 or not all(parts):
+        return None
+    return ".".join(parts[:3]), parts[3]
+
+
 @dataclass
 class ExtractionSpec:
     """A response_format option, normalized once: the output field names it implies
@@ -171,6 +190,9 @@ class DocumentReaderOptions:
     extraction_engine: str = "ai_complete"
     extraction: Optional[ExtractionSpec] = None
     prompt: Optional[str] = None
+    # Column of file names already processed, as DATABASE.SCHEMA.TABLE.COLUMN: files whose
+    # path relative to the directory being read is in it are not read again.
+    processed_files_column: Optional[str] = None
     # The session's PYTHON_SNOWPARK_DOCUMENTS_TOKEN_USAGE switch: False reads without
     # asking AI_COMPLETE for its usage, with no TOKEN_COLUMNS, as reads did before they
     # were added.
@@ -255,8 +277,8 @@ class DocumentReaderOptions:
         external_stages: Any = True,
         heic_conversion: Any = True,
     ) -> "DocumentReaderOptions":
-        """The user options are SCHEMA and PROMPT; any other key is ignored, because
-        everything else is chosen by the reader. ``token_usage``,
+        """The user options are SCHEMA, PROMPT and PROCESSED_FILES_COLUMN; any other key
+        is ignored, because everything else is chosen by the reader. ``token_usage``,
         ``external_stages`` and ``heic_conversion`` are the session's
         PYTHON_SNOWPARK_DOCUMENTS_TOKEN_USAGE,
         PYTHON_SNOWPARK_DOCUMENTS_EXTERNAL_STAGES and
@@ -267,6 +289,7 @@ class DocumentReaderOptions:
                 cls._validated_schema(cur_options.get("SCHEMA"))
             ),
             prompt=cls._validated_prompt(cur_options),
+            processed_files_column=cls._validated_processed_files_column(cur_options),
             token_usage=cls._token_usage_on(token_usage),
             external_stages=cls._switch_on(external_stages),
             heic_conversion=cls._switch_on(heic_conversion),
@@ -312,6 +335,22 @@ class DocumentReaderOptions:
         if not isinstance(value, str) or not value.strip():
             raise SnowparkClientExceptionMessages.DF_DOCUMENTS_INVALID_OPTION_TYPE(
                 "prompt", value, "a non-empty string"
+            )
+        return value
+
+    @staticmethod
+    def _validated_processed_files_column(cur_options: Dict[str, Any]) -> Optional[str]:
+        """The PROCESSED_FILES_COLUMN option, unchanged, or None when it is not set. A
+        value that is not a fully qualified DATABASE.SCHEMA.TABLE.COLUMN reference is
+        refused."""
+        value = cur_options.get("PROCESSED_FILES_COLUMN")
+        if value is None:
+            return None
+        if not isinstance(value, str) or split_column_reference(value) is None:
+            raise SnowparkClientExceptionMessages.DF_DOCUMENTS_INVALID_OPTION_TYPE(
+                "processed_files_column",
+                value,
+                "a fully qualified column reference (DATABASE.SCHEMA.TABLE.COLUMN)",
             )
         return value
 

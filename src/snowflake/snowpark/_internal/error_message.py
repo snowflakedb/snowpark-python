@@ -253,6 +253,25 @@ class SnowparkClientExceptionMessages:
             error_code="1120",
         )
 
+    @staticmethod
+    def DF_DOCUMENTS_PROCESSED_FILES_COLUMN_UNREADABLE(
+        reference: str, reason: str
+    ) -> SnowparkDataframeReaderException:
+        return SnowparkDataframeReaderException(
+            f"Cannot read the processed_files_column {reference!r}: {reason}",
+            error_code="1121",
+        )
+
+    @staticmethod
+    def DF_DOCUMENTS_PROCESSED_FILES_COLUMN_NOT_STRING(
+        reference: str, data_type: Any
+    ) -> SnowparkDataframeReaderException:
+        return SnowparkDataframeReaderException(
+            f"The processed_files_column {reference!r} must be a string column of "
+            f"file names, but it is {data_type}.",
+            error_code="1122",
+        )
+
     # Plan Analysis error codes 02XX
 
     @staticmethod

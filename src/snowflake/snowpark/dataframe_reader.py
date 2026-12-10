@@ -1540,6 +1540,10 @@ class DataFrameReader:
             - ``prompt``: instructions for the extraction. With a ``schema`` it guides
               how the fields are extracted. Without one, the answer to the prompt is
               returned as text.
+            - ``processed_files_column``: a string column that holds the names of files
+              to skip, as ``DATABASE.SCHEMA.TABLE.COLUMN``. A file whose path relative
+              to the directory in ``path`` is exactly one of those names is not read,
+              so it costs nothing and gets no row. See the note below.
 
         The returned DataFrame has one row per document. Its columns, in order, depend on
         whether the read parses or extracts:
@@ -1576,6 +1580,18 @@ class DataFrameReader:
         describing what went wrong, and ``NULL`` when the document succeeded. A read
         stops early with an error when most of its documents fail, or when document
         extraction is not available to the account.
+
+        Note:
+            ``processed_files_column`` lets you decide, on every run, which files to skip.
+            Names are matched against the path relative to the directory in ``path``,
+            without the stage or that directory: with ``@mystage/invoices/``, ``a.pdf``
+            skips ``invoices/a.pdf`` but not ``invoices/2026/a.pdf``, which is named
+            ``2026/a.pdf``. Duplicate and ``NULL`` names are ignored, and matching is
+            case-sensitive. A name counts as processed even if the file changed: to read
+            a file again, leave its name out of the column. The reference must be fully
+            qualified, and a table or column that cannot be read, or a column that is not
+            a string, raises an error before any file is read. Without the option, every
+            file is read.
 
         Note:
             When ``documents()`` is called from inside a stored procedure, that
@@ -1663,6 +1679,22 @@ class DataFrameReader:
             ...     "SOURCE_FILE", "CALL_TYPE", "SENTIMENT", "RESOLVED",
             ...     "INPUT_TOKENS", "OUTPUT_TOKENS", '"_document_error"',
             ... ).show()
+
+            >>> # Read only the invoices that are not in the results table yet. The table's
+            >>> # FILE_NAME column holds each file's path relative to the directory read,
+            >>> # so a daily job appends only new files and the same table is its skip list.
+            >>> from snowflake.snowpark.functions import col, fl_get_relative_path, substring
+            >>> table = "FINANCE.AP.INVOICE_EXTRACTIONS"  # doctest: +SKIP
+            >>> df = (  # doctest: +SKIP
+            ...     session.read.option("schema", invoice_schema)
+            ...     .option("processed_files_column", f"{table}.FILE_NAME")
+            ...     .documents("@FINANCE.AP.VENDOR_DOCS/invoices/")
+            ...     .with_column(
+            ...         "FILE_NAME",
+            ...         substring(fl_get_relative_path(col("SOURCE_FILE")), len("invoices/") + 1),
+            ...     )
+            ... )
+            >>> df.write.save_as_table(table, mode="append")  # doctest: +SKIP
         """
         if isinstance(self._session._conn, MockServerConnection):
             self._session._conn.log_not_supported_error(

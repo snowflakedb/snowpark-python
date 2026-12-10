@@ -3948,3 +3948,127 @@ class TestZeroPagesAndPlanningErrors:
         file = _pdf_state("@s/a.pdf", pages=3)
         assert _doc_extraction(_FakeSession()).plan_large_files([file]) == []
         assert file.errors == ["could not plan the file: bad sizes"]
+
+
+# ---------------------------------------------------------------------------
+# Skipping processed files -- a file whose path relative to the directory read is, exactly,
+# a name the processed query returns is not read.
+# ---------------------------------------------------------------------------
+
+
+class _SkipSession:
+    """Answers the processed query with ``names`` (one-column rows) and LIST with
+    ``listed``."""
+
+    def __init__(self, names, listed=()) -> None:
+        self.names, self.listed = names, listed
+        self.queries = []
+
+    def sql(self, query, params=None):
+        self.queries.append(query)
+        if query == "PROCESSED":
+            return _Result(rows=[(name,) for name in self.names])
+        return _Result(rows=[{"name": name} for name in self.listed])
+
+
+class TestSkipProcessed:
+    PATH = "@DB.SCH.INVOICE_STAGE/invoices/"
+
+    def _skip(self, names, files, path=PATH, query="PROCESSED"):
+        listed = [(f"@DB.SCH.INVOICE_STAGE/{name}", 1) for name in files]
+        kept = _doc_extraction(_SkipSession(names)).skip_processed(listed, path, query)
+        return [name.split("/", 1)[1] for name, _ in kept]
+
+    def test_the_proposals_example(self):
+        # FILE_NAME holds a.pdf, a.pdf, 2026/b.pdf and NULL.
+        names = ["a.pdf", "a.pdf", "2026/b.pdf", None]
+        kept = self._skip(
+            names,
+            ["invoices/a.pdf", "invoices/2026/a.pdf", "invoices/2026/b.pdf"],
+        )
+        assert kept == ["invoices/2026/a.pdf"]
+
+    def test_a_name_must_match_the_whole_relative_path(self):
+        files = ["invoices/a.pdf", "invoices/xa.pdf", "invoices/a.pdf.bak"]
+        assert self._skip(["a.pdf"], files) == [
+            "invoices/xa.pdf",
+            "invoices/a.pdf.bak",
+        ]
+
+    def test_names_are_not_prefixed_with_the_stage_or_directory(self):
+        files = ["invoices/a.pdf"]
+        for name in ["invoices/a.pdf", "@DB.SCH.INVOICE_STAGE/invoices/a.pdf"]:
+            assert self._skip([name], files) == files
+
+    def test_names_are_case_sensitive(self):
+        assert self._skip(["A.PDF"], ["invoices/a.pdf"]) == ["invoices/a.pdf"]
+
+    def test_no_names_skips_nothing(self):
+        files = ["invoices/a.pdf", "invoices/b.pdf"]
+        assert self._skip([], files) == files
+        assert self._skip([None], files) == files
+
+    def test_relative_to_a_stage_root_read(self):
+        assert self._skip(
+            ["a.pdf"], ["a.pdf", "x/a.pdf"], path="@DB.SCH.INVOICE_STAGE"
+        ) == ["x/a.pdf"]
+
+    def test_a_path_that_names_one_file_is_relative_to_its_directory(self):
+        files = ["invoices/a.pdf", "invoices/b.pdf"]
+        assert self._skip(["b.pdf"], files, path=self.PATH + "b.pdf") == [
+            "invoices/a.pdf"
+        ]
+
+    def test_an_empty_query_runs_nothing_and_keeps_everything(self):
+        session = _SkipSession(["a.pdf"])
+        listed = [("@s/a.pdf", 1)]
+        assert _doc_extraction(session).skip_processed(listed, "@s/", "") == listed
+        assert session.queries == []
+
+
+class TestRunSkipsProcessedFiles:
+    def test_only_the_files_not_in_the_processed_names_are_read(self, monkeypatch):
+        class Session(_RunSession):
+            def sql(self, query, params=None):
+                if query == "PROCESSED":
+                    return _Result(rows=[("done.pdf",), (None,), ("sub/old.pdf",)])
+                if query.startswith("LIST"):
+                    return _Result(
+                        rows=[
+                            {"name": f"s/dir/{name}"}
+                            for name in [
+                                "done.pdf",
+                                "new.pdf",
+                                "sub/old.pdf",
+                                "sub/new.pdf",
+                            ]
+                        ]
+                    )
+                return super().sql(query, params)
+
+        files = {name: _pdf_bytes(1) for name in ["done.pdf", "new.pdf", "old.pdf"]}
+        session = Session(files, lambda _: _answer({STATUS_FIELD: {"complete": True}}))
+        monkeypatch.setattr(
+            DocumentExtraction,
+            "read_bytes",
+            staticmethod(lambda name: _pdf_bytes(1)),
+        )
+        rows, _ = proc.run(
+            session,
+            "@s/dir/",
+            json.dumps(_RUN_SCHEMA),
+            "Extract.",
+            json.dumps(["m1"]),
+            json.dumps(_BUDGETS),
+            30,
+            "@stage",
+            True,
+            True,
+            True,
+            "PROCESSED",
+        )
+        assert sorted(session.calls) == ["@s/dir/new.pdf", "@s/dir/sub/new.pdf"]
+        assert sorted(row[0] for row in rows) == [
+            "@s/dir/new.pdf",
+            "@s/dir/sub/new.pdf",
+        ]

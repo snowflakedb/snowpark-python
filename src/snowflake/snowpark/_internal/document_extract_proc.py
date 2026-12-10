@@ -1068,6 +1068,24 @@ def external_stage_url(session: Session, stage: str) -> Optional[str]:
     return None
 
 
+def relative_prefix(path: str) -> str:
+    """What a file's stage reference (see ``qualify_listed_name``) starts with that a name
+    in ``processed_files_column`` leaves out: the stage and the directories of ``path`` up
+    to its last ``/``, so ``@s/invoices/`` and ``@s/invoices/a.pdf`` both give
+    ``@s/invoices/``. A copy of ``relative_prefix`` in ``document_reader.py``, which
+    cannot import this file."""
+    in_quotes = False
+    end = len(path)
+    for i, char in enumerate(path):
+        if char == '"':
+            in_quotes = not in_quotes
+        elif char == "/" and not in_quotes:
+            end = i
+            break
+    rest = path[end + 1 :]
+    return f"{split_stage(path)[0]}/{rest[: rest.rfind('/') + 1]}"
+
+
 def qualify_listed_name(
     path: str, listed_name: str, stage_url: Optional[str] = None
 ) -> str:
@@ -1693,6 +1711,25 @@ class DocumentExtraction:
             for row in self.session.sql(f"LIST {quote_stage_path(path)}").collect()
         ]
 
+    def skip_processed(
+        self,
+        listed: List[Tuple[str, Optional[int]]],
+        path: str,
+        processed_query: str,
+    ) -> List[Tuple[str, Optional[int]]]:
+        """``listed`` without the files whose path relative to ``path``'s directory (see
+        ``relative_prefix``) is, exactly, a name ``processed_query`` returns; a null
+        name matches nothing. ``listed`` as it is when ``processed_query`` is empty."""
+        if not processed_query:
+            return listed
+        done = {row[0] for row in self.session.sql(processed_query).collect()}
+        prefix = relative_prefix(path)
+        return [
+            (name, size)
+            for name, size in listed
+            if not (name.startswith(prefix) and name[len(prefix) :] in done)
+        ]
+
     def load_files(
         self, listed: List[Tuple[str, Optional[int]]], max_calls_per_file: int
     ) -> List[FileState]:
@@ -2073,6 +2110,7 @@ def run(
     show_details: bool = True,
     external_stages: bool = True,
     heic_conversion: bool = True,
+    processed_query: str = "",
 ) -> DataFrame:
     """Extract the schema's fields from every file under ``path``; one output row per
     file, however many AI_COMPLETE calls it took.
@@ -2097,6 +2135,9 @@ def run(
         heic_conversion: whether HEIC and HEIF images are converted to JPEG; False
             (the session's HEIC switch off) rejects them as unsupported file types,
             without registering the converter UDF.
+        processed_query: a query returning the names of files already processed, each
+            relative to the directory of ``path`` (``skip_processed``), or "" to read
+            every file.
 
     Raises:
         NoModelAvailable (a RuntimeError): AI_COMPLETE knows none of ``models`` (not
@@ -2129,7 +2170,9 @@ def run(
         heic_conversion,
     )
     # 1. List the files under the path, with their sizes.
-    listed = extraction.list_files(path)
+    listed = extraction.skip_processed(
+        extraction.list_files(path), path, processed_query
+    )
     # 2. For each batch of files: read them, plan the first page ranges (planned for
     # large files, whole for the rest), and extract until no range is left; each file
     # collects its parts and errors. Only one batch's bytes are held at a time.

@@ -7,6 +7,7 @@
 #### New Features
 
 - `DataFrameReader.documents()` (Private Preview) reads with a schema now support `.heic` and `.heif` images, the format phones save photos in. Each one is converted to a JPEG before it is sent to `AI_COMPLETE`, which does not accept HEIC.
+- Added the `processed_files_column` option to `DataFrameReader.documents()` (Private Preview) to skip files that were already processed. Set it to a string column of file names as `DATABASE.SCHEMA.TABLE.COLUMN`, for example the file name column of the table the previous run's results were saved to. A file whose path relative to the directory being read is in that column is not read again, so it costs nothing. Duplicate and `NULL` names are ignored, and the option is validated before any file is read.
 
 #### Improvements
 
