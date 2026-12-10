@@ -1,18 +1,18 @@
 # Release History
 
-## 1.60.0 (TBD)
+## 1.60.0 (2026-12-09)
 
 ### Snowpark Python API Updates
 
 #### New Features
 
-- `DataFrameReader.documents()` (Private Preview) reads with a schema now support `.heic` and `.heif` images, the format phones save photos in. Each one is converted to a JPEG before it is sent to `AI_COMPLETE`, which does not accept HEIC.
+- `DataFrameReader.documents()` (Private Preview) reads with a schema now support `.heic` and `.heif` images.
 
 #### Improvements
 
 - Removed the experimental `Session.debug` API.
 - The `DataFrameReader.documents()` (Private Preview) docstring now recommends raising the warehouse's `MAX_CONCURRENCY_LEVEL` to read more documents at the same time, since a larger warehouse does not help throughput.
-- Improved the `DataFrameReader.documents()` (Private Preview) docstring: it now describes what the reader does for you, how stage paths are matched, the type of each output column, and has a call-transcript schema example.
+- Improved the `DataFrameReader.documents()` (Private Preview) docstring with more detailed descriptions and examples.
 
 #### Bug Fixes
 
