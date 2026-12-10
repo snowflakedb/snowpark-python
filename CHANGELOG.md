@@ -1,18 +1,12 @@
 # Release History
 
-## 1.60.0 (TBD)
+## 1.61.0 (TBD)
 
 ### Snowpark Python API Updates
 
 #### New Features
 
-- `DataFrameReader.documents()` (Private Preview) reads with a schema now support `.heic` and `.heif` images, the format phones save photos in. Each one is converted to a JPEG before it is sent to `AI_COMPLETE`, which does not accept HEIC.
-
 #### Improvements
-
-- Removed the experimental `Session.debug` API.
-- The `DataFrameReader.documents()` (Private Preview) docstring now recommends raising the warehouse's `MAX_CONCURRENCY_LEVEL` to read more documents at the same time, since a larger warehouse does not help throughput.
-- Improved the `DataFrameReader.documents()` (Private Preview) docstring: it now describes what the reader does for you, how stage paths are matched, the type of each output column, and has a call-transcript schema example.
 
 #### Bug Fixes
 
@@ -21,6 +15,23 @@
 - Fixed missing Python source locations for async query failures when SQL error tracing is enabled with `context.configure_development_features(enable_trace_sql_errors_to_dataframe=True)` (Experimental).
 - Fixed schema-inference SQL error attribution to use schema-query coordinates and preserve independent diagnostic context when a context builder fails.
 - Fixed a bug where SQL error tracing, enabled with `snowflake.snowpark.context.configure_development_features(enable_trace_sql_errors_to_dataframe=True)` (Experimental), changed shared plan provenance during final-query and pre-query lookups, causing later lookups to inherit another parent's source locations.
+
+## 1.60.0 (2026-12-09)
+
+### Snowpark Python API Updates
+
+#### New Features
+
+- `DataFrameReader.documents()` (Private Preview) reads with a schema now support `.heic` and `.heif` images.
+
+#### Improvements
+
+- Removed the experimental `Session.debug` API.
+- The `DataFrameReader.documents()` (Private Preview) docstring now recommends raising the warehouse's `MAX_CONCURRENCY_LEVEL` to read more documents at the same time, since a larger warehouse does not help throughput.
+- Improved the `DataFrameReader.documents()` (Private Preview) docstring with more detailed descriptions and examples.
+
+#### Bug Fixes
+
 - Fixed input validation in `DataFrameReader.jdbc` for incomplete partition options, invalid query timeouts and missing required UDTF configuration. Package lists and pinned Snowpark versions are now preserved.
 - Hardened credential handling in `DataFrameReader.jdbc`: credentials come from Snowflake secrets, unsupported connection syntax is rejected, and driver error details are suppressed. Fixed special-character escaping in generated Java.
 - Fixed a bug in `DataFrameReader.jdbc` where `session_init_statement` and `query_timeout` were not applied during schema inference.
