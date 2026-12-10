@@ -18,7 +18,7 @@
 
 - Fixed a bug where `enable_trace_sql_errors_to_dataframe` in `context.configure_development_features` (Experimental) reported no Python source position when large query breakdown split a query. The source is omitted when the SQL of an operation is not rendered at the lines it was generated with, as can happen with single-line queries.
 - Fixed SQL error tracing for existing objects to respect quoted names and qualifiers and exclude the failing call from prior-reference hints.
-- Fixed missing source diagnostics for async query failures when DataFrame tracing is enabled.
+- Fixed missing Python source locations for async query failures when SQL error tracing is enabled with `context.configure_development_features(enable_trace_sql_errors_to_dataframe=True)` (Experimental).
 - Fixed schema-inference SQL error attribution to use schema-query coordinates and preserve independent diagnostic context when a context builder fails.
 - Fixed a bug where SQL error tracing, enabled with `snowflake.snowpark.context.configure_development_features(enable_trace_sql_errors_to_dataframe=True)` (Experimental), changed shared plan provenance during final-query and pre-query lookups, causing later lookups to inherit another parent's source locations.
 - Fixed input validation in `DataFrameReader.jdbc` for incomplete partition options, invalid query timeouts and missing required UDTF configuration. Package lists and pinned Snowpark versions are now preserved.
