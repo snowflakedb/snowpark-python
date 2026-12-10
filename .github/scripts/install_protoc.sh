@@ -53,7 +53,15 @@ downloadProtoc() {
   mkdir ${HOME}/local
 
   curl -L -o "${PROTOC_ZIP}" "${URL}"
-  unzip -o "${PROTOC_ZIP}" -d  ${HOME}/local
+  # Some runner images (e.g. windows-2025-vs2026) do not ship unzip in Git Bash.
+  if command -v unzip &> /dev/null; then
+    unzip -o "${PROTOC_ZIP}" -d  ${HOME}/local
+  elif command -v 7z &> /dev/null; then
+    7z x -y "${PROTOC_ZIP}" -o"${HOME}/local"
+  else
+    python -m zipfile -e "${PROTOC_ZIP}" ${HOME}/local
+    chmod +x ${HOME}/local/bin/protoc*
+  fi
   echo "$HOME/local/bin" >> $GITHUB_PATH
 }
 
