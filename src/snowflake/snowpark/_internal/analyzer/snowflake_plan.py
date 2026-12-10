@@ -10,7 +10,7 @@ import sys
 import uuid as uuid_lib
 from collections import defaultdict, deque
 from enum import Enum
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cached_property
 from typing import (
     TYPE_CHECKING,
@@ -144,6 +144,7 @@ from snowflake.snowpark._internal.utils import (
 from snowflake.snowpark.row import Row
 from snowflake.snowpark.types import StructType
 import snowflake.snowpark.context as context
+from snowflake.snowpark._internal.analyzer import analyzer_utils
 
 from collections.abc import Iterable
 
@@ -800,19 +801,11 @@ class SnowflakePlan(LogicalPlan):
                 )
             )
             copied.queries[-1].query_line_intervals = [
-                QueryLineInterval(
-                    interval.start,
-                    interval.end,
-                    owners.get(interval.uuid, interval.uuid),
-                )
+                replace(interval, uuid=owners.get(interval.uuid, interval.uuid))
                 for interval in self.queries[-1].query_line_intervals
             ]
             copied._schema_query_line_intervals = [
-                QueryLineInterval(
-                    interval.start,
-                    interval.end,
-                    owners.get(interval.uuid, interval.uuid),
-                )
+                replace(interval, uuid=owners.get(interval.uuid, interval.uuid))
                 for interval in self._schema_query_line_intervals
             ]
 
@@ -1477,6 +1470,19 @@ class SnowflakePlanBuilder:
                     iceberg_config=iceberg_config,
                     use_scoped_temp_objects=use_scoped_temp_objects,
                     is_generated=is_generated,
+                    # Large query breakdown splits a plan into partitions: mark the
+                    # child, so that a SQL error in a partition maps to its operations.
+                    # The child plan is a copy, so it is marked with the uuid of the
+                    # node the line intervals are looked up in. Only mark in
+                    # multiline mode: single-line markers add newline bytes.
+                    child_uuid=(
+                        source_plan.children[0].uuid
+                        if creation_source == TableCreationSource.LARGE_QUERY_BREAKDOWN
+                        and source_plan is not None
+                        and analyzer_utils.NEW_LINE == "\n"
+                        and context._enable_trace_sql_errors_to_dataframe
+                        else None
+                    ),
                 ),
                 child,
                 source_plan,
@@ -2566,11 +2572,15 @@ class CteSegment:
     """A part of a query compiled with CTE optimization: the definition of a CTE or the main
     query after the ``WITH`` clause. ``start`` and ``end`` are character offsets in the compiled
     sql; ``plan`` is the plan that generated the part, and its last query has the line intervals
-    of the part."""
+    of the part. ``cached_only`` is set for the queries of a plan split by
+    large query breakdown, whose schemaless compiler nodes must not be resolved during
+    diagnostics: only their cached SQL is read. It is not set for a WITH query of an
+    unsplit plan."""
 
     start: int
     end: int
     plan: "SnowflakePlan"
+    cached_only: bool = False
 
 
 class Query:
@@ -2604,7 +2614,8 @@ class Query:
         self.is_ddl_on_temp_object = is_ddl_on_temp_object
         self.params = params or []
         self.query_line_intervals = query_line_intervals or []
-        # Set when tracing sql errors is enabled and CTE optimization added a WITH clause.
+        # Set when tracing sql errors is enabled and CTE optimization added a WITH clause,
+        # or large query breakdown split the plan into several queries.
         self.cte_segments = cte_segments
 
     def __repr__(self) -> str:
@@ -2653,4 +2664,9 @@ class BatchInsertQuery(Query):
             rows=self.rows,
         )
         copied_query.query_id_place_holder = self.query_id_place_holder
+        copied_query.is_ddl_on_temp_object = self.is_ddl_on_temp_object
+        copied_query.temp_obj_name_placeholder = self.temp_obj_name_placeholder
+        copied_query.params = self.params
+        copied_query.query_line_intervals = self.query_line_intervals
+        copied_query.cte_segments = self.cte_segments
         return copied_query
