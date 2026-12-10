@@ -192,7 +192,10 @@ _MISSING = re.compile(
 _SECTION_START = re.compile(
     r"\n\n(?=Trace of |SQL compilation error corresponds|Missing object |Object ')"
 )
-_EXISTING = re.compile(r"^Object '([^']+)' was first referenced at (.+)\.$")
+_EXISTING = re.compile(
+    r"^Object '(.+)' has an earlier recorded reference at (.+)\.\n"
+    r"Recorded calls may be lazy or unsuccessful\.$"
+)
 
 
 def debug_output(exc_info) -> SimpleNamespace:
