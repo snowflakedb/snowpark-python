@@ -376,6 +376,10 @@ def test_wrap_exception_reads_trace_nodes_not_ast_ids():
     from snowflake.snowpark._internal.analyzer import snowflake_plan
 
     source = inspect.getsource(snowflake_plan.SnowflakePlan.Decorator.wrap_exception)
+    assert "_get_debug_context" in source
+    source += inspect.getsource(
+        snowflake_plan.SnowflakePlan.Decorator._get_debug_context
+    )
     assert "df_trace_nodes" in source
     assert "df_ast_ids" not in source
     assert "_ast_batch" not in source

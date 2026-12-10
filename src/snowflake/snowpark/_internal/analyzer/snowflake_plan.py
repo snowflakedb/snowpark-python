@@ -162,6 +162,62 @@ class SnowflakePlan(LogicalPlan):
         __wrap_exception_regex_sub = re.compile(r"""^"|"$""")
 
         @staticmethod
+        def _get_debug_context(top_plan, error, query):
+            """Build diagnostics without converting or mutating the exception."""
+            debug_context_arr = []
+
+            def add_debug_context(builder, *builder_args):
+                # Each diagnostic is independent: one failure must not hide the others.
+                try:
+                    if context := builder(*builder_args):
+                        debug_context_arr.append(context)
+                except Exception as trace_error:
+                    _logger.debug(
+                        "Error when getting the %s context: %s",
+                        getattr(builder, "__name__", "debug"),
+                        trace_error,
+                    )
+
+            if top_plan is not None:
+                if top_plan._async_trace_flags is None:
+                    trace_sql_errors = context._enable_trace_sql_errors_to_dataframe
+                    dataframe_trace = context._enable_dataframe_trace_on_error
+                else:
+                    trace_sql_errors, dataframe_trace = top_plan._async_trace_flags
+                message = error.msg
+                if (
+                    "SQL compilation error:" in message
+                    and "error line" in message
+                    and trace_sql_errors
+                ):
+                    add_debug_context(
+                        get_python_source_from_sql_error, top_plan, message, query
+                    )
+                elif (
+                    "SQL compilation error:" in message
+                    and trace_sql_errors
+                    and "does not exist or not authorized" not in message
+                    and "already exists" not in message
+                ):
+                    add_debug_context(
+                        get_line_less_error_context, top_plan, error, query
+                    )
+                if top_plan.df_trace_nodes and dataframe_trace:
+                    add_debug_context(
+                        get_df_transform_trace_message, top_plan.df_trace_nodes[-1]
+                    )
+                if "does not exist or not authorized" in message and trace_sql_errors:
+                    add_debug_context(get_missing_object_context, top_plan, message)
+                if "already exists" in message and trace_sql_errors:
+                    add_debug_context(get_existing_object_context, top_plan, message)
+
+            if debug_context_arr:
+                return "\n\n--- Additional Debug Information ---\n" + "\n".join(
+                    debug_context_arr
+                )
+            return ""
+
+        @staticmethod
         def wrap_exception(func):
             """This wrapper is used to wrap snowflake connector ProgrammingError into SnowparkSQLException.
             It also adds additional debug information to the raised exception when possible.
@@ -178,72 +234,12 @@ class SnowflakePlan(LogicalPlan):
                     query = getattr(e, "query", None)
                     tb = sys.exc_info()[2]
                     assert e.msg is not None
-                    # extract top_plan and its most recent trace node from args
-                    top_plan, trace_node = None, None
-                    for arg in args:
-                        if isinstance(arg, SnowflakePlan):
-                            top_plan = arg
-                            break
-                    if top_plan is not None and top_plan.df_trace_nodes:
-                        trace_node = top_plan.df_trace_nodes[-1]
-                    debug_context_arr = []
-
-                    def add_debug_context(builder, *builder_args):
-                        # Each diagnostic is independent: one failure must not hide the others.
-                        try:
-                            if context := builder(*builder_args):
-                                debug_context_arr.append(context)
-                        except Exception as trace_error:
-                            _logger.debug(
-                                "Error when getting the %s context: %s",
-                                getattr(builder, "__name__", "debug"),
-                                trace_error,
-                            )
-
-                    if top_plan is not None:
-                        trace_sql_errors = context._enable_trace_sql_errors_to_dataframe
-                        if (
-                            "SQL compilation error:" in e.msg
-                            and "error line" in e.msg
-                            and trace_sql_errors
-                        ):
-                            add_debug_context(
-                                get_python_source_from_sql_error, top_plan, e.msg, query
-                            )
-                        elif (
-                            "SQL compilation error:" in e.msg
-                            and trace_sql_errors
-                            # these errors have their own context below
-                            and "does not exist or not authorized" not in e.msg
-                            and "already exists" not in e.msg
-                        ):
-                            add_debug_context(
-                                get_line_less_error_context, top_plan, e, query
-                            )
-                        if (
-                            trace_node is not None
-                            and context._enable_dataframe_trace_on_error
-                        ):
-                            add_debug_context(
-                                get_df_transform_trace_message, trace_node
-                            )
-                        if (
-                            "does not exist or not authorized" in e.msg
-                            and trace_sql_errors
-                        ):
-                            add_debug_context(
-                                get_missing_object_context, top_plan, e.msg
-                            )
-                        if ("already exists" in e.msg) and trace_sql_errors:
-                            add_debug_context(
-                                get_existing_object_context, top_plan, e.msg
-                            )
-
-                    if debug_context_arr:
-                        debug_header = "\n\n--- Additional Debug Information ---\n"
-                        debug_context = debug_header + "\n".join(debug_context_arr)
-                    else:
-                        debug_context = ""
+                    top_plan = next(
+                        (arg for arg in args if isinstance(arg, SnowflakePlan)), None
+                    )
+                    debug_context = SnowflakePlan.Decorator._get_debug_context(
+                        top_plan, e, query
+                    )
 
                     if "unexpected 'as'" in e.msg.lower():
                         ne = SnowparkClientExceptionMessages.SQL_PYTHON_REPORT_UNEXPECTED_ALIAS(
@@ -510,6 +506,8 @@ class SnowflakePlan(LogicalPlan):
         self._last_execution_queries: Optional[
             Dict["PlanQueryType", List["Query"]]
         ] = None
+        # Only async diagnostic snapshots pin the flags at submission time.
+        self._async_trace_flags: Optional[Tuple[bool, bool]] = None
 
     @property
     def schema_query(self) -> Optional[str]:

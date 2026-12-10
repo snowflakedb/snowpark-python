@@ -17,6 +17,8 @@ from ast import literal_eval
 if TYPE_CHECKING:
     from snowflake.snowpark._internal.analyzer.select_statement import SelectStatement
     from snowflake.snowpark._internal.analyzer.snowflake_plan import (
+        PlanQueryType,
+        Query,
         SnowflakePlan,
     )
     from snowflake.snowpark._internal.analyzer.select_statement import Selectable
@@ -267,6 +269,108 @@ def _extract_source_locations_from_plan(
 _PLACEHOLDER = re.compile(
     r'(?:"[^"]*"\.){0,2}temp_name_placeholder_[A-Za-z0-9]+|query_id_place_holder_[A-Za-z0-9]+'
 )
+
+
+def snapshot_async_plan(
+    top_plan: "SnowflakePlan",
+    execution_queries: Dict["PlanQueryType", List["Query"]],
+) -> "SnowflakePlan":
+    """Keep diagnostic plan metadata for one submission, without recompiling it.
+
+    Plan copy hooks rebuild SQL and its intervals. Copy their stored state instead,
+    preserving UUIDs, cached SQL, and clause provenance. Session/expressions/data
+    remain shared; the plan graph, queries, and diagnostic containers do not.
+    """
+    from snowflake.snowpark._internal.analyzer.snowflake_plan import (
+        CteSegment,
+        Query,
+        QueryLineInterval,
+        SnowflakePlan,
+    )
+    from snowflake.snowpark._internal.analyzer.snowflake_plan_node import LogicalPlan
+
+    from snowflake.snowpark import context
+
+    trace_flags = (
+        context._enable_trace_sql_errors_to_dataframe,
+        context._enable_dataframe_trace_on_error,
+    )
+    memo = {}
+    states = {}
+    tuples = {}
+    pending = [top_plan, execution_queries]
+    plan_types = (LogicalPlan, Query, QueryLineInterval, CteSegment)
+    shared_fields = ("rows", "data", "params")
+
+    # Allocate shells before filling them. Work is bounded by the stored graph,
+    # not the Python call stack, and shared nodes/cycles retain their identity.
+    while pending:
+        value = pending.pop()
+        identity = id(value)
+        if identity in memo or identity in tuples:
+            continue
+        if isinstance(value, plan_types):
+            result = object.__new__(type(value))
+            state = {
+                key: item
+                for key, item in value.__dict__.items()
+                if key != "_last_execution_queries"
+            }
+            result.__dict__ = state.copy()
+            if isinstance(result, SnowflakePlan):
+                result._last_execution_queries = None
+            state = {
+                key: item for key, item in state.items() if key not in shared_fields
+            }
+        elif isinstance(value, list):
+            result, state = [], list(value)
+        elif isinstance(value, dict):
+            result = value.copy()
+            # Use stored values, not subclass views/update hooks: alias maps
+            # expose strings but store (alias, inherited) pairs.
+            state = dict(dict.items(value))
+        elif isinstance(value, tuple):
+            tuples[identity] = value
+            pending.extend(value)
+            continue
+        else:
+            continue
+        memo[identity] = result
+        states[identity] = state
+        pending.extend(state.values() if isinstance(state, dict) else state)
+
+    # Tuples can reference mutable shells before those shells are populated.
+    # Resolve tuple-only dependencies iteratively, including shared tuples.
+    pending_tuples: List[Tuple[Tuple[object, ...], bool]] = [
+        (value, False) for value in tuples.values()
+    ]
+    while pending_tuples:
+        value, ready = pending_tuples.pop()
+        if id(value) in memo:
+            continue
+        if ready:
+            memo[id(value)] = tuple(memo.get(id(item), item) for item in value)
+        else:
+            pending_tuples.append((value, True))
+            pending_tuples.extend(
+                (item, False)
+                for item in value
+                if isinstance(item, tuple) and id(item) not in memo
+            )
+
+    for identity, state in states.items():
+        result = memo[identity]
+        if isinstance(result, list):
+            result.extend(memo.get(id(item), item) for item in state)
+        else:
+            target = result.__dict__ if isinstance(result, plan_types) else result
+            for key, item in state.items():
+                dict.__setitem__(target, key, memo.get(id(item), item))
+
+    result = memo[id(top_plan)]
+    result._last_execution_queries = memo[id(execution_queries)]
+    result._async_trace_flags = trace_flags
+    return result
 
 
 def _same_query(executed: str, sql: str) -> bool:
