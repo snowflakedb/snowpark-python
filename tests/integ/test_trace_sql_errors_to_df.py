@@ -5,6 +5,7 @@
 import os
 import re
 import sys
+from unittest import mock
 
 import pytest
 import snowflake.snowpark.context as context
@@ -17,6 +18,7 @@ from snowflake.snowpark._internal.utils import (
 )
 from snowflake.snowpark.exceptions import SnowparkSQLException
 from snowflake.snowpark.functions import (
+    array_construct,
     col,
     length,
     lit,
@@ -51,7 +53,10 @@ pytestmark = [
 
 @pytest.fixture(autouse=True)
 def setup(request, session, monkeypatch):
+    from snowflake.snowpark._internal.df_trace import ObjectCreationRegistry
+
     original = session.ast_enabled
+    monkeypatch.setattr(session, "_df_trace_registry", ObjectCreationRegistry())
     for flag in (
         "_debug_eager_schema_validation",
         "_enable_dataframe_trace_on_error",
@@ -180,8 +185,6 @@ def test_error_lookup_does_not_mutate_plan_provenance(session, simplifier, cte):
 def test_join_schema_coordinates(
     session, action, simplifier, cte, trace_on_error, multiline
 ):
-    from unittest import mock
-    from snowflake.snowpark.functions import array_construct
     from snowflake.snowpark._internal.analyzer import snowflake_plan
 
     from contextlib import ExitStack
@@ -270,11 +273,9 @@ def test_schema_mapping_preserves_inherited_context(
     session, simplifier, cte, wrapper, multiline
 ):
     from contextlib import ExitStack
-    from unittest import mock
 
     from snowflake.snowpark._internal.analyzer import snowflake_plan
     from snowflake.snowpark._internal.analyzer.select_statement import Selectable
-    from snowflake.snowpark.functions import array_construct
 
     original = session.sql_simplifier_enabled, session.cte_optimization_enabled
     original_debug = {
@@ -399,6 +400,91 @@ def test_union_child_schema_projection_attribution(
     finally:
         context.configure_development_features(**original_debug)
         session.sql_simplifier_enabled, session.cte_optimization_enabled = original
+
+
+@pytest.fixture(params=[False, True], ids=["ast_off", "ast_on"])
+def flatten_ast(request):
+    original = is_ast_enabled()
+    set_ast_state(AstFlagSource.TEST, request.param)
+    try:
+        yield
+        assert is_ast_enabled() == request.param
+    finally:
+        set_ast_state(AstFlagSource.TEST, original)
+
+
+@pytest.mark.parametrize("simplifier", [False, True])
+@pytest.mark.parametrize("cte", [False, True])
+@pytest.mark.parametrize("invalid_upstream", [False, True])
+def test_flatten_schema_error_provenance(
+    session, monkeypatch, flatten_ast, simplifier, cte, invalid_upstream
+):
+    monkeypatch.setattr(session, "sql_simplifier_enabled", simplifier)
+    monkeypatch.setattr(session, "_cte_optimization_enabled", cte)
+    df = session.create_dataframe([(1,)], schema=["a"])
+    if invalid_upstream:
+        upstream_line = Utils.get_current_line_number_sys() + 1
+        df = session.sql("select array_construct(1) + 5 as a")
+    containers = [df._plan, df._select_statement]
+    snapshots = [
+        (container, container.df_trace_nodes, list(container.df_trace_nodes or []))
+        for container in containers
+        if container is not None
+    ]
+    expression = array_construct(col("a"))
+    if not invalid_upstream:
+        expression = expression + lit(5)
+    with mock.patch.object(
+        session, "_get_result_attributes", wraps=session._get_result_attributes
+    ) as describe:
+        with pytest.raises(SnowparkSQLException) as ex:
+            flatten_line = Utils.get_current_line_number_sys() + 1
+            df.flatten(expression)
+    assert "Invalid argument types for function '+'" in str(ex.value)
+    assert _mapped_lines(ex) == [
+        upstream_line if invalid_upstream else flatten_line
+    ], ex.value.debug_context
+    # The error is from the construction-time describe, not a subsequent collect.
+    assert describe.called
+    submitted_query = describe.call_args.args[0]
+    if invalid_upstream:
+        assert "ARRAY_CONSTRUCT(1)" in submitted_query.upper(), submitted_query
+    else:
+        assert "FLATTEN" in submitted_query.upper()
+        assert "ARRAY_CONSTRUCT" in submitted_query.upper()
+    for container, original, nodes in snapshots:
+        assert container.df_trace_nodes is original
+        assert list(container.df_trace_nodes or []) == nodes
+
+
+@pytest.mark.parametrize("simplifier", [False, True])
+@pytest.mark.parametrize("cte", [False, True])
+@pytest.mark.parametrize("trace_enabled", [False, True])
+@pytest.mark.parametrize("conflicting_name", [False, True])
+def test_flatten_provenance_valid_controls(
+    session, monkeypatch, flatten_ast, simplifier, cte, trace_enabled, conflicting_name
+):
+    monkeypatch.setattr(session, "sql_simplifier_enabled", simplifier)
+    monkeypatch.setattr(session, "_cte_optimization_enabled", cte)
+    context.configure_development_features(
+        enable_trace_sql_errors_to_dataframe=trace_enabled
+    )
+    name = "value" if conflicting_name else "a"
+    df = session.create_dataframe([(1,)], schema=[name])
+    original_nodes = list(df._plan.df_trace_nodes or [])
+    result = df.flatten(array_construct(lit(1)))
+    rows = result.collect()
+    assert len(rows) == 1
+    assert rows[0][0] == 1
+    assert rows[0]["VALUE"] == "1"
+    assert len(set(result.columns)) == len(result.columns) == 7
+    assert list(df._plan.df_trace_nodes or []) == original_nodes
+    assert df.collect() == [Row(1)]
+    if not trace_enabled:
+        assert result._trace_node is None
+        with pytest.raises(SnowparkSQLException) as ex:
+            df.flatten(array_construct(col(name)) + lit(5))
+        assert not ex.value.debug_context
 
 
 def test_python_source_location_in_sql_error(session):
@@ -1218,16 +1304,197 @@ def test_missing_table_context_points_to_table_line_when_error_is_raised_during_
     assert f"line {line_number + 1}" in str(ex.value.debug_context)
 
 
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "substring",
+        "raw",
+        "lazy",
+        "reordered",
+        "same_line",
+        "qualified",
+        "quoted",
+        "off",
+    ],
+)
+def test_existing_object_reference_is_not_the_failing_invocation(
+    session, multiline, scenario
+):
+    name = Utils.random_name_for_temp_object(TempObjectType.TABLE)
+    target = name + "_ORDERS"
+    df = session.range(1)
+    prior_line = None
+    if scenario == "quoted":
+        target = f'"{name}.mixed"'
+    if scenario == "qualified":
+        target = [session.get_current_database(), session.get_current_schema(), target]
+    sql_name = ".".join(target) if isinstance(target, list) else target
+    try:
+        if scenario == "substring":
+            df.write.save_as_table(name, table_type="temp")
+            prior_line = Utils.get_current_line_number_sys() + 1
+            session.sql(f"create temp table {sql_name}(a int)").collect()
+        elif scenario in ("raw", "lazy", "reordered", "off"):
+            session.connection.cursor().execute(f"create temp table {sql_name}(a int)")
+            if scenario == "lazy":
+                prior_line = Utils.get_current_line_number_sys() + 1
+                session.sql(f"create temp table {sql_name}(a int)")
+            elif scenario == "reordered":
+                pending = session.sql(f"create temp table {sql_name}(a int)")
+                session.sql(f"create temp table {sql_name}(a int)")
+        elif scenario == "same_line":
+
+            def write():
+                df.write.save_as_table(target, table_type="temp")
+
+            prior_line = write.__code__.co_firstlineno + 1
+            write()
+        else:
+            prior_line = Utils.get_current_line_number_sys() + 1
+            df.write.save_as_table(target, table_type="temp")
+
+        if scenario == "off":
+            context.configure_development_features(
+                enable_trace_sql_errors_to_dataframe=False
+            )
+        with session.query_history(
+            include_describe=True, include_error=True
+        ) as history:
+            with pytest.raises(SnowparkSQLException, match="already exists") as ex:
+                if scenario == "reordered":
+                    pending.collect()
+                elif scenario == "same_line":
+                    write()
+                else:
+                    df.write.save_as_table(target, table_type="temp")
+        assert ex.value.sfqid
+        assert any(query.query_id == ex.value.sfqid for query in history.queries)
+        assert "CREATE" in ex.value.query.upper()
+        result = ex.value.debug_context
+        if prior_line is None:
+            assert not result
+        else:
+            assert "has an earlier recorded reference" in result
+            assert f"line {prior_line}." in result
+            assert "Recorded calls may be lazy or unsuccessful." in result
+    finally:
+        if scenario == "off":
+            context.configure_development_features(
+                enable_trace_sql_errors_to_dataframe=True
+            )
+        with session.connection.cursor() as cursor:
+            cursor.execute(f"drop table if exists {sql_name}")
+            cursor.execute(f"drop table if exists {name}")
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "identifier_literal",
+        "identifier_bind",
+        "identifier_quoted",
+        "identifier_unquoted",
+        "identifier_qualified",
+        "quote",
+        "double_quote",
+        "quote_dot",
+        "quote_apostrophe",
+        "quote_spaces",
+        "quote_qualified",
+        "quote_case_negative",
+        "quote_qualifier_negative",
+        "quote_ambiguous",
+    ],
+)
+def test_existing_object_target_and_server_spelling(session, multiline, scenario):
+    df = session.range(1)
+    name = Utils.random_name_for_temp_object(TempObjectType.TABLE)
+    target = f'"{name}""mixed"'
+    prior = target
+    if scenario.startswith("identifier"):
+        target = "IDENTIFIER"
+        if scenario == "identifier_quoted":
+            target = '"IDENTIFIER"'
+        elif scenario != "identifier_unquoted":
+            target = f"{session.get_current_database()}.{session.get_current_schema()}.IDENTIFIER"
+        prior = target
+    elif scenario == "double_quote":
+        target = prior = f'"{name}""""mixed"'
+    elif scenario == "quote_dot":
+        target = prior = f'"{name}.dot""mixed"'
+    elif scenario == "quote_apostrophe":
+        target = prior = f'"{name}\'apostrophe""mixed"'
+    elif scenario == "quote_spaces":
+        target = prior = f'" {name}""mixed "'
+    elif scenario == "quote_qualified":
+        target = (
+            f"{session.get_current_database()}.{session.get_current_schema()}.{target}"
+        )
+        prior = target
+    elif scenario == "quote_case_negative":
+        prior = target.upper()
+    elif scenario == "quote_qualifier_negative":
+        prior = f"OTHER_SCHEMA.{target}"
+        target = (
+            f"{session.get_current_database()}.{session.get_current_schema()}.{target}"
+        )
+    elif scenario == "quote_ambiguous":
+        target = prior = f'"{name}"".""mixed"'
+    expect_hint = scenario not in (
+        "identifier_literal",
+        "identifier_bind",
+        "quote_case_negative",
+        "quote_qualifier_negative",
+        "quote_ambiguous",
+    )
+    from snowflake.snowpark._internal.df_trace import ObjectCreationRegistry
+
+    original_registry = session._df_trace_registry
+    session._df_trace_registry = ObjectCreationRegistry()
+    with session.connection.cursor() as cursor:
+        try:
+            cursor.execute(f"CREATE TEMP TABLE {target}(a int)")
+            if scenario == "identifier_literal":
+                session.sql(f"CREATE TEMP TABLE IDENTIFIER('{name}_OTHER') (a int)")
+            elif scenario == "identifier_bind":
+                session.sql(
+                    "CREATE TEMP TABLE IDENTIFIER(?) (a int)", params=[name + "_OTHER"]
+                )
+            else:
+                prior_line = Utils.get_current_line_number_sys() + 1
+                session.sql(f"CREATE TEMP TABLE {prior}(a int)")
+            with session.query_history(
+                include_describe=True, include_error=True
+            ) as history:
+                with pytest.raises(SnowparkSQLException, match="already exists") as ex:
+                    df.write.save_as_table(target, table_type="temp")
+            assert ex.value.sfqid
+            assert any(query.query_id == ex.value.sfqid for query in history.queries)
+            assert "CREATE" in ex.value.query.upper()
+            result = ex.value.debug_context
+            evidence = (ex.value.sfqid, ex.value.query, str(ex.value), history.queries)
+            if expect_hint:
+                assert f"line {prior_line}." in result, evidence
+                assert "Recorded calls may be lazy or unsuccessful." in result
+            else:
+                assert not result, evidence
+        finally:
+            session._df_trace_registry = original_registry
+            cursor.execute(f"DROP TABLE IF EXISTS {target}")
+
+
 def test_existing_table_with_save_as_table(session):
     table_name = Utils.random_name_for_temp_object(TempObjectType.TABLE)
     df = session.create_dataframe([{"a": 1, "b": 2}])
+    reference_line = Utils.get_current_line_number_sys() + 1
     df.write.save_as_table(table_name, mode="overwrite")
     with pytest.raises(SnowparkSQLException) as ex:
         df.write.save_as_table(table_name)
 
-    assert f"Object '{table_name}' was first referenced" in str(ex.value.debug_context)
-    line_number = Utils.get_current_line_number_sys()
-    assert f"line {line_number - 5}" in str(ex.value.debug_context)
+    assert f"Object '{table_name}' has an earlier recorded reference" in str(
+        ex.value.debug_context
+    )
+    assert f"line {reference_line}." in str(ex.value.debug_context)
 
     Utils.drop_table(session, table_name)
 
@@ -1308,7 +1575,7 @@ def test_existing_object_with_session_sql_create_statements(
     with pytest.raises(SnowparkSQLException) as ex:
         session.sql(conflicting_sql_template.format(name=object_name)).collect()
 
-    expected_message = f"Object '{object_name}' was first referenced"
+    expected_message = f"Object '{object_name}' has an earlier recorded reference"
     assert expected_message in str(
         ex.value.debug_context
     ), f"Expected message '{expected_message}' not found in debug context: {ex.value.debug_context}"
@@ -1323,6 +1590,7 @@ def test_existing_object_with_schema_qualified_names(session):
     db = session.get_current_database()
     sc = session.get_current_schema()
     df = session.create_dataframe([{"a": 1, "b": 2}])
+    reference_line = Utils.get_current_line_number_sys() + 1
     df.write.save_as_table([db, sc, temp_table_name], mode="overwrite")
     df2 = session.create_dataframe([{"a": 3, "b": 4}])
     with pytest.raises(SnowparkSQLException) as ex:
@@ -1330,10 +1598,11 @@ def test_existing_object_with_schema_qualified_names(session):
 
     db = db.strip('"')
     sc = sc.strip('"')
-    expected_message = f"Object '{db}.{sc}.{temp_table_name}' was first referenced"
+    expected_message = (
+        f"Object '{db}.{sc}.{temp_table_name}' has an earlier recorded reference"
+    )
     assert expected_message in str(ex.value.debug_context)
-    line_number = Utils.get_current_line_number_sys()
-    assert f"line {line_number - 9}" in str(ex.value.debug_context)
+    assert f"line {reference_line}." in str(ex.value.debug_context)
     Utils.drop_table(session, temp_table_name)
 
 
@@ -1341,6 +1610,7 @@ def test_existing_object_with_schema_qualified_names_using_session_sql(session):
     temp_table_name = Utils.random_name_for_temp_object(TempObjectType.TABLE)
     db = session.get_current_database()
     sc = session.get_current_schema()
+    reference_line = Utils.get_current_line_number_sys() + 1
     session.sql(f"CREATE TABLE {db}.{sc}.{temp_table_name} (a INT, b INT)").collect()
 
     with pytest.raises(SnowparkSQLException) as ex:
@@ -1350,10 +1620,11 @@ def test_existing_object_with_schema_qualified_names_using_session_sql(session):
 
     db = db.strip('"')
     sc = sc.strip('"')
-    expected_message = f"Object '{db}.{sc}.{temp_table_name}' was first referenced"
+    expected_message = (
+        f"Object '{db}.{sc}.{temp_table_name}' has an earlier recorded reference"
+    )
     assert expected_message in str(ex.value.debug_context)
-    line_number = Utils.get_current_line_number_sys()
-    assert f"line {line_number - 11}" in str(ex.value.debug_context)
+    assert f"line {reference_line}." in str(ex.value.debug_context)
     Utils.drop_table(session, temp_table_name)
 
 
@@ -1361,6 +1632,7 @@ def test_existing_view_with_schema_qualified_names_using_session_sql(session):
     temp_view_name = Utils.random_name_for_temp_object(TempObjectType.VIEW)
     db = session.get_current_database()
     sc = session.get_current_schema()
+    reference_line = Utils.get_current_line_number_sys() + 1
     session.sql(
         f"CREATE VIEW {db}.{sc}.{temp_view_name} AS SELECT 1 AS a, 2 AS b"
     ).collect()
@@ -1372,10 +1644,13 @@ def test_existing_view_with_schema_qualified_names_using_session_sql(session):
 
     db = db.strip('"')
     sc = sc.strip('"')
-    expected_message = f"Object '{db}.{sc}.{temp_view_name}' was first referenced"
+    expected_message = (
+        f"Object '{db}.{sc}.{temp_view_name}' has an earlier recorded reference"
+    )
     assert expected_message in str(ex.value.debug_context)
-    line_number = Utils.get_current_line_number_sys()
-    assert f"lines {line_number - 13}-{line_number - 11}" in str(ex.value.debug_context)
+    assert f"lines {reference_line}-{reference_line + 2}." in str(
+        ex.value.debug_context
+    )
     Utils.drop_view(session, temp_view_name)
 
 
@@ -1384,6 +1659,7 @@ def test_existing_view_with_schema_qualified_names_using_dataframe_methods(sessi
     db = session.get_current_database()
     sc = session.get_current_schema()
     df = session.create_dataframe([{"a": 1, "b": 2}])
+    reference_line = Utils.get_current_line_number_sys() + 1
     df.create_temp_view([db, sc, temp_view_name])
     df2 = session.create_dataframe([{"a": 3, "b": 4}])
     with pytest.raises(SnowparkSQLException) as ex:
@@ -1391,24 +1667,27 @@ def test_existing_view_with_schema_qualified_names_using_dataframe_methods(sessi
 
     db = db.strip('"')
     sc = sc.strip('"')
-    expected_message = f"Object '{db}.{sc}.{temp_view_name}' was first referenced"
+    expected_message = (
+        f"Object '{db}.{sc}.{temp_view_name}' has an earlier recorded reference"
+    )
     assert expected_message in str(ex.value.debug_context)
-    line_number = Utils.get_current_line_number_sys()
-    assert f"line {line_number - 9}" in str(ex.value.debug_context)
+    assert f"line {reference_line}." in str(ex.value.debug_context)
     Utils.drop_view(session, temp_view_name)
 
 
 def test_existing_table_with_dataframe_write_operations(session):
     table_name = Utils.random_name_for_temp_object(TempObjectType.TABLE)
     df1 = session.create_dataframe([{"a": 1, "b": 2}])
+    reference_line = Utils.get_current_line_number_sys() + 1
     df1.write.save_as_table(table_name, mode="overwrite")
     df2 = session.create_dataframe([{"a": 3, "b": 4}])
     with pytest.raises(SnowparkSQLException) as ex:
         df2.write.save_as_table(table_name, mode="errorifexists")
 
-    assert f"Object '{table_name}' was first referenced" in str(ex.value.debug_context)
-    line_number = Utils.get_current_line_number_sys()
-    assert f"line {line_number - 6}" in str(ex.value.debug_context)
+    assert f"Object '{table_name}' has an earlier recorded reference" in str(
+        ex.value.debug_context
+    )
+    assert f"line {reference_line}." in str(ex.value.debug_context)
     Utils.drop_table(session, table_name)
 
 
@@ -1439,7 +1718,7 @@ def test_existing_view_with_all_dataframe_methods(session, view_method):
         with pytest.raises(SnowparkSQLException) as ex:
             getattr(df2, view_method)(view_name)
 
-    assert f"Object '{view_name}' was first referenced" in str(
+    assert f"Object '{view_name}' has an earlier recorded reference" in str(
         ex.value.debug_context
     ), f"Expected object reference not found in debug context for {view_method}: {ex.value.debug_context}"
 
@@ -1509,19 +1788,19 @@ def _main_query_after_large_local_data_pre_actions(session):
 
 def _large_query_breakdown_partition(session):
     # The invalid column is deep in the plan, so it fails in a partition query that
-    # runs before the last query. The partition is not owned by a node of the original
-    # plan, so no source location is reported rather than a wrong one.
+    # runs before the last query, and maps to the operation in the partition.
     if not session.sql_simplifier_enabled:
         # without the simplifier, with_column resolves the schema eagerly and the
         # error is raised while the DataFrame is built, before any partition runs
         pytest.skip("SQL simplifier must be enabled for this test")
     df = session.create_dataframe([[1, 2]], schema=["a", "b"])
+    filter_line = Utils.get_current_line_number_sys() + 1
     df = df.filter(col("no_such_col") > 0)
     for i in range(12):
         df = df.with_column("a", col("a") + lit(i)).filter(col("a") > i)
         df = df.union_all(df.select("a", "b"))
     assert len(df._plan.execution_queries[PlanQueryType.QUERIES]) > 1
-    return df, None, []
+    return df, [filter_line], []
 
 
 @pytest.mark.parametrize(

@@ -7,14 +7,22 @@ import copy
 import inspect
 import threading
 from pathlib import Path
+from contextlib import contextmanager
+from unittest import mock
 
 import pytest
 
 import snowflake.snowpark
 import snowflake.snowpark._internal.proto.generated.ast_pb2 as proto
-from snowflake.snowpark import context
+from snowflake.snowpark import Session, context
+from snowflake.snowpark._internal.server_connection import ServerConnection
 from snowflake.snowpark._internal.ast.utils import with_src_position
-from snowflake.snowpark._internal.utils import publicapi
+from snowflake.snowpark._internal.utils import (
+    AstFlagSource,
+    is_ast_enabled,
+    publicapi,
+    set_ast_state,
+)
 from snowflake.snowpark._internal.df_trace import (
     ObjectCreationRegistry,
     SrcPosition,
@@ -229,6 +237,109 @@ def test_node_ids_are_unique_across_threads():
     assert len(set(ids)) == len(ids) == 4000
 
 
+@pytest.mark.parametrize("name", [["DB", '"s"', '"a.b"'], ("DB", '"s"', '"a.b"')])
+def test_object_registry_preserves_qualifiers_and_invocation(name):
+    from snowflake.snowpark._internal import df_trace
+
+    session = mock.Mock(_df_trace_registry=ObjectCreationRegistry())
+    with mock.patch.object(
+        df_trace, "is_tracing_enabled", return_value=True
+    ), mock.patch.object(df_trace, "current_trace_call", return_value=42):
+        df_trace.record_object_creation(session, "table", name)
+    entry = session._df_trace_registry.items()[0]
+    assert entry.name_or_query == 'DB."s"."a.b"'
+    assert entry.trace_call_id == 42
+
+
+def test_object_registry_does_not_consume_name_iterator():
+    from snowflake.snowpark._internal import df_trace
+
+    session = mock.Mock(_df_trace_registry=ObjectCreationRegistry())
+    name = iter(["DB", "SCHEMA", "T"])
+    with mock.patch.object(df_trace, "is_tracing_enabled", return_value=True):
+        df_trace.record_object_creation(session, "table", name)
+    assert list(name) == ["DB", "SCHEMA", "T"]
+    assert session._df_trace_registry.items() == []
+
+
+def test_object_registry_disabled_does_not_capture():
+    from snowflake.snowpark._internal import df_trace
+
+    session = mock.Mock(_df_trace_registry=ObjectCreationRegistry())
+    with mock.patch.object(
+        df_trace, "is_tracing_enabled", return_value=False
+    ), mock.patch.object(df_trace, "capture_user_src_position") as capture:
+        df_trace.record_object_creation(session, "table", "T")
+    capture.assert_not_called()
+    assert session._df_trace_registry.items() == []
+
+
+@pytest.mark.parametrize("ast_enabled", [False, True])
+@pytest.mark.parametrize(
+    "feature",
+    ["enable_dataframe_trace_on_error", "enable_trace_sql_errors_to_dataframe"],
+)
+def test_object_registry_global_flags_keep_calls_and_sessions_independent(
+    feature, ast_enabled, monkeypatch
+):
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+
+    from snowflake.snowpark._internal import df_trace, utils
+    from snowflake.snowpark._internal.debug_utils import get_existing_object_context
+
+    monkeypatch.setattr(utils, "_ast_state", utils._AstState())
+    utils.set_ast_state(utils.AstFlagSource.TEST, ast_enabled)
+    sessions = [
+        SimpleNamespace(_df_trace_registry=ObjectCreationRegistry(), _conn=None)
+        for _ in range(2)
+    ]
+    context.configure_development_features(**{feature: True})
+
+    @publicapi
+    def record(session, name, fail=False):
+        df_trace.record_object_creation(session, "table", name)
+        call_id = df_trace.current_trace_call(session)
+        if fail:
+            raise RuntimeError("failed invocation")
+        return call_id
+
+    def worker(worker_id):
+        ids = []
+        for index in range(25):
+            # Both sessions use the same name, but only the first has a prior call.
+            name = f'"worker_{worker_id}_{index}"'
+            prior_id = record(sessions[0], name)
+            current_id = record(sessions[0], name)
+            other_id = record(sessions[1], name)
+            message = f"SQL compilation error: Object '{name}' already exists."
+            plan = SimpleNamespace(session=sessions[0], _df_trace_call_id=current_id)
+            assert "earlier recorded reference" in get_existing_object_context(
+                plan, message
+            )
+            plan = SimpleNamespace(session=sessions[1], _df_trace_call_id=other_id)
+            assert get_existing_object_context(plan, message) == ""
+            with pytest.raises(RuntimeError, match="failed invocation"):
+                record(sessions[1], name, fail=True)
+            assert df_trace.current_trace_call() is None
+            ids.extend((prior_id, current_id, other_id))
+        return ids
+
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        ids = [call_id for batch in executor.map(worker, range(8)) for call_id in batch]
+    assert None not in ids
+    assert len(set(ids)) == len(ids) == 600
+    assert utils.is_ast_enabled() is ast_enabled
+    before = [session._df_trace_registry.items() for session in sessions]
+    context.configure_development_features(**{feature: False})
+    with mock.patch.object(df_trace, "capture_user_src_position") as capture:
+        assert record(sessions[0], "OFF") is None
+        assert record(sessions[1], "OFF") is None
+    capture.assert_not_called()
+    assert [session._df_trace_registry.items() for session in sessions] == before
+    assert df_trace.current_trace_call() is None
+
+
 # ------------------------------------------------------------------ no AST in the debug path
 def _imports(path):
     tree = ast.parse(path.read_text())
@@ -272,6 +383,10 @@ def test_wrap_exception_reads_trace_nodes_not_ast_ids():
     from snowflake.snowpark._internal.analyzer import snowflake_plan
 
     source = inspect.getsource(snowflake_plan.SnowflakePlan.Decorator.wrap_exception)
+    assert "_get_debug_context" in source
+    source += inspect.getsource(
+        snowflake_plan.SnowflakePlan.Decorator._get_debug_context
+    )
     assert "df_trace_nodes" in source
     assert "df_ast_ids" not in source
     assert "_ast_batch" not in source
@@ -288,6 +403,105 @@ def _plan_with(node):
 
 
 # ------------------------------------------------------------------ public call wrapper
+@contextmanager
+def _tracing_session():
+    """A session with the lineage trace on, so the public API wrapper records the trace."""
+    conn = mock.create_autospec(ServerConnection)
+    conn._conn = mock.Mock()
+    conn._conn._session_parameters = None
+    conn._thread_safe_session_enabled = True
+    conn._get_client_side_session_parameter = (
+        lambda x, y: ServerConnection._get_client_side_session_parameter(conn, x, y)
+    )
+    session = Session(conn)
+    original = {
+        "enable_eager_schema_validation": context._debug_eager_schema_validation,
+        "enable_dataframe_trace_on_error": context._enable_dataframe_trace_on_error,
+        "enable_trace_sql_errors_to_dataframe": context._enable_trace_sql_errors_to_dataframe,
+    }
+    try:
+        context.configure_development_features(enable_dataframe_trace_on_error=True)
+        yield session
+    finally:
+        context.configure_development_features(**original)
+        session.close()
+
+
+@pytest.fixture(params=[False, True], ids=["ast_off", "ast_on"])
+def flatten_ast_state(request):
+    original = is_ast_enabled()
+    try:
+        set_ast_state(AstFlagSource.TEST, request.param)
+        yield request.param
+        assert is_ast_enabled() == request.param
+    finally:
+        set_ast_state(AstFlagSource.TEST, original)
+
+
+@pytest.mark.parametrize("eager", [False, True])
+@pytest.mark.parametrize("trace", [False, True])
+@pytest.mark.parametrize("sql_trace", [False, True])
+def test_tracing_session_restores_global_flags_on_exception(
+    eager, trace, sql_trace, flatten_ast_state
+):
+    original = {
+        "enable_eager_schema_validation": eager,
+        "enable_dataframe_trace_on_error": trace,
+        "enable_trace_sql_errors_to_dataframe": sql_trace,
+    }
+    context.configure_development_features(**original)
+    with pytest.raises(RuntimeError, match="injected failure"):
+        with _tracing_session():
+            context.configure_development_features(
+                **{flag: not enabled for flag, enabled in original.items()}
+            )
+            raise RuntimeError("injected failure")
+    assert context._debug_eager_schema_validation == eager
+    assert context._enable_dataframe_trace_on_error == trace
+    assert context._enable_trace_sql_errors_to_dataframe == sql_trace
+    assert is_ast_enabled() == flatten_ast_state
+
+
+@pytest.mark.parametrize("simplifier", [False, True])
+def test_flatten_has_own_provenance_before_schema_resolution(
+    simplifier, flatten_ast_state
+):
+    from snowflake.snowpark._internal.analyzer.snowflake_plan import SnowflakePlan
+    from snowflake.snowpark._internal.analyzer.table_function import Lateral
+    from snowflake.snowpark.functions import array_construct, col
+
+    with _tracing_session() as session:
+        session._conn._telemetry_client = mock.Mock()
+        session.sql_simplifier_enabled = simplifier
+        df = session.create_dataframe([(1,)], schema=["a"])
+        original_nodes = df._plan.df_trace_nodes
+        original_contents = list(original_nodes)
+        attributes = SnowflakePlan.attributes.fget
+        inspected = []
+
+        def inspect_attributes(plan):
+            if isinstance(plan.source_plan, Lateral):
+                inspected.append(plan)
+                assert plan is not df._plan
+                assert plan.df_trace_nodes
+                node = plan.df_trace_nodes[-1]
+                assert node.src.start_line == flatten_line
+                assert node.parents == [df._trace_node]
+                assert plan.df_trace_nodes is not original_nodes
+                raise RuntimeError("stop at lateral schema resolution")
+            return attributes(plan)
+
+        with mock.patch.object(
+            SnowflakePlan, "attributes", property(inspect_attributes)
+        ):
+            with pytest.raises(RuntimeError, match="stop at lateral schema resolution"):
+                flatten_line = inspect.currentframe().f_lineno + 1
+                df.flatten(array_construct(col("a")))
+        assert len(inspected) == 1
+        assert df._plan.df_trace_nodes is original_nodes
+        assert df._plan.df_trace_nodes == original_contents
+
+
 @pytest.fixture()
 def tracing_flags():
     context.configure_development_features(enable_dataframe_trace_on_error=True)
