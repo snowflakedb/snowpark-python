@@ -1675,6 +1675,7 @@ class DataFrameReader:
             token_usage=getattr(self._session, "_documents_token_usage", True),
             external_stages=getattr(self._session, "_documents_external_stages", True),
             heic_conversion=getattr(self._session, "_documents_heic_conversion", True),
+            batched_calls=getattr(self._session, "_documents_batched_calls", True),
         )
         df = document_reader.read_documents(self._session, path, options)
 

@@ -278,6 +278,10 @@ _PYTHON_SNOWPARK_DOCUMENTS_EXTERNAL_STAGES = "PYTHON_SNOWPARK_DOCUMENTS_EXTERNAL
 # reads. If turned off, a HEIC or HEIF image is rejected as an unsupported file type and
 # no converter UDF is registered, as before the conversion was added.
 _PYTHON_SNOWPARK_DOCUMENTS_HEIC_CONVERSION = "PYTHON_SNOWPARK_DOCUMENTS_HEIC_CONVERSION"
+# parameter used to turn off the batching of the AI calls of DataFrameReader.documents()
+# schema reads. If turned off, every call is its own query again, as before the calls were
+# sent as the rows of one statement.
+_PYTHON_SNOWPARK_DOCUMENTS_BATCHED_CALLS = "PYTHON_SNOWPARK_DOCUMENTS_BATCHED_CALLS"
 _PYTHON_SNOWPARK_USE_CTE_OPTIMIZATION_VERSION = (
     "PYTHON_SNOWPARK_USE_CTE_OPTIMIZATION_VERSION"
 )
@@ -837,6 +841,11 @@ class Session:
         self._documents_heic_conversion: bool = (
             self._conn._get_client_side_session_parameter(
                 _PYTHON_SNOWPARK_DOCUMENTS_HEIC_CONVERSION, True
+            )
+        )
+        self._documents_batched_calls: bool = (
+            self._conn._get_client_side_session_parameter(
+                _PYTHON_SNOWPARK_DOCUMENTS_BATCHED_CALLS, True
             )
         )
         self._generate_multiline_queries: bool = (
