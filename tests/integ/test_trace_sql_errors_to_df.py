@@ -5,6 +5,7 @@
 import os
 import re
 import sys
+from unittest import mock
 
 import pytest
 import snowflake.snowpark.context as context
@@ -17,6 +18,7 @@ from snowflake.snowpark._internal.utils import (
 )
 from snowflake.snowpark.exceptions import SnowparkSQLException
 from snowflake.snowpark.functions import (
+    array_construct,
     col,
     length,
     lit,
@@ -183,8 +185,6 @@ def test_error_lookup_does_not_mutate_plan_provenance(session, simplifier, cte):
 def test_join_schema_coordinates(
     session, action, simplifier, cte, trace_on_error, multiline
 ):
-    from unittest import mock
-    from snowflake.snowpark.functions import array_construct
     from snowflake.snowpark._internal.analyzer import snowflake_plan
 
     from contextlib import ExitStack
@@ -273,11 +273,9 @@ def test_schema_mapping_preserves_inherited_context(
     session, simplifier, cte, wrapper, multiline
 ):
     from contextlib import ExitStack
-    from unittest import mock
 
     from snowflake.snowpark._internal.analyzer import snowflake_plan
     from snowflake.snowpark._internal.analyzer.select_statement import Selectable
-    from snowflake.snowpark.functions import array_construct
 
     original = session.sql_simplifier_enabled, session.cte_optimization_enabled
     original_debug = {
@@ -336,6 +334,91 @@ def test_schema_mapping_preserves_inherited_context(
     finally:
         context.configure_development_features(**original_debug)
         session.sql_simplifier_enabled, session.cte_optimization_enabled = original
+
+
+@pytest.fixture(params=[False, True], ids=["ast_off", "ast_on"])
+def flatten_ast(request):
+    original = is_ast_enabled()
+    set_ast_state(AstFlagSource.TEST, request.param)
+    try:
+        yield
+        assert is_ast_enabled() == request.param
+    finally:
+        set_ast_state(AstFlagSource.TEST, original)
+
+
+@pytest.mark.parametrize("simplifier", [False, True])
+@pytest.mark.parametrize("cte", [False, True])
+@pytest.mark.parametrize("invalid_upstream", [False, True])
+def test_flatten_schema_error_provenance(
+    session, monkeypatch, flatten_ast, simplifier, cte, invalid_upstream
+):
+    monkeypatch.setattr(session, "sql_simplifier_enabled", simplifier)
+    monkeypatch.setattr(session, "_cte_optimization_enabled", cte)
+    df = session.create_dataframe([(1,)], schema=["a"])
+    if invalid_upstream:
+        upstream_line = Utils.get_current_line_number_sys() + 1
+        df = session.sql("select array_construct(1) + 5 as a")
+    containers = [df._plan, df._select_statement]
+    snapshots = [
+        (container, container.df_trace_nodes, list(container.df_trace_nodes or []))
+        for container in containers
+        if container is not None
+    ]
+    expression = array_construct(col("a"))
+    if not invalid_upstream:
+        expression = expression + lit(5)
+    with mock.patch.object(
+        session, "_get_result_attributes", wraps=session._get_result_attributes
+    ) as describe:
+        with pytest.raises(SnowparkSQLException) as ex:
+            flatten_line = Utils.get_current_line_number_sys() + 1
+            df.flatten(expression)
+    assert "Invalid argument types for function '+'" in str(ex.value)
+    assert _mapped_lines(ex) == [
+        upstream_line if invalid_upstream else flatten_line
+    ], ex.value.debug_context
+    # The error is from the construction-time describe, not a subsequent collect.
+    assert describe.called
+    submitted_query = describe.call_args.args[0]
+    if invalid_upstream:
+        assert "ARRAY_CONSTRUCT(1)" in submitted_query.upper(), submitted_query
+    else:
+        assert "FLATTEN" in submitted_query.upper()
+        assert "ARRAY_CONSTRUCT" in submitted_query.upper()
+    for container, original, nodes in snapshots:
+        assert container.df_trace_nodes is original
+        assert list(container.df_trace_nodes or []) == nodes
+
+
+@pytest.mark.parametrize("simplifier", [False, True])
+@pytest.mark.parametrize("cte", [False, True])
+@pytest.mark.parametrize("trace_enabled", [False, True])
+@pytest.mark.parametrize("conflicting_name", [False, True])
+def test_flatten_provenance_valid_controls(
+    session, monkeypatch, flatten_ast, simplifier, cte, trace_enabled, conflicting_name
+):
+    monkeypatch.setattr(session, "sql_simplifier_enabled", simplifier)
+    monkeypatch.setattr(session, "_cte_optimization_enabled", cte)
+    context.configure_development_features(
+        enable_trace_sql_errors_to_dataframe=trace_enabled
+    )
+    name = "value" if conflicting_name else "a"
+    df = session.create_dataframe([(1,)], schema=[name])
+    original_nodes = list(df._plan.df_trace_nodes or [])
+    result = df.flatten(array_construct(lit(1)))
+    rows = result.collect()
+    assert len(rows) == 1
+    assert rows[0][0] == 1
+    assert rows[0]["VALUE"] == "1"
+    assert len(set(result.columns)) == len(result.columns) == 7
+    assert list(df._plan.df_trace_nodes or []) == original_nodes
+    assert df.collect() == [Row(1)]
+    if not trace_enabled:
+        assert result._trace_node is None
+        with pytest.raises(SnowparkSQLException) as ex:
+            df.flatten(array_construct(col(name)) + lit(5))
+        assert not ex.value.debug_context
 
 
 def test_python_source_location_in_sql_error(session):
