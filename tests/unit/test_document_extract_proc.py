@@ -1478,8 +1478,8 @@ class TestExternalStageUrl:
                 False,
                 True,
             )
-        # external_stages, then heic_conversion.
-        assert seen["args"][-2:] == (False, True)
+        # external_stages, then heic_conversion, then batched_calls (off by default here).
+        assert seen["args"][-3:] == (False, True, False)
 
     def test_the_reader_uses_this_function(self):
         from snowflake.snowpark._internal import document_reader
@@ -2863,8 +2863,8 @@ class TestPerFileFailures:
                 True,
                 False,
             )
-        # external_stages, then heic_conversion.
-        assert seen["args"][-2:] == (True, False)
+        # external_stages, then heic_conversion, then batched_calls (off by default here).
+        assert seen["args"][-3:] == (True, False, False)
 
     def test_a_heic_image_over_the_limit_is_not_converted(self, monkeypatch):
         session = _HeicSession()
@@ -3948,3 +3948,278 @@ class TestZeroPagesAndPlanningErrors:
         file = _pdf_state("@s/a.pdf", pages=3)
         assert _doc_extraction(_FakeSession()).plan_large_files([file]) == []
         assert file.errors == ["could not plan the file: bad sizes"]
+
+
+# ---------------------------------------------------------------------------
+# Batched calls -- the calls of a chunk go out as the rows of ONE statement, not one query
+# each, so they do not queue behind the warehouse's MAX_CONCURRENCY_LEVEL.
+# ---------------------------------------------------------------------------
+
+
+class _BatchSession:
+    """Answers AI_COMPLETE like Snowflake does: a batch statement (its binds are the model,
+    then ``(idx, predicate, staged path, model_parameters)`` per row) returns ``(idx,
+    answer)`` rows, and a single-call query returns one answer. ``behave(model, predicate,
+    staged)`` gives a row's answer (a dict, or text as is) or raises, and a raise inside a
+    batch fails the WHOLE statement, as a missing file or an unknown model does. With
+    ``batch_error`` every batch statement fails with it."""
+
+    def __init__(self, behave, batch_error=None) -> None:
+        self.behave, self.batch_error = behave, batch_error
+        self.statements = []  # (sql, binds) of every batch statement
+        self.singles = []  # staged path of every single-call query
+
+    def answer(self, model, predicate, staged):
+        raw = self.behave(model, predicate, staged)
+        return raw if isinstance(raw, str) else json.dumps(raw)
+
+    def sql(self, query, params):
+        session = self
+
+        if query.startswith("SELECT idx"):
+            self.statements.append((query, params))
+            rows = [
+                params[1 + 4 * i : 5 + 4 * i] for i in range((len(params) - 1) // 4)
+            ]
+
+            class _BatchJob:
+                @staticmethod
+                def result():
+                    if session.batch_error is not None:
+                        raise session.batch_error
+                    return [
+                        [idx, session.answer(params[0], predicate, staged)]
+                        for idx, predicate, staged, _ in rows
+                    ]
+
+            job = _BatchJob()
+        else:
+            self.singles.append(params[2])
+
+            class _SingleJob:
+                @staticmethod
+                def result():
+                    return [[session.answer(params[0], params[1], params[2])]]
+
+            job = _SingleJob()
+
+        class _Query:
+            @staticmethod
+            def collect_nowait():
+                return job
+
+        return _Query()
+
+
+def _batched_extraction(session, models=("m1",), show_details=True):
+    schema = {"schema": {"type": "object", "properties": {"a": {"type": "string"}}}}
+    return DocumentExtraction(
+        session,
+        schema,
+        "p",
+        list(models),
+        _BUDGETS,
+        "@stage",
+        show_details,
+        batched_calls=True,
+    )
+
+
+def _echo(model, predicate, staged):
+    """An answer that names the file it was asked about."""
+    return {"value": json.dumps({"a": staged}), "error": None}
+
+
+def _five_files():
+    return [_plain_file(f"@s/f{i}.pdf") for i in range(5)]
+
+
+class TestBatchSql:
+    def test_one_row_per_call_and_the_model_first(self):
+        sql = proc.batch_sql(True, 3)
+        assert sql.count("SELECT ? AS idx, ? AS p, ? AS f, ? AS mp") == 3
+        assert sql.count(" UNION ALL ") == 2
+        # The model's bind comes before the rows' in the statement text.
+        assert sql.index("model => ?") < sql.index("SELECT ? AS idx")
+        assert "show_details => TRUE" in sql and "return_error_details => TRUE" in sql
+
+    def test_without_show_details_the_option_is_left_out(self):
+        assert "show_details" not in proc.batch_sql(False, 2)
+
+
+class TestBatchedCalls:
+    def test_a_chunk_is_one_statement_and_no_single_queries(self):
+        session = _BatchSession(lambda *_: _GOOD)
+        files = _five_files()
+        _run_calls(_batched_extraction(session), files)
+        assert len(session.statements) == 1 and session.singles == []
+        sql, binds = session.statements[0]
+        assert sql == proc.batch_sql(True, 5)
+        assert binds[0] == "m1" and len(binds) == 1 + 4 * 5
+        assert all(f.calls == 1 and f.errors == [] and len(f.parts) == 1 for f in files)
+
+    def test_each_answer_goes_back_to_its_own_file(self):
+        session = _BatchSession(_echo)
+        files = _five_files()
+        _run_calls(_batched_extraction(session), files)
+        assert [f.parts[0][1]["a"] for f in files] == [f.path for f in files]
+
+    def test_the_rows_carry_each_calls_predicate_path_and_max_tokens(self):
+        session = _BatchSession(lambda *_: _GOOD)
+        files = _five_files()[:2]
+        _run_calls(_batched_extraction(session), files)
+        _, binds = session.statements[0]
+        rows = [binds[1 + 4 * i : 5 + 4 * i] for i in range(2)]
+        assert [r[0] for r in rows] == [0, 1]
+        assert [r[2] for r in rows] == ["@s/f0.pdf", "@s/f1.pdf"]
+        assert all(r[1].startswith("p") for r in rows)
+        assert all(json.loads(r[3])["max_tokens"] > 0 for r in rows)
+
+    def test_a_chunk_over_the_in_flight_limit_is_several_statements(self, monkeypatch):
+        monkeypatch.setattr(proc, "MAX_CALLS_IN_FLIGHT", 2)
+        session = _BatchSession(_echo)
+        files = _five_files()
+        _run_calls(_batched_extraction(session), files)
+        assert [(len(b) - 1) // 4 for _, b in session.statements] == [2, 2, 1]
+        assert [f.parts[0][1]["a"] for f in files] == [f.path for f in files]
+
+    def test_predicates_over_the_bind_limit_close_the_statement(self, monkeypatch):
+        monkeypatch.setattr(proc, "MAX_STATEMENT_BIND_CHARS", 1)
+        session = _BatchSession(_echo)
+        files = _five_files()[:3]
+        _run_calls(_batched_extraction(session), files)
+        assert [(len(b) - 1) // 4 for _, b in session.statements] == [1, 1, 1]
+
+    def test_without_the_switch_every_call_is_its_own_query(self):
+        session = _BatchSession(lambda *_: _GOOD)
+        extraction = _batched_extraction(session)
+        extraction.batched_calls = False
+        files = _five_files()
+        _run_calls(extraction, files)
+        assert session.statements == []
+        assert sorted(session.singles) == sorted(f.path for f in files)
+
+    def test_a_file_the_model_cannot_read_fails_only_its_own_row(self):
+        def behave(model, predicate, staged):
+            if staged == "@s/f2.pdf":
+                return {"value": None, "error": "malformed request"}
+            return _GOOD
+
+        session = _BatchSession(behave)
+        files = _five_files()
+        _run_calls(_batched_extraction(session), files)
+        assert files[2].errors == ["malformed request"] and files[2].parts == []
+        assert all(len(f.parts) == 1 for i, f in enumerate(files) if i != 2)
+        assert len(session.statements) == 1 and session.singles == []
+
+    def test_token_usage_is_summed_per_row(self):
+        def behave(model, predicate, staged):
+            n = int(staged[4:-4].lstrip("f")) + 1
+            return _answer({"a": "x"}, prompt_tokens=10 * n, completion_tokens=n)
+
+        session = _BatchSession(behave)
+        files = _five_files()[:3]
+        _run_calls(_batched_extraction(session), files)
+        assert [f.usage for f in files] == [
+            {"prompt_tokens": 10, "completion_tokens": 1},
+            {"prompt_tokens": 20, "completion_tokens": 2},
+            {"prompt_tokens": 30, "completion_tokens": 3},
+        ]
+
+
+class TestBatchedCallFailures:
+    def test_an_unknown_model_moves_the_whole_batch_to_the_next_model(self):
+        def behave(model, predicate, staged):
+            if model == "m1":
+                raise RuntimeError("400 unknown model 'm1'")
+            return _GOOD
+
+        session = _BatchSession(behave)
+        extraction = _batched_extraction(session, models=("m1", "m2"))
+        files = _five_files()[:3]
+        _run_calls(extraction, files)
+        assert [b[0] for _, b in session.statements] == ["m1", "m2"]
+        assert extraction.model == "m2" and session.singles == []
+        assert all(f.calls == 1 and f.errors == [] and len(f.parts) == 1 for f in files)
+
+    def test_a_throttled_statement_is_sent_again_after_the_wait(self, monkeypatch):
+        sleeps = []
+        monkeypatch.setattr(proc, "_sleep", sleeps.append)
+        state = {"thrown": False}
+
+        def behave(model, predicate, staged):
+            if not state["thrown"]:
+                state["thrown"] = True
+                raise RuntimeError("429 too many requests")
+            return _GOOD
+
+        session = _BatchSession(behave)
+        files = _five_files()[:3]
+        _run_calls(_batched_extraction(session), files)
+        assert len(session.statements) == 2 and session.singles == []
+        assert sleeps == [proc.THROTTLE_BACKOFF_SECONDS[0]]
+        assert all(f.errors == [] and len(f.parts) == 1 for f in files)
+
+    def test_any_other_statement_failure_sends_the_calls_one_query_each(self):
+        error = RuntimeError("Remote file '@s/f1.pdf' was not found.")
+        session = _BatchSession(_echo, batch_error=error)
+        files = _five_files()[:3]
+        _run_calls(_batched_extraction(session), files)
+        assert len(session.statements) == 1
+        assert sorted(session.singles) == [f.path for f in files]
+        assert [f.parts[0][1]["a"] for f in files] == [f.path for f in files]
+        assert all(f.errors == [] and f.calls == 1 for f in files)
+
+    def test_a_call_that_still_fails_alone_is_only_its_own_files_error(self):
+        def behave(model, predicate, staged):
+            if staged == "@s/f1.pdf":
+                raise RuntimeError("Remote file '@s/f1.pdf' was not found.")
+            return _GOOD
+
+        session = _BatchSession(behave)
+        files = _five_files()[:3]
+        _run_calls(_batched_extraction(session), files)
+        # The batch failed as a whole, then each call went on its own: only f1 fails.
+        assert len(session.statements) == 1 and len(session.singles) == 3
+        assert files[1].errors and "not found" in files[1].errors[0]
+        assert files[0].errors == [] and files[2].errors == []
+        assert len(files[0].parts) == 1 and len(files[2].parts) == 1
+
+    def test_a_statement_that_cannot_be_sent_fails_its_calls_not_the_read(self):
+        class _NoSend(_BatchSession):
+            def sql(self, query, params):
+                if query.startswith("SELECT idx"):
+                    raise RuntimeError("could not send")
+                return super().sql(query, params)
+
+        session = _NoSend(_echo)
+        files = _five_files()[:2]
+        _run_calls(_batched_extraction(session), files)
+        # Not an unknown model or throttling: the calls go out one query each instead.
+        assert sorted(session.singles) == [f.path for f in files]
+        assert all(f.errors == [] and len(f.parts) == 1 for f in files)
+
+    def test_run_passes_the_switch_to_the_extraction(self, monkeypatch):
+        seen = {}
+
+        def fake_init(self, *args):
+            seen["args"] = args
+            raise RuntimeError("stop")
+
+        monkeypatch.setattr(proc.DocumentExtraction, "__init__", fake_init)
+        with pytest.raises(RuntimeError, match="stop"):
+            proc.run(
+                _DescSession(),
+                "@s/",
+                json.dumps({"schema": {"type": "object", "properties": {}}}),
+                "p",
+                json.dumps(["m1"]),
+                json.dumps(_BUDGETS),
+                3,
+                "@stage",
+                True,
+                True,
+                True,
+                True,
+            )
+        assert seen["args"][-1] is True

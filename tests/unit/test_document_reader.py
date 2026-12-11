@@ -681,19 +681,20 @@ class TestExtractWithSplitProcedureUsageComment:
         assert query.endswith(usage_comment(options))
 
     @pytest.mark.parametrize(
-        "token_usage, external_stages, heic_conversion",
+        "token_usage, external_stages, heic_conversion, batched_calls",
         [
-            (True, True, True),
-            (False, True, True),
-            (True, False, True),
-            (True, True, False),
+            (True, True, True, True),
+            (False, True, True, True),
+            (True, False, True, True),
+            (True, True, False, True),
+            (True, True, True, False),
         ],
     )
     def test_the_call_ends_with_the_session_switches(
-        self, token_usage, external_stages, heic_conversion
+        self, token_usage, external_stages, heic_conversion, batched_calls
     ):
-        # The last CALL arguments are run()'s show_details, external_stages and
-        # heic_conversion, in that order.
+        # The last CALL arguments are run()'s show_details, external_stages,
+        # heic_conversion and batched_calls, in that order.
         session = mock.MagicMock()
         session.get_session_stage.return_value = "@~/session_stage"
         options = DocumentReaderOptions(
@@ -702,14 +703,16 @@ class TestExtractWithSplitProcedureUsageComment:
             token_usage=token_usage,
             external_stages=external_stages,
             heic_conversion=heic_conversion,
+            batched_calls=batched_calls,
         )
         with mock.patch(
             "snowflake.snowpark._internal.document_reader.register_extract_proc",
             return_value="MY_PROC",
         ):
             extract_with_split_procedure(session, "@stage/invoices/", options)
-        assert session.sql.call_args[1]["params"][-3:] == [
+        assert session.sql.call_args[1]["params"][-4:] == [
             token_usage,
             external_stages,
             heic_conversion,
+            batched_calls,
         ]

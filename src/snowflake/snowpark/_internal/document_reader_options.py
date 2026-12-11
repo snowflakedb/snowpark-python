@@ -183,6 +183,10 @@ class DocumentReaderOptions:
     # and HEIF images as unsupported, without converting them, as reads did before the
     # conversion was added.
     heic_conversion: bool = True
+    # The session's PYTHON_SNOWPARK_DOCUMENTS_BATCHED_CALLS switch: False sends every AI
+    # call of a schema read as its own query, as reads did before the calls of a chunk
+    # were sent as the rows of one statement.
+    batched_calls: bool = True
 
     @property
     def parse_enabled(self) -> bool:
@@ -254,13 +258,15 @@ class DocumentReaderOptions:
         token_usage: Any = True,
         external_stages: Any = True,
         heic_conversion: Any = True,
+        batched_calls: Any = True,
     ) -> "DocumentReaderOptions":
         """The user options are SCHEMA and PROMPT; any other key is ignored, because
         everything else is chosen by the reader. ``token_usage``,
-        ``external_stages`` and ``heic_conversion`` are the session's
+        ``external_stages``, ``heic_conversion`` and ``batched_calls`` are the session's
         PYTHON_SNOWPARK_DOCUMENTS_TOKEN_USAGE,
-        PYTHON_SNOWPARK_DOCUMENTS_EXTERNAL_STAGES and
-        PYTHON_SNOWPARK_DOCUMENTS_HEIC_CONVERSION values, internal switches, not user
+        PYTHON_SNOWPARK_DOCUMENTS_EXTERNAL_STAGES,
+        PYTHON_SNOWPARK_DOCUMENTS_HEIC_CONVERSION and
+        PYTHON_SNOWPARK_DOCUMENTS_BATCHED_CALLS values, internal switches, not user
         options (see ``_switch_on``)."""
         options = cls(
             extraction=ExtractionSpec.from_response_format(
@@ -270,6 +276,7 @@ class DocumentReaderOptions:
             token_usage=cls._token_usage_on(token_usage),
             external_stages=cls._switch_on(external_stages),
             heic_conversion=cls._switch_on(heic_conversion),
+            batched_calls=cls._switch_on(batched_calls),
         )
         # With a schema or prompt the document goes to AI_COMPLETE as a FILE: parsing
         # flattens layout (table columns, printed section numbers) that the page image keeps.
