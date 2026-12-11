@@ -3284,6 +3284,193 @@ def test_cached_clause_mapping_respects_opaque_boundaries(
     )
 
 
+@pytest.mark.parametrize(
+    "action",
+    ["cache_result", "print_schema", "write_save_as_table", "write_insert_into"],
+)
+@pytest.mark.parametrize(
+    "simplifier, cte, multiline",
+    [
+        (True, False, True),
+        (True, True, True),
+        (False, False, True),
+        (True, False, False),
+    ],
+)
+def test_schema_action_attribution_offline(
+    offline_compiler_session, monkeypatch, action, simplifier, cte, multiline
+):
+    from types import SimpleNamespace
+
+    from snowflake.connector.errors import ProgrammingError
+    from snowflake.snowpark._internal.analyzer import snowflake_plan
+    from tests.integ import test_df_trace_actions_and_errors as actions
+
+    session = offline_compiler_session
+    session.sql_simplifier_enabled = simplifier
+    session._cte_optimization_enabled = cte
+    session._large_query_breakdown_enabled = False
+    context.configure_development_features(
+        enable_dataframe_trace_on_error=True, enable_eager_schema_validation=False
+    )
+    (
+        session._enable_multiline_queries
+        if multiline
+        else session._disable_multiline_queries
+    )()
+    monkeypatch.setenv("SNOWPARK_PYTHON_DATAFRAME_TRANSFORM_TRACE_LENGTH", "1000")
+    analyze = snowflake_plan.analyze_attributes
+    describes = []
+
+    def describe(sql, *args, **kwargs):
+        if "DOES_NOT_EXIST" not in sql:
+            return analyze(sql, *args, **kwargs)
+        describes.append(sql)
+        offset = sql.index('"DOES_NOT_EXIST"')
+        line = sql.count("\n", 0, offset) + 1
+        position = offset - sql.rfind("\n", 0, offset) - 1
+        error = ProgrammingError(
+            msg=f"SQL compilation error: error line {line} at position {position}\ninvalid identifier 'DOES_NOT_EXIST'",
+            errno=904,
+            sqlstate="42000",
+        )
+        error.query = sql
+        raise error
+
+    monkeypatch.setattr(snowflake_plan, "analyze_attributes", describe)
+    monkeypatch.setattr(snowflake_plan, "cached_analyze_attributes", describe)
+    settings = SimpleNamespace(simplifier=simplifier, cte=cte, multiline=multiline)
+    monkeypatch.setattr(session, "_table_exists", lambda *args: True)
+    monkeypatch.setattr(
+        SnowflakePlan,
+        "quoted_identifiers",
+        property(lambda self: ['"ID"', '"NAME"', '"V"']),
+    )
+    test = getattr(actions, f"test_{action}")
+    if action == "write_insert_into":
+        test(session, settings, "UNUSED_TARGET")
+    else:
+        test(session, settings)
+    assert len(describes) == 1
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("clauses", [False, True])
+@pytest.mark.parametrize("compiled", [False, True])
+def test_schema_projection_narrowing_uses_only_schema_layout(nested, clauses, compiled):
+    first, culprit, other = (_trace_node(line) for line in (1, 2, 3))
+    projection = "a,\n bad"
+    schema_sql = f" SELECT {projection} FROM (SELECT 0)"
+    execution_sql = "SELECT\n a,\n bad\nFROM (SELECT 1)"
+    if clauses:
+        execution_sql += " WHERE a > 0 ORDER BY a"
+    statement = _cached_statement(
+        execution_sql,
+        [first, culprit],
+        [other] if clauses else [],
+        [other] if clauses else [],
+    )
+    statement._schema_query = schema_sql
+    statement._projection_in_str = projection
+    # A compiled execution query must not disable exact schema coordinates.
+    if compiled:
+        execution_sql = "WITH cte AS (SELECT 1) " + execution_sql
+    plan = _plan([first, culprit, other], sql=execution_sql, schema_query=schema_sql)
+    plan.source_plan = statement
+    plan._schema_query_line_intervals = [QueryLineInterval(0, 1, plan.uuid)]
+    top = plan
+    if nested:
+        top = _plan([other], children=[plan], sql="SELECT execution")
+        top.schema_query = f"SELECT * FROM (\n{schema_sql}\n)"
+        top._schema_query_line_intervals = [
+            QueryLineInterval(0, 0, top.uuid),
+            QueryLineInterval(1, 2, plan.uuid),
+            QueryLineInterval(3, 3, top.uuid),
+        ]
+    before = dict(statement.__dict__)
+    message = get_python_source_from_sql_error(
+        top,
+        f"SQL compilation error: error line {3 if nested else 2} at position 1",
+        top.schema_query,
+    )
+    assert re.findall(r"f\.py: line (\d+)", message) == ["2"]
+    assert statement.__dict__ == before
+    assert plan.queries[-1].sql == execution_sql
+
+
+@pytest.mark.parametrize(
+    "unsupported",
+    [
+        "missing_schema",
+        "changed_projection",
+        "replaced_schema",
+        "missing_provenance",
+        "expanded_star",
+        "foreign_owner",
+        "from",
+        "ambiguous_line",
+        "no_intervals",
+    ],
+)
+@pytest.mark.parametrize("inherited", [False, True])
+def test_schema_projection_narrowing_preserves_plan_fallback(unsupported, inherited):
+    first, culprit = _trace_node(1), _trace_node(2)
+    projection = "a,\n bad"
+    schema_sql = f" SELECT {projection} FROM (SELECT 0)"
+    execution_sql = "SELECT\n a,\n bad\nFROM (SELECT 1)"
+    statement = _cached_statement(execution_sql, [first, culprit])
+    statement._schema_query = schema_sql
+    statement._projection_in_str = projection
+    plan = _plan(
+        [first, culprit],
+        children=[_plan([first])] if inherited else [],
+        sql=execution_sql,
+        schema_query=schema_sql,
+    )
+    plan.source_plan = statement
+    line, position = 2, 1
+    expected = ["1", "2"]
+    if unsupported == "missing_schema":
+        statement._schema_query = None
+    elif unsupported == "changed_projection":
+        statement._projection_in_str = "a, other"
+    elif unsupported == "replaced_schema":
+        plan.schema_query = "SELECT a,\n bad FROM (SELECT 7)"
+    elif unsupported == "missing_provenance":
+        statement._projection_nodes = None
+    elif unsupported == "expanded_star":
+        plan.schema_query = statement._schema_query = " SELECT *,\n bad FROM (SELECT 0)"
+        statement._projection_in_str = "*,\n bad"
+    elif unsupported == "foreign_owner":
+        statement._projection_nodes = (statement.projection, [first, _trace_node(3)])
+    elif unsupported == "from":
+        position = schema_sql.split("\n")[1].index("SELECT")
+    elif unsupported == "ambiguous_line":
+        # Identical text in projection and FROM must not pick the projection owner.
+        statement._projection_in_str = "a,\n bad\n"
+        plan.schema_query = (
+            statement._schema_query
+        ) = " SELECT a,\n bad\n FROM (SELECT\n bad\n)"
+        top = _plan([], children=[plan], sql="SELECT execution")
+        top.schema_query = f"SELECT * FROM (\n{plan.schema_query}\n)"
+        top._schema_query_line_intervals = [QueryLineInterval(1, 5, plan.uuid)]
+        line = 3
+    plan._schema_query_line_intervals = [
+        QueryLineInterval(0, plan.schema_query.count("\n"), plan.uuid)
+    ]
+    if unsupported == "no_intervals":
+        plan._schema_query_line_intervals = []
+        expected = []
+    if unsupported != "ambiguous_line":
+        top = plan
+    message = get_python_source_from_sql_error(
+        top,
+        f"SQL compilation error: error line {line} at position {position}",
+        top.schema_query,
+    )
+    assert re.findall(r"f\.py: line (\d+)", message) == expected
+
+
 def test_clause_mapping_exact_coordinates_disambiguate_repeated_sort_key():
     first, second = _trace_node(1), _trace_node(2)
     sql = "SELECT\n a\nFROM t\nORDER BY\n a"

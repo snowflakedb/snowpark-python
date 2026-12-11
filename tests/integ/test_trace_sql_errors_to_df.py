@@ -336,6 +336,72 @@ def test_schema_mapping_preserves_inherited_context(
         session.sql_simplifier_enabled, session.cte_optimization_enabled = original
 
 
+@pytest.mark.parametrize("simplifier", [False, True])
+@pytest.mark.parametrize("cte", [False, True])
+@pytest.mark.parametrize("trace_errors", [False, True])
+def test_union_child_schema_projection_attribution(
+    session, simplifier, cte, trace_errors, multiline
+):
+    from unittest import mock
+    from snowflake.snowpark.functions import array_construct
+    from snowflake.snowpark._internal.analyzer import snowflake_plan
+
+    original = session.sql_simplifier_enabled, session.cte_optimization_enabled
+    original_debug = {
+        "enable_trace_sql_errors_to_dataframe": context._enable_trace_sql_errors_to_dataframe,
+        "enable_dataframe_trace_on_error": context._enable_dataframe_trace_on_error,
+        "enable_eager_schema_validation": context._debug_eager_schema_validation,
+    }
+    try:
+        session.sql_simplifier_enabled = simplifier
+        session.cte_optimization_enabled = cte
+        context.configure_development_features(
+            enable_trace_sql_errors_to_dataframe=trace_errors,
+            enable_dataframe_trace_on_error=False,
+            enable_eager_schema_validation=False,
+        )
+        base = session.create_dataframe([[1, 2]], schema=["a", "b"])
+        culprit = Utils.get_current_line_number_sys() + 1
+        bad = base.select(col("a"), (array_construct(col("b")) + lit(5)).alias("z"))
+        good = base.select(col("a"), col("b").alias("z"))
+        schema_sql = bad._plan.schema_query
+        execution_sql = bad._plan.queries[-1].sql
+        assert schema_sql != execution_sql
+        original_mapper = snowflake_plan.get_python_source_from_sql_error
+
+        def map_without_queries(*args):
+            with mock.patch.object(
+                session,
+                "_get_result_attributes",
+                side_effect=AssertionError("diagnostic describe"),
+            ), mock.patch.object(
+                session._conn,
+                "run_query",
+                side_effect=AssertionError("diagnostic query"),
+            ):
+                return original_mapper(*args)
+
+        with mock.patch.object(
+            snowflake_plan,
+            "get_python_source_from_sql_error",
+            side_effect=map_without_queries,
+        ) as mapper:
+            # UNION describes its child before it can build an execution plan.
+            with pytest.raises(SnowparkSQLException) as ex:
+                bad.union_all(good)
+        assert ex.value.query.strip() == schema_sql.strip()
+        assert "Invalid argument types for function '+'" in str(ex.value)
+        assert _mapped_lines(ex) == ([culprit] if trace_errors else [])
+        assert mapper.call_count == int(trace_errors)
+        assert bad._plan.schema_query == schema_sql
+        assert bad._plan.queries[-1].sql == execution_sql
+        assert base.collect() == [Row(1, 2)]
+        assert good.union_all(good).collect() == [Row(1, 2), Row(1, 2)]
+    finally:
+        context.configure_development_features(**original_debug)
+        session.sql_simplifier_enabled, session.cte_optimization_enabled = original
+
+
 @pytest.fixture(params=[False, True], ids=["ast_off", "ast_on"])
 def flatten_ast(request):
     original = is_ast_enabled()

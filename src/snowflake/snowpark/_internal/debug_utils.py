@@ -552,6 +552,8 @@ def _clause_tokens(sql: str) -> List[Tuple[str, int, int, int]]:
 def _select_clause_spans(
     statement: "SelectStatement",
     sql: Optional[str] = None,
+    *,
+    schema_query: bool = False,
 ) -> Optional[Tuple[List[Tuple[int, int, TraceNode]], int, int]]:
     """Read clause provenance against cached SQL only; never re-analyze a failed query.
 
@@ -616,7 +618,20 @@ def _select_clause_spans(
                 end != start + 1 or not tokens[start][0].isdigit()
             ):
                 return None
-        if ("WHERE" in ranges) != (statement.where is not None) or (
+        if schema_query:
+            # SelectStatement.schema_query renders only the cached projection and
+            # schema FROM, not the execution statement's WHERE or ORDER BY clauses.
+            projection = getattr(statement, "_projection_in_str", None)
+            cached_schema = getattr(statement, "_schema_query", None)
+            if (
+                not projection
+                or not isinstance(cached_schema, str)
+                or sql.strip() != cached_schema.strip()
+                or not sql.lstrip().startswith(f"SELECT {projection} FROM (")
+                or list(ranges) != ["SELECT", "FROM"]
+            ):
+                return None
+        elif ("WHERE" in ranges) != (statement.where is not None) or (
             "ORDER" in ranges
         ) != bool(statement.order_by):
             return None
@@ -732,6 +747,8 @@ def _get_clause_trace_node(
     position: int,
     executed_line: str,
     line_number: Optional[int] = None,
+    *,
+    schema_query: bool = False,
 ) -> Optional[TraceNode]:
     """
     The trace node of the DataFrame operation that wrote the part of the SQL at the error, when
@@ -749,24 +766,32 @@ def _get_clause_trace_node(
         return None
     if not 0 <= position < len(executed_line):
         return None
-    # Tracing generates commented_sql, so only the plan SQL may be cached. A nested
-    # statement can also have a cached single-line layout without the line breaks left
-    # by UUID comment removal. Lex each available layout in its own coordinate system.
-    candidates = [
-        getattr(statement, "_commented_sql", None),
-        getattr(statement, "_sql_query", None),
-    ]
-    # A compiled WITH query contains other statements; its coordinates are already
-    # resolved by _resolve_error_line. Read the owning statement's cached layout instead.
-    plan_sql = plan.queries[-1].sql
-    if not plan_sql.lstrip().upper().startswith("WITH "):
-        candidates.append(plan_sql)
-    if plan_sql.lstrip().upper().startswith("WITH "):
-        line_number = None
-    if line_number is not None:
-        # The caller verified this is the executed query: use its exact coordinates,
-        # not text matching, which is ambiguous when inner and outer clauses repeat.
-        candidates = [plan_sql.strip()]
+    if schema_query:
+        # The schema owner was resolved through schema intervals. Never compare
+        # its error line with a cached execution layout, even if the text matches.
+        schema_sql = plan.schema_query
+        if not isinstance(schema_sql, str):
+            return None
+        candidates = [schema_sql.strip() if line_number is not None else schema_sql]
+    else:
+        # Tracing generates commented_sql, so only the plan SQL may be cached. A nested
+        # statement can also have a cached single-line layout without the line breaks left
+        # by UUID comment removal. Lex each available layout in its own coordinate system.
+        candidates = [
+            getattr(statement, "_commented_sql", None),
+            getattr(statement, "_sql_query", None),
+        ]
+        # A compiled WITH query contains other statements; its coordinates are already
+        # resolved by _resolve_error_line. Read the owning statement's cached layout instead.
+        plan_sql = plan.queries[-1].sql
+        if not plan_sql.lstrip().upper().startswith("WITH "):
+            candidates.append(plan_sql)
+        if plan_sql.lstrip().upper().startswith("WITH "):
+            line_number = None
+        if line_number is not None:
+            # The caller verified this is the executed query: use its exact coordinates,
+            # not text matching, which is ambiguous when inner and outer clauses repeat.
+            candidates = [plan_sql.strip()]
 
     def line_offsets(sql: str) -> List[int]:
         offsets = []
@@ -791,7 +816,7 @@ def _get_clause_trace_node(
             continue
         if len(offsets) != 1:
             return None
-        clause_spans = _select_clause_spans(statement, sql)
+        clause_spans = _select_clause_spans(statement, sql, schema_query=schema_query)
         if not clause_spans:
             return None
         spans, from_start, from_end = clause_spans
@@ -1018,7 +1043,10 @@ def get_python_source_from_sql_error(
             own_only = False
     # An error in a SELECT statement that flattens several operations is mapped to the one
     # that wrote the part of the statement with the error, found from the executed line.
-    if own_only and executed_sql is not None and not schema_error:
+    if (own_only or schema_error) and executed_sql is not None:
+        # Schema intervals require conservative fallback, but independently verified
+        # projection provenance can still identify one operation.
+        owner_sql = plan.schema_query if schema_error else plan.queries[-1].sql
         executed_lines = executed_sql.strip().split("\n")
         if sql_line_number < len(executed_lines):
             clause_node = _get_clause_trace_node(
@@ -1026,8 +1054,10 @@ def get_python_source_from_sql_error(
                 int(match.group(2)),
                 executed_lines[sql_line_number],
                 sql_line_number
-                if _same_query(executed_sql.strip(), plan.queries[-1].sql)
+                if owner_sql is not None
+                and _same_query(executed_sql.strip(), owner_sql)
                 else None,
+                schema_query=schema_error,
             )
             if clause_node is not None:
                 location = _format_source_location(clause_node.src)
