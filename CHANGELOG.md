@@ -49,6 +49,11 @@
 - Fixed a bug where `SnowflakeFile` raised `AttributeError` on cleanup after its constructor failed, and accepted unsupported modes.
 - Fixed a bug where the `%` operator returned the floor modulo instead of Snowflake's truncated remainder for negative operands.
 
+#### Dependency Updates
+
+- Updated dependency of `snowflake-connector-python>=3.17.0,!=5.0.*,!=5.1.*,<6.0.0`.
+- Added `packaging` as a direct dependency. Snowpark imports it, and `snowflake-connector-python` 5.x no longer provides it transitively.
+
 ## 1.59.0 (2026-11-30)
 
 ### Snowpark Python API Updates
