@@ -1225,9 +1225,15 @@ def get_line_less_error_context(
     return f"\nSQL compilation error corresponds to Python sources at:\n  - {locations_str}\n"
 
 
+_MAX_MISSING_OBJECT_NODES = 2000
+
+
 def get_missing_object_context(top_plan: "SnowflakePlan", error_msg: str) -> str:
     """
-    Extract Python source location context for missing object errors.
+    Locate a unique named reference using cached plans and invocation traces only.
+
+    Raw SQL, view-internal objects, ambiguous references, incomplete provenance,
+    and traversals exceeding the node budget deliberately produce no attribution.
 
     Args:
         top_plan (SnowflakePlan): The top-level SnowflakePlan object that contains the SQL
@@ -1249,20 +1255,97 @@ def get_missing_object_context(top_plan: "SnowflakePlan", error_msg: str) -> str
     # Extract the object name from the error message
     object_name = match.group(1)
 
-    # For missing object errors, the compilation error is at the top level
-    # (with query like select * from non_existent_table), so we use the top plan directly
-    found_locations = {}
-    if top_plan.df_trace_nodes is not None:
-        for trace_node in top_plan.df_trace_nodes:
-            location = _format_source_location(trace_node.src)
-            if location != "":
-                found_locations[location] = None
-    if found_locations:
-        if len(found_locations) == 1:
-            return f"\nMissing object '{object_name}' corresponds to Python source at {list(found_locations.keys())[0]}.\n"
+    from snowflake.snowpark._internal.analyzer.select_statement import (
+        Selectable,
+        SelectableEntity,
+        SelectSQL,
+    )
+    from snowflake.snowpark._internal.analyzer.snowflake_plan import SnowflakePlan
+    from snowflake.snowpark._internal.analyzer.snowflake_plan_node import SnowflakeTable
+    from snowflake.snowpark._internal.utils import parse_table_name, quote_name
+    from snowflake.snowpark.exceptions import SnowparkInvalidObjectNameException
+
+    try:
+        target_name = tuple(quote_name(part) for part in parse_table_name(object_name))
+    except SnowparkInvalidObjectNameException:
+        return ""
+
+    # Read only cached plans and traces. Resolving a Selectable here can issue a
+    # describe query (and recursively fail while diagnosing the original error).
+    stack: List[Union[SnowflakePlan, Selectable, TraceNode]] = [top_plan]
+    visited = set()
+    references = set()
+    traces = {}
+    while stack:
+        node = stack.pop()
+        if id(node) in visited:
+            continue
+        visited.add(id(node))
+        if len(visited) > _MAX_MISSING_OBJECT_NODES:
+            return ""
+        children: List[Union[SnowflakePlan, Selectable, TraceNode]]
+        if isinstance(node, TraceNode):
+            if node.trace_call_id is not None:
+                traces.setdefault(node.trace_call_id, []).append(node)
+            children = list(node.parents)
+        elif isinstance(node, (SnowflakePlan, Selectable)):
+            if isinstance(node, SelectSQL):
+                # Raw SQL may hide another reference to the same object. Neither
+                # parsing SQL nor expanding view definitions belongs in this lookup.
+                return ""
+            source = getattr(node, "source_plan", None)
+            entity = node.entity if isinstance(node, SelectableEntity) else source
+            reference_trace = None
+            if isinstance(entity, SnowflakeTable):
+                try:
+                    recorded_name = tuple(
+                        quote_name(part) for part in parse_table_name(entity.name)
+                    )
+                except SnowparkInvalidObjectNameException:
+                    return ""
+                # Preserve quoted case and every explicit qualifier. A last-part
+                # match is allowed only when one recorded spelling is unqualified.
+                if recorded_name == target_name or (
+                    min(len(recorded_name), len(target_name)) == 1
+                    and recorded_name[-1] == target_name[-1]
+                ):
+                    reference_trace = getattr(entity, "_df_trace_reference", None)
+                    call_id = (
+                        reference_trace.trace_call_id
+                        if reference_trace is not None
+                        else node._df_trace_call_id
+                    )
+                    if call_id is None:
+                        return ""
+                    references.add(call_id)
+            if isinstance(node, SnowflakePlan) and source is None:
+                return ""
+            children = list(node.children_plan_nodes)
+            if reference_trace is not None:
+                children.append(reference_trace)
+            if isinstance(source, Selectable):
+                children.append(source)
+            cached_plan = getattr(node, "_snowflake_plan", None)
+            if cached_plan is not None:
+                children.append(cached_plan)
+            children.extend(node.df_trace_nodes or [])
         else:
-            locations_str = "\n  - ".join(list(found_locations.keys()))
-            return f"\nMissing object '{object_name}' corresponds to Python sources at:\n  - {locations_str}\n"
+            return ""
+        if len(stack) + len(children) > _MAX_MISSING_OBJECT_NODES:
+            return ""
+        stack.extend(reversed(children))
+
+    # A shared/self-joined reference has one invocation ID. Distinct calls that
+    # match the server spelling are ambiguous even if they occur on the same line.
+    if len(references) != 1:
+        return ""
+    found_locations = {
+        location
+        for trace_node in traces.get(next(iter(references)), [])
+        if (location := _format_source_location(trace_node.src))
+    }
+    if len(found_locations) == 1:
+        return f"\nMissing object '{object_name}' corresponds to Python source at {next(iter(found_locations))}.\n"
     return ""
 
 

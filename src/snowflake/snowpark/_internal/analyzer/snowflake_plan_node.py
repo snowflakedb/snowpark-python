@@ -19,6 +19,7 @@ from snowflake.snowpark.types import StructType
 
 if TYPE_CHECKING:
     from snowflake.snowpark import Session
+    from snowflake.snowpark._internal.df_trace import TraceNode
     from snowflake.snowpark.udtf import UserDefinedTableFunction
 
 
@@ -101,6 +102,7 @@ class SnowflakeTable(LeafNode):
     ) -> None:
         super().__init__()
         self.name = name
+        self._df_trace_reference: Optional["TraceNode"] = None
         self.time_travel_config = time_travel_config
         self.iceberg_changes_config = iceberg_changes_config
         # When `is_temp_table_for_cleanup` is True, it's a temp table
