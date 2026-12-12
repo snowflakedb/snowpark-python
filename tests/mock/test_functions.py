@@ -32,6 +32,7 @@ from snowflake.snowpark.functions import (
     lead,
     lit,
     max,
+    median,
     min,
     rank,
     row_number,
@@ -44,6 +45,7 @@ from snowflake.snowpark.mock._snowflake_data_type import ColumnEmulator, ColumnT
 from snowflake.snowpark.mock.exceptions import SnowparkLocalTestingException
 from snowflake.snowpark.types import (
     ArrayType,
+    DoubleType,
     IntegerType,
     MapType,
     StringType,
@@ -109,6 +111,25 @@ def test_min(session):
     assert math.isnan(origin_df.select(min("q").as_("e")).collect()[0][0])
     assert origin_df.select(min("r").as_("f")).collect() == [Row(False)]
     assert math.isnan(origin_df.select(min("s").as_("g")).collect()[0][0])
+
+
+def test_numeric_aggregate_precision(session):
+    low_value = 1.123456781
+    high_value = 1.123456789
+    origin_df = session.create_dataframe(
+        [[high_value], [low_value]],
+        schema=StructType([StructField("v", DoubleType())]),
+    )
+
+    row = origin_df.select(
+        min("v").as_("min_v"),
+        max("v").as_("max_v"),
+        median("v").as_("median_v"),
+    ).collect()[0]
+
+    assert row[0] == low_value
+    assert row[1] == high_value
+    assert row[2] == pytest.approx((low_value + high_value) / 2, rel=1e-12)
 
 
 def test_to_date(session):
