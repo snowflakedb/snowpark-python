@@ -37,6 +37,7 @@
 
 #### Bug Fixes
 
+- Fixed `COMMENT` generation during Python UDF, UDTF, UDAF, and stored procedure registration so backslashes and single quotes in comments are preserved.
 - Fixed input validation in `DataFrameReader.jdbc` for incomplete partition options, invalid query timeouts and missing required UDTF configuration. Package lists and pinned Snowpark versions are now preserved.
 - Hardened credential handling in `DataFrameReader.jdbc`: credentials come from Snowflake secrets, unsupported connection syntax is rejected, and driver error details are suppressed. Fixed special-character escaping in generated Java.
 - Fixed a bug in `DataFrameReader.jdbc` where `session_init_statement` and `query_timeout` were not applied during schema inference.
