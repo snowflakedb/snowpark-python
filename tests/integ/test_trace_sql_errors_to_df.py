@@ -2,8 +2,10 @@
 # Copyright (c) 2012-2025 Snowflake Computing Inc. All rights reserved.
 #
 
+import copy
 import os
 import sys
+from unittest import mock
 
 import pytest
 
@@ -17,7 +19,15 @@ from snowflake.snowpark._internal.utils import (
     set_ast_state,
 )
 from snowflake.snowpark.exceptions import SnowparkSQLException
-from snowflake.snowpark.functions import col, length, lit, sql_expr, sum, when
+from snowflake.snowpark.functions import (
+    array_construct,
+    col,
+    length,
+    lit,
+    sql_expr,
+    sum,
+    when,
+)
 from snowflake.snowpark.types import IntegerType
 from snowflake.snowpark.window import Window
 from tests.integ.df_trace_utils import mapped_source_locations, src
@@ -176,8 +186,6 @@ def test_error_lookup_does_not_mutate_plan_provenance(session, simplifier, cte):
 def test_join_schema_coordinates(
     session, action, simplifier, cte, trace_on_error, multiline
 ):
-    from unittest import mock
-    from snowflake.snowpark.functions import array_construct
     from snowflake.snowpark._internal.analyzer import snowflake_plan
 
     from contextlib import ExitStack
@@ -266,11 +274,9 @@ def test_schema_mapping_preserves_inherited_context(
     session, simplifier, cte, wrapper, multiline
 ):
     from contextlib import ExitStack
-    from unittest import mock
 
     from snowflake.snowpark._internal.analyzer import snowflake_plan
     from snowflake.snowpark._internal.analyzer.select_statement import Selectable
-    from snowflake.snowpark.functions import array_construct
 
     original = session.sql_simplifier_enabled, session.cte_optimization_enabled
     original_debug = {
@@ -329,6 +335,157 @@ def test_schema_mapping_preserves_inherited_context(
     finally:
         context.configure_development_features(**original_debug)
         session.sql_simplifier_enabled, session.cte_optimization_enabled = original
+
+
+@pytest.mark.parametrize("simplifier", [False, True])
+@pytest.mark.parametrize("cte", [False, True])
+@pytest.mark.parametrize("trace_errors", [False, True])
+def test_union_child_schema_projection_attribution(
+    session, simplifier, cte, trace_errors, multiline
+):
+    from unittest import mock
+    from snowflake.snowpark.functions import array_construct
+    from snowflake.snowpark._internal.analyzer import snowflake_plan
+
+    original = session.sql_simplifier_enabled, session.cte_optimization_enabled
+    original_debug = {
+        "enable_trace_sql_errors_to_dataframe": context._enable_trace_sql_errors_to_dataframe,
+        "enable_dataframe_trace_on_error": context._enable_dataframe_trace_on_error,
+        "enable_eager_schema_validation": context._debug_eager_schema_validation,
+    }
+    try:
+        session.sql_simplifier_enabled = simplifier
+        session.cte_optimization_enabled = cte
+        context.configure_development_features(
+            enable_trace_sql_errors_to_dataframe=trace_errors,
+            enable_dataframe_trace_on_error=False,
+            enable_eager_schema_validation=False,
+        )
+        base = session.create_dataframe([[1, 2]], schema=["a", "b"])
+        culprit = Utils.get_current_line_number_sys() + 1
+        bad = base.select(col("a"), (array_construct(col("b")) + lit(5)).alias("z"))
+        good = base.select(col("a"), col("b").alias("z"))
+        schema_sql = bad._plan.schema_query
+        execution_sql = bad._plan.queries[-1].sql
+        assert schema_sql != execution_sql
+        original_mapper = snowflake_plan.get_python_source_from_sql_error
+
+        def map_without_queries(*args):
+            with mock.patch.object(
+                session,
+                "_get_result_attributes",
+                side_effect=AssertionError("diagnostic describe"),
+            ), mock.patch.object(
+                session._conn,
+                "run_query",
+                side_effect=AssertionError("diagnostic query"),
+            ):
+                return original_mapper(*args)
+
+        with mock.patch.object(
+            snowflake_plan,
+            "get_python_source_from_sql_error",
+            side_effect=map_without_queries,
+        ) as mapper:
+            # UNION describes its child before it can build an execution plan.
+            with pytest.raises(SnowparkSQLException) as ex:
+                bad.union_all(good)
+        assert ex.value.query.strip() == schema_sql.strip()
+        assert "Invalid argument types for function '+'" in str(ex.value)
+        assert _mapped_lines(ex) == ([culprit] if trace_errors else [])
+        assert mapper.call_count == int(trace_errors)
+        assert bad._plan.schema_query == schema_sql
+        assert bad._plan.queries[-1].sql == execution_sql
+        assert base.collect() == [Row(1, 2)]
+        assert good.union_all(good).collect() == [Row(1, 2), Row(1, 2)]
+    finally:
+        context.configure_development_features(**original_debug)
+        session.sql_simplifier_enabled, session.cte_optimization_enabled = original
+
+
+@pytest.fixture(params=[False, True], ids=["ast_off", "ast_on"])
+def flatten_ast(request):
+    original = is_ast_enabled()
+    set_ast_state(AstFlagSource.TEST, request.param)
+    try:
+        yield
+        assert is_ast_enabled() == request.param
+    finally:
+        set_ast_state(AstFlagSource.TEST, original)
+
+
+@pytest.mark.parametrize("simplifier", [False, True])
+@pytest.mark.parametrize("cte", [False, True])
+@pytest.mark.parametrize("invalid_upstream", [False, True])
+def test_flatten_schema_error_provenance(
+    session, monkeypatch, flatten_ast, simplifier, cte, invalid_upstream
+):
+    monkeypatch.setattr(session, "sql_simplifier_enabled", simplifier)
+    monkeypatch.setattr(session, "_cte_optimization_enabled", cte)
+    df = session.create_dataframe([(1,)], schema=["a"])
+    if invalid_upstream:
+        upstream_line = Utils.get_current_line_number_sys() + 1
+        df = session.sql("select array_construct(1) + 5 as a")
+    containers = [df._plan, df._select_statement]
+    snapshots = [
+        (container, container.df_trace_nodes, list(container.df_trace_nodes or []))
+        for container in containers
+        if container is not None
+    ]
+    expression = array_construct(col("a"))
+    if not invalid_upstream:
+        expression = expression + lit(5)
+    with mock.patch.object(
+        session, "_get_result_attributes", wraps=session._get_result_attributes
+    ) as describe:
+        with pytest.raises(SnowparkSQLException) as ex:
+            flatten_line = Utils.get_current_line_number_sys() + 1
+            df.flatten(expression)
+    assert "Invalid argument types for function '+'" in str(ex.value)
+    assert _mapped_lines(ex) == [
+        upstream_line if invalid_upstream else flatten_line
+    ], ex.value.debug_context
+    # The error is from the construction-time describe, not a subsequent collect.
+    assert describe.called
+    submitted_query = describe.call_args.args[0]
+    if invalid_upstream:
+        assert "ARRAY_CONSTRUCT(1)" in submitted_query.upper(), submitted_query
+    else:
+        assert "FLATTEN" in submitted_query.upper()
+        assert "ARRAY_CONSTRUCT" in submitted_query.upper()
+    for container, original, nodes in snapshots:
+        assert container.df_trace_nodes is original
+        assert list(container.df_trace_nodes or []) == nodes
+
+
+@pytest.mark.parametrize("simplifier", [False, True])
+@pytest.mark.parametrize("cte", [False, True])
+@pytest.mark.parametrize("trace_enabled", [False, True])
+@pytest.mark.parametrize("conflicting_name", [False, True])
+def test_flatten_provenance_valid_controls(
+    session, monkeypatch, flatten_ast, simplifier, cte, trace_enabled, conflicting_name
+):
+    monkeypatch.setattr(session, "sql_simplifier_enabled", simplifier)
+    monkeypatch.setattr(session, "_cte_optimization_enabled", cte)
+    context.configure_development_features(
+        enable_trace_sql_errors_to_dataframe=trace_enabled
+    )
+    name = "value" if conflicting_name else "a"
+    df = session.create_dataframe([(1,)], schema=[name])
+    original_nodes = list(df._plan.df_trace_nodes or [])
+    result = df.flatten(array_construct(lit(1)))
+    rows = result.collect()
+    assert len(rows) == 1
+    assert rows[0][0] == 1
+    assert rows[0]["VALUE"] == "1"
+    assert len(set(result.columns)) == len(result.columns) == 7
+    assert list(df._plan.df_trace_nodes or []) == original_nodes
+    assert df.collect() == [Row(1)]
+    if not trace_enabled:
+        assert result._trace_node is None
+        with pytest.raises(SnowparkSQLException) as ex:
+            df.flatten(array_construct(col(name)) + lit(5))
+        assert not ex.value.debug_context
 
 
 def test_python_source_location_in_sql_error(session):
@@ -981,6 +1138,94 @@ def test_invalid_identifier_select_of_dropped_column(session):
     assert _mapped_lines(ex) == [select_line]
 
 
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "chain",
+        "leaf",
+        "alias",
+        "self_join",
+        "two_references",
+        "qualified",
+        "quoted",
+        "raw",
+        "view",
+        "eager",
+        "off",
+    ],
+)
+def test_missing_object_reference_after_drop(session, multiline, scenario):
+    """Build successfully before dropping the source; diagnose only the failed action."""
+    name = Utils.random_name_for_temp_object(TempObjectType.TABLE)
+    if scenario == "quoted":
+        name = f'"{name}.mixed"'
+    if scenario == "qualified":
+        name = f"{session.get_current_database()}.{session.get_current_schema()}.{name}"
+    view_name = Utils.random_name_for_temp_object(TempObjectType.VIEW)
+    session.sql(f"create temporary table {name} (A int)").collect()
+    try:
+        if scenario == "view":
+            session.sql(
+                f"create temporary view {view_name} as select * from {name}"
+            ).collect()
+        reference_line = Utils.get_current_line_number_sys() + 1
+        table = session.table(view_name if scenario == "view" else name)
+        if scenario == "raw":
+            table = session.sql(f"select * from {name}")
+        if scenario == "alias":
+            table = table.alias("source")
+        if scenario in ("self_join", "two_references"):
+            right = copy.copy(table) if scenario == "self_join" else session.table(name)
+            table = table.join(right, "A")
+        chain = (
+            table
+            if scenario in ("leaf", "eager")
+            else table.filter(col("A") > 0).select("A").sort("A")
+        )
+        if scenario != "eager":
+            assert chain.collect() == []
+        session.sql(f"drop table {name}").collect()
+        if scenario == "off":
+            context.configure_development_features(
+                enable_trace_sql_errors_to_dataframe=False
+            )
+        with session.query_history(
+            include_describe=True, include_error=True
+        ) as history, mock.patch.object(
+            session._conn, "_run_new_describe", wraps=session._conn._run_new_describe
+        ) as describe:
+            with pytest.raises(
+                SnowparkSQLException,
+                match="does not exist",
+            ) as ex:
+                if scenario == "eager":
+                    chain.select("A").collect()
+                else:
+                    chain.collect()
+        # No diagnostic describe, catalog lookup, or speculative query is allowed.
+        # Failed describes are not recorded by query_history.
+        eager_describe = scenario == "eager" and session.sql_simplifier_enabled
+        assert describe.call_count == int(eager_describe)
+        assert len(history.queries) == int(not eager_describe), history.queries
+        if eager_describe:
+            assert name in describe.call_args.args[1]
+        else:
+            assert history.queries[0].query_id == ex.value.sfqid
+            assert (view_name if scenario == "view" else name) in history.queries[
+                0
+            ].sql_text
+        if scenario in ("raw", "view", "two_references", "off"):
+            assert "Missing object '" not in str(ex.value.debug_context)
+        else:
+            assert _mapped_lines(ex) == [reference_line], str(ex.value.debug_context)
+    finally:
+        context.configure_development_features(
+            enable_trace_sql_errors_to_dataframe=True
+        )
+        session.sql(f"drop view if exists {view_name}").collect()
+        session.sql(f"drop table if exists {name}").collect()
+
+
 def test_missing_table_with_session_table(session):
     with pytest.raises(SnowparkSQLException) as ex:
         session.table("NON_EXISTENT_TABLE").collect()
@@ -996,11 +1241,7 @@ def test_missing_table_context_with_session_sql(session):
     with pytest.raises(SnowparkSQLException) as ex:
         session.sql("SELECT * FROM NON_EXISTENT_TABLE").collect()
 
-    assert "Missing object 'NON_EXISTENT_TABLE' corresponds to Python source" in str(
-        ex.value.debug_context
-    )
-    line_number = Utils.get_current_line_number_sys()
-    assert f"line {line_number - 5}" in str(ex.value.debug_context)
+    assert "Missing object '" not in str(ex.value.debug_context)
 
 
 @pytest.mark.parametrize(
@@ -1111,9 +1352,13 @@ def test_missing_table_context_when_error_is_raised_during_construction(
     with pytest.raises(SnowparkSQLException) as ex:
         operation_func(session.table("NON_EXISTENT_TABLE"), session)
 
-    assert "Missing object 'NON_EXISTENT_TABLE' corresponds to Python source" in str(
-        ex.value.debug_context
-    ), f"Missing object context not found for operation: {operation_name}"
+    if operation_name.startswith("sql_"):
+        assert "Missing object '" not in str(ex.value.debug_context)
+    else:
+        assert (
+            "Missing object 'NON_EXISTENT_TABLE' corresponds to Python source"
+            in str(ex.value.debug_context)
+        ), (f"Missing object context not found for operation: {operation_name}")
 
 
 def test_missing_table_context_points_to_table_line_when_error_is_raised_during_construction(
@@ -1612,19 +1857,19 @@ def _main_query_after_large_local_data_pre_actions(session):
 
 def _large_query_breakdown_partition(session):
     # The invalid column is deep in the plan, so it fails in a partition query that
-    # runs before the last query. The partition is not owned by a node of the original
-    # plan, so no source location is reported rather than a wrong one.
+    # runs before the last query, and maps to the operation in the partition.
     if not session.sql_simplifier_enabled:
         # without the simplifier, with_column resolves the schema eagerly and the
         # error is raised while the DataFrame is built, before any partition runs
         pytest.skip("SQL simplifier must be enabled for this test")
     df = session.create_dataframe([[1, 2]], schema=["a", "b"])
+    filter_line = Utils.get_current_line_number_sys() + 1
     df = df.filter(col("no_such_col") > 0)
     for i in range(12):
         df = df.with_column("a", col("a") + lit(i)).filter(col("a") > i)
         df = df.union_all(df.select("a", "b"))
     assert len(df._plan.execution_queries[PlanQueryType.QUERIES]) > 1
-    return df, None, []
+    return df, [filter_line], []
 
 
 @pytest.mark.parametrize(

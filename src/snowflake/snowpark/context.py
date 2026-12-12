@@ -227,9 +227,9 @@ def configure_development_features(
         readable. File paths and source code (including literals) can contain sensitive
         information; review the debug context before sharing or logging the exception.
 
-        SQL errors of queries rewritten by the CTE optimization are mapped through the compiled
-        query. Errors of queries created by the large query breakdown are not mapped to a source
-        position.
+        SQL errors of queries rewritten by CTE optimization or large query breakdown are mapped
+        through the compiled query. Large-query-breakdown diagnostics use cached SQL only and omit
+        source attribution when child SQL layouts do not match or a partition defines its own CTEs.
     """
     _logger.warning(
         "configure_development_features() is experimental since 1.33.0. Do not use it in production.",
