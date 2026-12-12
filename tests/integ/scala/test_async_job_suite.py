@@ -92,7 +92,7 @@ def test_async_sql_error_source(session, action, simplifier, cte, multiline):
                 else error.value
             )
             assert connector_error.errno == sync_error.value.sql_error_code
-            assert f"{__file__}: line {line}" in error.value.debug_context
+            assert f'File "{__file__}", line {line}' in error.value.debug_context
     finally:
         session.sql_simplifier_enabled = old_simplifier
         session.cte_optimization_enabled = old_cte
@@ -211,7 +211,7 @@ def test_async_traced_cte_snapshot(session):
         bad.queries
         with pytest.raises(DatabaseError) as error:
             job.result()
-        assert f"{__file__}: line {line}" in error.value.debug_context
+        assert f'File "{__file__}", line {line}' in error.value.debug_context
     finally:
         session.cte_optimization_enabled = old_cte
         context.configure_development_features(

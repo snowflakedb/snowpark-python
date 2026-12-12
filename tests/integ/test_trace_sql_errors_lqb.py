@@ -13,6 +13,7 @@ from snowflake.snowpark import context
 from snowflake.snowpark._internal.analyzer.snowflake_plan import PlanQueryType
 from snowflake.snowpark.exceptions import SnowparkSQLException
 from snowflake.snowpark.functions import call_function, col, lit
+from tests.integ.df_trace_utils import mapped_source_locations
 from tests.utils import Utils
 
 pytestmark = [
@@ -23,7 +24,11 @@ pytestmark = [
     ),
 ]
 
-_MAPPED_LINE = re.compile(r"line[s]? (\d+)")
+_MAPPED = "DataFrame operation that produced the failing SQL:"
+
+
+def _mapped_source_lines(context):
+    return {start for _, start, _ in mapped_source_locations(context)}
 
 
 @pytest.fixture(autouse=True)
@@ -64,10 +69,9 @@ def _mapped_lines(df):
     assert ex.value.query is not None
     assert not ex.value.query.lstrip().upper().startswith("CREATE")
     debug_context = str(ex.value.debug_context)
-    if "corresponds to Python source" not in debug_context:
+    if _MAPPED not in debug_context:
         return None
-    mapping = debug_context.split("corresponds to Python source")[-1]
-    return {int(n) for n in _MAPPED_LINE.findall(mapping)}
+    return _mapped_source_lines(debug_context)
 
 
 def _two_branches(session):
@@ -148,10 +152,9 @@ def test_error_in_partition(session, multiline, literal_newline):
     if not multiline:
         # The single-line SQL of the children is not at the lines of their
         # intervals in the partition: no attribution rather than a wrong one.
-        assert "corresponds to Python source" not in context
+        assert _MAPPED not in context
     else:
-        mapping = context.split("corresponds to Python source")[-1]
-        lines = {int(n) for n in _MAPPED_LINE.findall(mapping)}
+        lines = _mapped_source_lines(context)
         assert bad_line in lines, context
         # The operations after the partition are not reported.
         assert downstream_line not in lines, context
@@ -188,12 +191,11 @@ def test_cached_layout_toggle(session, build_multiline, compile_multiline):
     assert error.value.query.lstrip().upper().startswith("CREATE")
     context = str(error.value.debug_context)
     if build_multiline and compile_multiline:
-        mapping = context.split("corresponds to Python source")[-1]
-        lines = {int(n) for n in _MAPPED_LINE.findall(mapping)}
+        lines = _mapped_source_lines(context)
         # The source of the filter is in its SELECT; no union/sort is reported.
         assert bad_line in lines and max(lines) == bad_line, context
     else:
-        assert "corresponds to Python source" not in context
+        assert _MAPPED not in context
 
 
 @pytest.mark.parametrize("late_error", [False, True])
@@ -244,11 +246,10 @@ def test_union_partition_cached_diagnostics(
     if compile_multiline and (build_multiline or late_error):
         # A late filter is compiled into the last query in multiline mode. The
         # error is narrowed to the filter that wrote the failing predicate.
-        mapping = context.split("corresponds to Python source")[-1]
-        lines = {int(n) for n in _MAPPED_LINE.findall(mapping)}
+        lines = _mapped_source_lines(context)
         assert lines == {bad_line}, context
     else:
-        assert "corresponds to Python source" not in context
+        assert _MAPPED not in context
 
 
 def test_nonsimplifier_unary_partition(session):
@@ -275,7 +276,7 @@ def test_nonsimplifier_unary_partition(session):
     mapping = get_python_source_from_sql_error(
         df._plan, str(error.value), error.value.query
     )
-    assert {int(n) for n in _MAPPED_LINE.findall(mapping)} == {bad_line}
+    assert _mapped_source_lines(mapping) == {bad_line}
 
 
 @pytest.mark.parametrize("multiline", [False, True])
@@ -422,7 +423,7 @@ def test_cte_partition_error_is_not_misattributed(
     with pytest.raises(SnowparkSQLException) as error:
         df.collect()
     assert error.value.query.lstrip().upper().startswith("CREATE")
-    assert "corresponds to Python source" not in str(error.value.debug_context)
+    assert _MAPPED not in str(error.value.debug_context)
     assert no_resolution_during_diagnosis == []
 
 

@@ -222,6 +222,11 @@ def configure_development_features(
         enabled, so dataframes created before they are enabled have no source position. They do not
         use or enable the AST collection and do not change the temporary table clean-up.
 
+        SQL error tracing displays the mapped operation under ``DataFrame operation that
+        produced the failing SQL:``, with its file path, line range and source excerpt when
+        readable. File paths and source code (including literals) can contain sensitive
+        information; review the debug context before sharing or logging the exception.
+
         SQL errors of queries rewritten by CTE optimization or large query breakdown are mapped
         through the compiled query. Large-query-breakdown diagnostics use cached SQL only and omit
         source attribution when child SQL layouts do not match or a partition defines its own CTEs.
