@@ -101,6 +101,10 @@
 - Fixed a bug in `DataFrameReader.jdbc` where a read with many partitions failed with `This connection has been closed`.
 - Fixed a bug in `DataFrameReader.jdbc` where JDBC connections were not closed when ingestion failed or a stream was closed before exhaustion.
 
+#### Dependency Updates
+
+- Raised the `pandas` upper bound of the `[pandas]` install extra from `<3.0.0` to `<4.0.0`, so pandas 3 can be installed with Snowpark. The in-warehouse Anaconda package declares the same `pandas` bounds. Python UDFs and stored procedures that install Snowpark keep resolving pandas 2, unless they pin a pandas version, until the 2027_01 behavior change bundle is enabled.
+
 ## 1.58.0 (2026-11-19)
 
 ### Snowpark Python API Updates
