@@ -513,3 +513,24 @@ def test_vector_functions_expression(func, args, expected_name):
 def test_vector_truncate_negative():
     with pytest.raises(TypeError, match="'VECTOR_TRUNCATE' expected Column or str"):
         vector_truncate(1, 2)
+
+
+def test_to_file_try_to_file_fl_filter_pages_sql_generation():
+    from snowflake.snowpark.functions import fl_filter_pages, to_file, try_to_file
+
+    for fn, name in ((to_file, "to_file"), (try_to_file, "try_to_file")):
+        e = fn("@s/f.pdf")._expression
+        assert e.name == name and len(e.children) == 1
+        e = fn("@s", "f.pdf")._expression
+        assert e.name == name and len(e.children) == 2
+        e = fn({"STAGE": "s"})._expression
+        assert e.name == name and len(e.children) == 1
+
+    e = fl_filter_pages("f", "p")._expression
+    assert e.name == "fl_filter_pages" and len(e.children) == 2
+    e = fl_filter_pages("f", [{"start": 0, "end": 3}])._expression
+    assert e.name == "fl_filter_pages" and len(e.children) == 2
+    with pytest.raises(TypeError):
+        fl_filter_pages(1, "p")
+    with pytest.raises(TypeError):
+        fl_filter_pages("f", 1)
