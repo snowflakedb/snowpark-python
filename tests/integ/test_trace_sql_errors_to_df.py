@@ -4,6 +4,7 @@
 
 import copy
 import os
+import re
 import sys
 from unittest import mock
 
@@ -1217,7 +1218,17 @@ def test_missing_object_reference_after_drop(session, multiline, scenario):
         if scenario in ("raw", "view", "two_references", "off"):
             assert "Missing object '" not in str(ex.value.debug_context)
         else:
-            assert _mapped_lines(ex) == [reference_line], str(ex.value.debug_context)
+            # Missing-object context keeps its own "<file>: line N" format.
+            missing_lines = [
+                int(line)
+                for line in re.findall(
+                    r"Missing object '[^']*' corresponds to Python source at "
+                    + re.escape(__file__)
+                    + r": lines? (\d+)",
+                    str(ex.value.debug_context),
+                )
+            ]
+            assert missing_lines == [reference_line], str(ex.value.debug_context)
     finally:
         context.configure_development_features(
             enable_trace_sql_errors_to_dataframe=True
