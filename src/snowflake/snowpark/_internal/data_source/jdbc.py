@@ -661,10 +661,10 @@ class JDBC:
             ;
             """
 
-        self.session.sql(
-            infer_schema_udtf_registration, _emit_ast=self._emit_ast
-        ).collect()
         try:
+            self.session.sql(
+                infer_schema_udtf_registration, _emit_ast=self._emit_ast
+            ).collect()
             # The inference query is passed as a SQL string literal, so it must be
             # escaped: otherwise quotes, backslashes or newlines in a user `query`
             # break or alter it.
@@ -680,8 +680,10 @@ class JDBC:
                     f"DROP FUNCTION IF EXISTS {infer_schema_udtf_name}(VARCHAR)",
                     _emit_ast=False,
                 ).collect()
-            except Exception as e:
-                logger.debug(f"Failed to drop {infer_schema_udtf_name}: {e}")
+            except Exception:
+                logger.debug(
+                    "Failed to drop JDBC schema inference function", exc_info=True
+                )
 
         auto_infer_schema = self.to_snow_type()
 
@@ -933,8 +935,9 @@ class JDBC:
             """
 
         try:
-            self.session.sql(jdbc_udtf_registration, _emit_ast=self._emit_ast).collect()
+            # Record the name first: a failed CREATE may still have created it.
             self._read_udtf_name = jdbc_ingestion_name
+            self.session.sql(jdbc_udtf_registration, _emit_ast=self._emit_ast).collect()
             res_df = self.session.sql(jdbc_udtf, _emit_ast=self._emit_ast)
             return res_df.select(
                 [

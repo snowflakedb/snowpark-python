@@ -2088,3 +2088,35 @@ def test_jdbc_infer_schema_udtf_is_dropped(inference_fails, use_scoped, temp_typ
     name = re.search(rf"CREATE OR REPLACE {temp_type} FUNCTION (\w+)\(", create)
     assert name, create
     assert drop == f"DROP FUNCTION IF EXISTS {name.group(1)}(VARCHAR)"
+
+
+@pytest.mark.parametrize("read", [False, True])
+def test_jdbc_failed_udtf_registration_is_dropped(read):
+    """A CREATE that fails client-side may still have created the function."""
+    session = Mock()
+    executed = []
+
+    def sql(text, **kwargs):
+        executed.append(text)
+        result = Mock()
+        if "CREATE OR REPLACE" in text:
+            result.collect.side_effect = RuntimeError("registration failed")
+        return result
+
+    session.sql.side_effect = sql
+    client = JDBC(
+        session=session,
+        url="jdbc:postgresql://h/d",
+        table_or_query="T",
+        external_access_integration="E",
+        imports=[],
+        is_query=False,
+        secret="S",
+    )
+    if read:
+        client.__dict__["schema"] = StructType([StructField("A", StringType())])
+    with pytest.raises(RuntimeError, match="registration failed"):
+        client.read("P") if read else client.schema
+    create, drop = executed
+    name = re.search(r"FUNCTION (\w+)\(", create).group(1)
+    assert drop == f"DROP FUNCTION IF EXISTS {name}(VARCHAR)"
