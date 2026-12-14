@@ -21,7 +21,10 @@ from snowflake.snowpark.context import (
     _ANACONDA_SHARED_REPOSITORY,
     _PYPI_SHARED_REPOSITORY,
 )
-from snowflake.snowpark.exceptions import SnowparkClientException
+from snowflake.snowpark.exceptions import (
+    SnowparkClientException,
+    SnowparkDataframeReaderException,
+)
 from snowflake.snowpark.types import (
     DecimalType,
     DoubleType,
@@ -1254,6 +1257,133 @@ def test_local_ingestion_raises_when_upload_fails_while_fetch_threads_wait():
     # the fetch threads really ran and blocked on the full queue until the upload failure stopped them
     assert len(read_calls) == 2
     assert full_events
+
+
+def test_local_ingestion_does_not_hang_when_partition_fails_with_full_queue():
+    import io
+    import queue
+    import threading
+    import time
+    import types
+
+    pd = pytest.importorskip("pandas")
+
+    from snowflake.snowpark._internal.data_source import utils
+    from snowflake.snowpark.exceptions import SnowparkDataframeReaderException
+
+    created_queues = []
+    failed = threading.Event()
+
+    def parquet_queue_is_full():
+        return any(q.maxsize and q.full() for q in created_queues)
+
+    class Reader:
+        def read(self, partition):
+            if partition == "q0":
+                # Keeps the parquet queue full until the stop event is set.
+                while True:
+                    yield [(1,)]
+            deadline = time.monotonic() + 30
+            while not parquet_queue_is_full() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            failed.set()
+            raise RuntimeError("partition failed")
+
+        def data_to_parquet_bytesio(self, data):
+            buffer = io.BytesIO()
+            pd.DataFrame(data, columns=["A"]).to_parquet(buffer)
+            buffer.seek(0)
+            return buffer
+
+    def failing_upload(**kwargs):
+        # Fail only once the failing partition is about to report its error into the full queue.
+        assert failed.wait(timeout=30)
+        raise RuntimeError("upload failed")
+
+    class RecordingQueue(queue.Queue):
+        def __init__(self, *args, **kwargs) -> None:
+            super().__init__(*args, **kwargs)
+            created_queues.append(self)
+
+    recording_queue_module = types.SimpleNamespace(
+        Queue=RecordingQueue, Empty=queue.Empty, Full=queue.Full
+    )
+
+    errors = []
+
+    def ingest():
+        try:
+            utils.local_ingestion(
+                Mock(), Reader, ["q0", "q1"], 2, "stage", "table", {}, {}
+            )
+        except SnowparkDataframeReaderException as e:
+            errors.append(e)
+
+    with patch.object(
+        utils, "process_parquet_queue_with_threads", failing_upload
+    ), patch.object(utils, "queue", recording_queue_module):
+        thread = threading.Thread(target=ingest, daemon=True)
+        thread.start()
+        thread.join(timeout=30)
+        hung = thread.is_alive()
+        # If the hang regresses, drain the queues so the blocked workers finish.
+        deadline = time.monotonic() + 30
+        while thread.is_alive() and time.monotonic() < deadline:
+            for q in created_queues:
+                while not q.empty():
+                    q.get_nowait()
+            thread.join(timeout=0.1)
+
+    assert not hung, "local_ingestion did not return after a partition failed"
+    assert len(errors) == 1 and "upload failed" in str(errors[0])
+
+
+def test_worker_process_reports_partition_error_when_queue_has_room():
+    import queue
+
+    from snowflake.snowpark._internal.data_source import utils
+
+    class Reader:
+        def read(self, partition):
+            raise RuntimeError("partition failed")
+
+    partition_queue = queue.Queue()
+    partition_queue.put((0, "q0"))
+    parquet_queue = queue.Queue(2)
+    utils.worker_process(partition_queue, parquet_queue, queue.Queue(), Reader())
+
+    signal, error = parquet_queue.get_nowait()
+    assert signal == utils.PARTITION_TASK_ERROR_SIGNAL
+    assert isinstance(error, SnowparkDataframeReaderException)
+    assert "partition failed" in str(error)
+
+
+@pytest.mark.parametrize(
+    "field_name, quoted",
+    [
+        ("select", '"SELECT"'),
+        ("order", '"ORDER"'),
+        ("from", '"FROM"'),
+        ("table", '"TABLE"'),
+        ("ordinary", '"ORDINARY"'),
+        ('"Mixed Case"', '"Mixed Case"'),
+        ("a b", '"a b"'),
+    ],
+)
+def test_create_data_source_table_quotes_column_names(field_name, quoted):
+    from snowflake.snowpark._internal.data_source import utils
+
+    session = Mock()
+    session._use_scoped_temp_objects = False
+    utils.create_data_source_table_and_stage(
+        session,
+        StructType([StructField(field_name, IntegerType(), nullable=False)]),
+        "tbl",
+        "stg",
+        {},
+    )
+    create_table_sql = session.sql.call_args_list[0].args[0]
+    assert re.search(rf"\({re.escape(quoted)} \w+ NOT NULL\)", create_table_sql)
 
 
 @pytest.mark.parametrize(
