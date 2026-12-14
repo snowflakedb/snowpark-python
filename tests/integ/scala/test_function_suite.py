@@ -725,6 +725,13 @@ def test_datediff(session):
         ("second", "2024-01-01 00:00:00.000", "2024-01-01 1:10:00.000", 4200),
         ("millisecond", "2024-01-01 00:00:00.000", "2024-01-01 00:00:02.100", 2100),
         ("microsecond", "2024-01-01 00:00:00.000", "2024-01-01 00:00:00.234", 234000),
+        ("day", "2024-01-01 23:00:00.000", "2024-01-02 01:00:00.000", 1),
+        ("hour", "2016-01-01 01:59:59.000", "2016-01-01 02:00:00.000", 1),
+        ("hour", "2016-01-01 01:00:00.000", "2016-01-01 01:59:00.000", 0),
+        ("hour", "2016-01-01 02:59:00.000", "2016-01-01 01:01:00.000", -1),
+        ("minute", "2016-01-01 01:00:59.000", "2016-01-01 02:00:00.000", 60),
+        ("second", "2024-01-01 00:00:00.999", "2024-01-01 00:00:01.000", 1),
+        ("millisecond", "2024-01-01 00:00:00.0009", "2024-01-01 00:00:00.0010", 1),
     ],
 )
 def test_datediff_edge_cases(session, unit, v1, v2, expected):
@@ -747,6 +754,26 @@ def test_datediff_edge_cases(session, unit, v1, v2, expected):
             Row(None),
         ],
     )
+
+
+@pytest.mark.parametrize(
+    "unit,v1,v2,expected",
+    [
+        ("year", "2015-12-31", "2016-01-01", 1),
+        ("year", "2016-01-01", "2017-12-31", 1),
+        ("quarter", "2016-03-31", "2016-04-01", 1),
+        ("month", "2015-12-31", "2016-01-01", 1),
+        ("month", "2016-08-23", "2016-09-07", 1),
+        ("month", "2024-03-01", "2024-01-31", -2),
+        ("week", "2024-01-07", "2024-01-08", 1),
+        ("week", "2024-01-08", "2024-01-14", 0),
+    ],
+)
+def test_datediff_date_boundaries(session, unit, v1, v2, expected):
+    df = session.create_dataframe([(v1, v2)], schema=["a", "b"]).select(
+        to_date("a").alias("a"), to_date("b").alias("b")
+    )
+    Utils.check_answer(df.select(datediff(unit, "a", "b")), [Row(expected)])
 
 
 def test_datediff_negative(session):
