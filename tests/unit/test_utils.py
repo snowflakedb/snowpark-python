@@ -544,8 +544,9 @@ ORDER BY name"""
         plan.df_ast_ids = None
         plan.df_trace_nodes = None
 
-    result = get_plan_from_line_numbers(plan, 3)
+    result, trace_nodes = get_plan_from_line_numbers(plan, 3)
     assert result.uuid == "plan-uuid-123"
+    assert trace_nodes is None
 
     # Test finding plan with child plans
     child_intervals = [QueryLineInterval(0, 2, "child-uuid-456")]
@@ -591,8 +592,9 @@ GROUP BY u.name"""
         parent_plan.df_ast_ids = None
         parent_plan.df_trace_nodes = None
 
-    result = get_plan_from_line_numbers(parent_plan, 3)
+    result, trace_nodes = get_plan_from_line_numbers(parent_plan, 3)
     assert result.uuid == "child-uuid-456"
+    assert trace_nodes is None
 
     # Test error when line number doesn't fall in any interval
     intervals = [QueryLineInterval(0, 3, "interval-plan-uuid-222")]
@@ -688,14 +690,17 @@ ORDER BY c.name"""
         grandparent_plan.df_ast_ids = None
         grandparent_plan.df_trace_nodes = None
 
-    result = get_plan_from_line_numbers(grandparent_plan, 6)
+    result, trace_nodes = get_plan_from_line_numbers(grandparent_plan, 6)
     assert result.uuid == "grandchild-uuid-999"
+    assert trace_nodes is None
 
-    result = get_plan_from_line_numbers(grandparent_plan, 4)
+    result, trace_nodes = get_plan_from_line_numbers(grandparent_plan, 4)
     assert result.uuid == "child-desc-uuid-888"
+    assert trace_nodes is None
 
-    result = get_plan_from_line_numbers(grandparent_plan, 1)
+    result, trace_nodes = get_plan_from_line_numbers(grandparent_plan, 1)
     assert result.uuid == "grandparent-uuid-777"
+    assert trace_nodes is None
 
 
 def test_get_plan_from_line_numbers_no_matching_child():
@@ -1736,7 +1741,9 @@ def test_get_plan_from_line_numbers_lines_of_the_source_selectable():
     plan.children_plan_nodes = []
     plan.queries = [query]
     plan.df_trace_nodes = ["node"]
-    assert get_plan_from_line_numbers(plan, 2) is plan
+    owner, trace_nodes = get_plan_from_line_numbers(plan, 2)
+    assert owner is plan
+    assert trace_nodes is plan.df_trace_nodes
 
     # an interval of an unknown uuid is still not attributed to the plan
     query.query_line_intervals = [QueryLineInterval(0, 3, "unknown-uuid")]

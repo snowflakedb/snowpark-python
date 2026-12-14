@@ -212,8 +212,6 @@ from snowflake.snowpark._internal.df_trace import (
     ObjectCreationRegistry,
     record_object_creation,
 )
-from snowflake.snowpark._internal import debug_config
-from snowflake.snowpark._internal.debug_config import DebugConfig
 from snowflake.snowpark.table import Table
 from snowflake.snowpark.table_function import (
     TableFunctionCall,
@@ -272,6 +270,14 @@ _PYTHON_SNOWPARK_ENABLE_QUERY_COMPILATION_STAGE = (
 # turned off, AI_COMPLETE is called without show_details and no token columns are
 # returned, as before the columns were added.
 _PYTHON_SNOWPARK_DOCUMENTS_TOKEN_USAGE = "PYTHON_SNOWPARK_DOCUMENTS_TOKEN_USAGE"
+# parameter used to turn off the external-stage file paths of DataFrameReader.documents()
+# reads. If turned off, the stage is not described and every file is named by the
+# stage's own name, as before external stages were supported.
+_PYTHON_SNOWPARK_DOCUMENTS_EXTERNAL_STAGES = "PYTHON_SNOWPARK_DOCUMENTS_EXTERNAL_STAGES"
+# parameter used to turn off the HEIC conversion of DataFrameReader.documents() schema
+# reads. If turned off, a HEIC or HEIF image is rejected as an unsupported file type and
+# no converter UDF is registered, as before the conversion was added.
+_PYTHON_SNOWPARK_DOCUMENTS_HEIC_CONVERSION = "PYTHON_SNOWPARK_DOCUMENTS_HEIC_CONVERSION"
 _PYTHON_SNOWPARK_USE_CTE_OPTIMIZATION_VERSION = (
     "PYTHON_SNOWPARK_USE_CTE_OPTIMIZATION_VERSION"
 )
@@ -357,11 +363,6 @@ def _get_active_sessions(require_at_least_one: bool = True) -> Set["Session"]:
 
 def _add_session(session: "Session") -> None:
     with _session_management_lock:
-        if session not in _active_sessions:
-            # Apply the settings of context.configure_development_features under the lock it
-            # holds, so that a session created while it runs is not missed. Remove together with
-            # configure_development_features.
-            session._debug._apply(dict(context._development_feature_settings))
         _active_sessions.add(session)
 
 
@@ -828,6 +829,16 @@ class Session:
                 _PYTHON_SNOWPARK_DOCUMENTS_TOKEN_USAGE, True
             )
         )
+        self._documents_external_stages: bool = (
+            self._conn._get_client_side_session_parameter(
+                _PYTHON_SNOWPARK_DOCUMENTS_EXTERNAL_STAGES, True
+            )
+        )
+        self._documents_heic_conversion: bool = (
+            self._conn._get_client_side_session_parameter(
+                _PYTHON_SNOWPARK_DOCUMENTS_HEIC_CONVERSION, True
+            )
+        )
         self._generate_multiline_queries: bool = (
             self._conn._get_client_side_session_parameter(
                 _PYTHON_SNOWPARK_GENERATE_MULTILINE_QUERIES, False
@@ -980,7 +991,6 @@ class Session:
         self._udf_profiler = UDFProfiler(session=self)
         self._dataframe_profiler = DataframeProfiler(session=self)
         self._df_trace_registry = ObjectCreationRegistry()
-        self._debug = DebugConfig(self)
         self._catalog = None
         self._client_telemetry = EventTableTelemetry(session=self)
 
@@ -1130,21 +1140,6 @@ class Session:
                 _logger.info("Closed session: %s", self._session_id)
             finally:
                 _remove_session(self)
-                # A closed session is no longer counted as tracing.
-                with debug_config._lock:
-                    self._debug._closed = True
-                    self._debug._update_tracing_count()
-
-    @property
-    @experimental(version="1.57.0")
-    def debug(self) -> DebugConfig:
-        """The debug features of this session: ``session.debug.set(...)`` sets several of them,
-        and ``session.debug.enable_<feature>()`` / ``session.debug.disable_<feature>()`` set one.
-
-        See :func:`snowflake.snowpark.context.configure_development_features` to set them for
-        every session.
-        """
-        return self._debug
 
     @property
     def conf(self) -> RuntimeConfig:
@@ -3189,7 +3184,6 @@ class Session:
             self._conn, NopConnection
         ):
             if self._conn._suppress_not_implemented_error:
-
                 # TODO: Snowpark does not allow empty dataframes (no schema, no data). Have a dummy schema here.
                 ans = self.createDataFrame(
                     [],
@@ -3714,6 +3708,10 @@ class Session:
                 I.e. identifiers will be coerced to uppercase by Snowflake.  (Default value = True)
             auto_create_table: When true, will automatically create a table with corresponding columns for each column in
                 the passed in DataFrame. The table will not be created if it already exists
+            overwrite: Default value is ``False`` and the pyarrow Table data is appended to the existing table. If set to ``True`` and if auto_create_table is also set to ``True``,
+                then it drops the table. If set to ``True`` and if auto_create_table is set to ``False``,
+                then it truncates the table. Note that in both cases (when overwrite is set to ``True``) it will replace the existing
+                contents of the table with that of the passed in pyarrow Table.
             table_type: The table type of to-be-created table. The supported table types include ``temp``/``temporary``
                 and ``transient``. Empty means permanent table as per SQL convention.
             use_logical_type: Boolean that specifies whether to use Parquet logical types. With this file format option,

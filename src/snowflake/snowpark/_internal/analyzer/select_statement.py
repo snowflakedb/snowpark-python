@@ -85,7 +85,6 @@ from snowflake.snowpark._internal.analyzer.unary_expression import (
 from snowflake.snowpark._internal.select_projection_complexity_utils import (
     has_invalid_projection_merge_functions,
 )
-from snowflake.snowpark._internal import debug_config
 from snowflake.snowpark._internal.df_trace import (
     current_trace_call,
     is_tracing_enabled,
@@ -260,6 +259,12 @@ def _deepcopy_selectable_fields(
     to_selectable._df_trace_call_id = from_selectable._df_trace_call_id
     # Copy UUID and query line intervals
     to_selectable._uuid = from_selectable._uuid
+    # Diagnostic-only fallback for SQL retained by a parent while execution caches
+    # are cleared on the copy. Never use this plan for compilation.
+    if context._enable_trace_sql_errors_to_dataframe:
+        to_selectable._sql_error_plan = from_selectable._snowflake_plan or getattr(
+            from_selectable, "_sql_error_plan", None
+        )
 
 
 class Selectable(LogicalPlan, ABC):
@@ -287,6 +292,7 @@ class Selectable(LogicalPlan, ABC):
         self.protect_dropped_new_columns: bool = False
         self._column_states: Optional[ColumnStateDict] = None
         self._snowflake_plan: Optional[SnowflakePlan] = None
+        self._sql_error_plan: Optional[SnowflakePlan]
         self.expr_to_alias = (
             ExprAliasUpdateDict() if self._session._join_alias_fix else {}
         )
@@ -431,7 +437,7 @@ class Selectable(LogicalPlan, ABC):
 
             query = Query(
                 self.commented_sql
-                if debug_config.enabled(self._session, "trace_sql_errors_to_dataframe")
+                if context._enable_trace_sql_errors_to_dataframe
                 else self.sql_query,
                 params=self.query_params,
             )
@@ -1903,10 +1909,7 @@ class SelectStatement(Selectable):
             new.attributes = self.attributes
         # schema_query omits the WHERE clause, so describe the full query to validate it.
         # Skipped with pre-actions, since the query may depend on temp objects.
-        if (
-            debug_config.enabled(self._session, "eager_schema_validation")
-            and not new.pre_actions
-        ):
+        if context._debug_eager_schema_validation and not new.pre_actions:
             new.snowflake_plan._describe_full_query()
 
         return new
@@ -1953,10 +1956,7 @@ class SelectStatement(Selectable):
             new.attributes = self.attributes
         # schema_query omits the ORDER BY clause, so describe the full query to validate it.
         # Skipped with pre-actions, since the query may depend on temp objects.
-        if (
-            debug_config.enabled(self._session, "eager_schema_validation")
-            and not new.pre_actions
-        ):
+        if context._debug_eager_schema_validation and not new.pre_actions:
             new.snowflake_plan._describe_full_query()
 
         return new

@@ -5,7 +5,9 @@
 from functools import cached_property
 import os
 import sys
-from typing import Dict, List, Optional, Set, Tuple
+import textwrap
+import tokenize
+from typing import Dict, List, Optional, Set, Tuple, Union
 import itertools
 import re
 from typing import TYPE_CHECKING
@@ -16,7 +18,12 @@ from ast import literal_eval
 
 if TYPE_CHECKING:
     from snowflake.snowpark._internal.analyzer.select_statement import SelectStatement
-    from snowflake.snowpark._internal.analyzer.snowflake_plan import SnowflakePlan
+    from snowflake.snowpark._internal.analyzer.snowflake_plan import (
+        PlanQueryType,
+        Query,
+        SnowflakePlan,
+    )
+    from snowflake.snowpark._internal.analyzer.select_statement import Selectable
 
 UNKNOWN_FILE = "__UNKNOWN_FILE__"
 SNOWPARK_PYTHON_DATAFRAME_TRANSFORM_TRACE_LENGTH = (
@@ -184,21 +191,63 @@ def get_df_transform_trace_message(root: TraceNode) -> str:
     return "\n".join(debug_info_lines)
 
 
-def _format_source_location(src: Optional[SrcPosition]) -> str:
+def _format_source_location(
+    src: Optional[SrcPosition], *, traceback_style: bool = False
+) -> str:
     """Helper function to format source location information."""
     if src is None:
         return ""
 
     # if we cannot find the file, we use a placeholder
     filename = src.filename or "UNKNOWN_FILE"
-    lines_info = f"{filename}: line {src.start_line}"
+    lines_info = f"line {src.start_line}"
     if src.end_line > src.start_line:
-        lines_info = f"{filename}: lines {src.start_line}-{src.end_line}"
-    return lines_info
+        lines_info = f"lines {src.start_line}-{src.end_line}"
+    if traceback_style:
+        return f'  File "{filename}", {lines_info}'
+    return f"{filename}: {lines_info}"
+
+
+def _format_sql_error_sources(source_locations: List[SrcPosition]) -> str:
+    """Render related source locations, keeping them even if excerpts cannot be read."""
+    entries = []
+    seen = set()
+    for src in source_locations:
+        location = _format_source_location(src, traceback_style=True)
+        if location in seen:
+            continue
+        seen.add(location)
+        entries.append(location + "\n")
+        if not src.filename or src.start_line < 1:
+            continue
+        try:
+            # Python source may declare an encoding. Read whole lines, not the
+            # byte-based expression columns, and preserve their relative indentation.
+            with tokenize.open(src.filename) as source_file:
+                snippet = "".join(
+                    itertools.islice(
+                        source_file,
+                        src.start_line - 1,
+                        max(src.start_line, src.end_line),
+                    )
+                )
+            snippet = textwrap.dedent(snippet).rstrip("\r\n")
+            if snippet:
+                entries.append(textwrap.indent(snippet, "    ") + "\n")
+        except (OSError, SyntaxError, LookupError, ValueError):
+            # Source retrieval is best effort and must not hide the SQL error.
+            pass
+    return (
+        "\nDataFrame operation that produced the failing SQL:\n" + "".join(entries)
+        if entries
+        else ""
+    )
 
 
 def _get_own_trace_nodes(
-    plan: "SnowflakePlan", strict: bool = False
+    plan: "SnowflakePlan",
+    strict: bool = False,
+    trace_nodes: Optional[List[TraceNode]] = None,
 ) -> List[TraceNode]:
     """
     Return the trace nodes of the DataFrame operations that produced this plan's
@@ -214,7 +263,8 @@ def _get_own_trace_nodes(
     """
     from snowflake.snowpark._internal.analyzer.select_statement import SelectSQL
 
-    trace_nodes = plan.df_trace_nodes or []
+    if trace_nodes is None:
+        trace_nodes = plan.df_trace_nodes or []
     inherited_ids = set()
     for child in plan.children_plan_nodes:
         if isinstance(child, SelectSQL):
@@ -226,8 +276,10 @@ def _get_own_trace_nodes(
 
 
 def _extract_source_locations_from_plan(
-    plan: "SnowflakePlan", own_only: bool = False
-) -> List[str]:
+    plan: "SnowflakePlan",
+    own_only: bool = False,
+    trace_nodes: Optional[List[TraceNode]] = None,
+) -> List[SrcPosition]:
     """
     Extract source locations from the trace nodes of a SnowflakePlan.
 
@@ -235,20 +287,23 @@ def _extract_source_locations_from_plan(
         plan: The SnowflakePlan object to extract source locations from
         own_only: Only use the trace nodes of the operations that produced the plan's
             own SQL text (see ``_get_own_trace_nodes``).
+        trace_nodes: Effective trace nodes from a line lookup, if different from the plan's.
 
     Returns:
-        List of unique source location strings (e.g., "file.py: line 42")
+        List of source positions, unique by filename and displayed line range.
     """
     source_locations = []
     found_locations = set()
 
-    if plan.df_trace_nodes is not None:
-        trace_nodes = _get_own_trace_nodes(plan) if own_only else plan.df_trace_nodes
-        for trace_node in trace_nodes:
-            location = _format_source_location(trace_node.src)
-            if location and location not in found_locations:
-                found_locations.add(location)
-                source_locations.append(location)
+    if trace_nodes is None:
+        trace_nodes = plan.df_trace_nodes or []
+    if own_only:
+        trace_nodes = _get_own_trace_nodes(plan, trace_nodes=trace_nodes)
+    for trace_node in trace_nodes:
+        location = _format_source_location(trace_node.src)
+        if trace_node.src is not None and location not in found_locations:
+            found_locations.add(location)
+            source_locations.append(trace_node.src)
 
     return source_locations
 
@@ -256,6 +311,108 @@ def _extract_source_locations_from_plan(
 _PLACEHOLDER = re.compile(
     r'(?:"[^"]*"\.){0,2}temp_name_placeholder_[A-Za-z0-9]+|query_id_place_holder_[A-Za-z0-9]+'
 )
+
+
+def snapshot_async_plan(
+    top_plan: "SnowflakePlan",
+    execution_queries: Dict["PlanQueryType", List["Query"]],
+) -> "SnowflakePlan":
+    """Keep diagnostic plan metadata for one submission, without recompiling it.
+
+    Plan copy hooks rebuild SQL and its intervals. Copy their stored state instead,
+    preserving UUIDs, cached SQL, and clause provenance. Session/expressions/data
+    remain shared; the plan graph, queries, and diagnostic containers do not.
+    """
+    from snowflake.snowpark._internal.analyzer.snowflake_plan import (
+        CteSegment,
+        Query,
+        QueryLineInterval,
+        SnowflakePlan,
+    )
+    from snowflake.snowpark._internal.analyzer.snowflake_plan_node import LogicalPlan
+
+    from snowflake.snowpark import context
+
+    trace_flags = (
+        context._enable_trace_sql_errors_to_dataframe,
+        context._enable_dataframe_trace_on_error,
+    )
+    memo = {}
+    states = {}
+    tuples = {}
+    pending = [top_plan, execution_queries]
+    plan_types = (LogicalPlan, Query, QueryLineInterval, CteSegment)
+    shared_fields = ("rows", "data", "params")
+
+    # Allocate shells before filling them. Work is bounded by the stored graph,
+    # not the Python call stack, and shared nodes/cycles retain their identity.
+    while pending:
+        value = pending.pop()
+        identity = id(value)
+        if identity in memo or identity in tuples:
+            continue
+        if isinstance(value, plan_types):
+            result = object.__new__(type(value))
+            state = {
+                key: item
+                for key, item in value.__dict__.items()
+                if key != "_last_execution_queries"
+            }
+            result.__dict__ = state.copy()
+            if isinstance(result, SnowflakePlan):
+                result._last_execution_queries = None
+            state = {
+                key: item for key, item in state.items() if key not in shared_fields
+            }
+        elif isinstance(value, list):
+            result, state = [], list(value)
+        elif isinstance(value, dict):
+            result = value.copy()
+            # Use stored values, not subclass views/update hooks: alias maps
+            # expose strings but store (alias, inherited) pairs.
+            state = dict(dict.items(value))
+        elif isinstance(value, tuple):
+            tuples[identity] = value
+            pending.extend(value)
+            continue
+        else:
+            continue
+        memo[identity] = result
+        states[identity] = state
+        pending.extend(state.values() if isinstance(state, dict) else state)
+
+    # Tuples can reference mutable shells before those shells are populated.
+    # Resolve tuple-only dependencies iteratively, including shared tuples.
+    pending_tuples: List[Tuple[Tuple[object, ...], bool]] = [
+        (value, False) for value in tuples.values()
+    ]
+    while pending_tuples:
+        value, ready = pending_tuples.pop()
+        if id(value) in memo:
+            continue
+        if ready:
+            memo[id(value)] = tuple(memo.get(id(item), item) for item in value)
+        else:
+            pending_tuples.append((value, True))
+            pending_tuples.extend(
+                (item, False)
+                for item in value
+                if isinstance(item, tuple) and id(item) not in memo
+            )
+
+    for identity, state in states.items():
+        result = memo[identity]
+        if isinstance(result, list):
+            result.extend(memo.get(id(item), item) for item in state)
+        else:
+            target = result.__dict__ if isinstance(result, plan_types) else result
+            for key, item in state.items():
+                dict.__setitem__(target, key, memo.get(id(item), item))
+
+    result = memo[id(top_plan)]
+    result._last_execution_queries = memo[id(execution_queries)]
+    result._async_trace_flags = trace_flags
+    return result
 
 
 def _same_query(executed: str, sql: str) -> bool:
@@ -277,11 +434,15 @@ def _resolve_error_line(
     sql_line_number: int,
     position: int,
     executed_sql: Optional[str],
-) -> Optional[Tuple["SnowflakePlan", Optional[int]]]:
+) -> Optional[
+    Tuple["SnowflakePlan", Optional[int], bool, Optional[List[TraceNode]], bool]
+]:
     """Returns the plan whose line intervals describe the line of the executed sql that has the
-    error, and the line number relative to the sql of that plan, or None if the line cannot be
-    mapped reliably. The line number is None when the returned plan is the one responsible for
-    the line.
+    error, the line number relative to its sql, whether it was resolved against schema SQL,
+    and its effective trace nodes, or None if the line cannot be mapped reliably. The line
+    number is None when the returned plan is the one responsible for the line. The final
+    boolean requires cached-only traversal of the matched execution segment, independent
+    of later replacements of the shared execution cache.
 
     The line intervals of ``top_plan`` describe the sql it generated itself. When the executed sql
     is different, because the plan compiler rewrote it (a WITH clause for CTE optimization, or the
@@ -291,14 +452,52 @@ def _resolve_error_line(
     line intervals, and an error of a query whose parts are unknown is not mapped.
     """
     if executed_sql is None:
-        return top_plan, sql_line_number
+        return top_plan, sql_line_number, False, top_plan.df_trace_nodes, False
     # The sql is stripped before it is sent.
     executed = executed_sql.strip()
-    if _same_query(executed, top_plan.queries[-1].sql) or (
-        top_plan.schema_query is not None
-        and _same_query(executed, top_plan.schema_query)
+    if _same_query(executed, top_plan.queries[-1].sql):
+        return top_plan, sql_line_number, False, top_plan.df_trace_nodes, False
+    if top_plan.schema_query is not None and _same_query(
+        executed, top_plan.schema_query
     ):
-        return top_plan, sql_line_number
+        from snowflake.snowpark._internal.analyzer.select_statement import Selectable
+
+        # Schema builders can replace child queries with metadata values. Follow
+        # only verbatim cached schema SQL, never execution coordinates or queries.
+        plan, line_number = top_plan, sql_line_number
+        while True:
+            sql = plan.schema_query
+            if sql is None or not 0 <= line_number < len(sql.split("\n")):
+                return None
+            interval = next(
+                (
+                    interval
+                    for interval in plan._schema_query_line_intervals
+                    if interval.start <= line_number <= interval.end
+                ),
+                None,
+            )
+            if interval is None:
+                return None
+            if interval.uuid == plan.uuid:
+                return plan, None, True, plan.df_trace_nodes, False
+            child = next(
+                (
+                    child
+                    for child in plan.children_plan_nodes
+                    if child.uuid == interval.uuid
+                ),
+                None,
+            )
+            if isinstance(child, Selectable):
+                child = child._snowflake_plan
+            if child is None or child.schema_query is None:
+                return None
+            if sql.split("\n")[
+                interval.start : interval.end + 1
+            ] != child.schema_query.split("\n"):
+                return None
+            plan, line_number = child, line_number - interval.start
 
     compiled = top_plan._last_execution_queries or {}
     compiled_query = None
@@ -314,8 +513,9 @@ def _resolve_error_line(
     compiled_sql, segments = compiled_query.sql, compiled_query.cte_segments
     if not segments:
         # A query that runs before the last one, e.g. a pre-action: its line intervals are
-        # owned by a node of the plan. Queries generated by large query breakdown are not, so
-        # they are not mapped.
+        # owned by a node of the plan. Queries generated by large query breakdown have
+        # segments, except a partition that references CTEs: its line intervals are
+        # cleared by the query generator, so it is not mapped.
         from snowflake.snowpark._internal.analyzer.snowflake_plan import PlanQueryType
         from snowflake.snowpark._internal.utils import (
             get_plan_from_pre_query_line_number,
@@ -327,7 +527,7 @@ def _resolve_error_line(
         owner = get_plan_from_pre_query_line_number(
             top_plan, compiled_query, sql_line_number
         )
-        return None if owner is None else (owner, None)
+        return None if owner is None else (owner[0], None, False, owner[1], False)
 
     # The lines of the compiled sql: filling in query ids does not change the line breaks.
     lines = compiled_sql.strip().split("\n")
@@ -338,7 +538,13 @@ def _resolve_error_line(
     for segment in segments:
         if segment.start <= offset < segment.end:
             local_line = compiled_sql.count("\n", segment.start, offset)
-            return segment.plan, local_line
+            return (
+                segment.plan,
+                local_line,
+                False,
+                segment.plan.df_trace_nodes,
+                segment.cached_only,
+            )
     return None
 
 
@@ -388,6 +594,8 @@ def _clause_tokens(sql: str) -> List[Tuple[str, int, int, int]]:
 def _select_clause_spans(
     statement: "SelectStatement",
     sql: Optional[str] = None,
+    *,
+    schema_query: bool = False,
 ) -> Optional[Tuple[List[Tuple[int, int, TraceNode]], int, int]]:
     """Read clause provenance against cached SQL only; never re-analyze a failed query.
 
@@ -452,7 +660,20 @@ def _select_clause_spans(
                 end != start + 1 or not tokens[start][0].isdigit()
             ):
                 return None
-        if ("WHERE" in ranges) != (statement.where is not None) or (
+        if schema_query:
+            # SelectStatement.schema_query renders only the cached projection and
+            # schema FROM, not the execution statement's WHERE or ORDER BY clauses.
+            projection = getattr(statement, "_projection_in_str", None)
+            cached_schema = getattr(statement, "_schema_query", None)
+            if (
+                not projection
+                or not isinstance(cached_schema, str)
+                or sql.strip() != cached_schema.strip()
+                or not sql.lstrip().startswith(f"SELECT {projection} FROM (")
+                or list(ranges) != ["SELECT", "FROM"]
+            ):
+                return None
+        elif ("WHERE" in ranges) != (statement.where is not None) or (
             "ORDER" in ranges
         ) != bool(statement.order_by):
             return None
@@ -568,6 +789,8 @@ def _get_clause_trace_node(
     position: int,
     executed_line: str,
     line_number: Optional[int] = None,
+    *,
+    schema_query: bool = False,
 ) -> Optional[TraceNode]:
     """
     The trace node of the DataFrame operation that wrote the part of the SQL at the error, when
@@ -585,24 +808,32 @@ def _get_clause_trace_node(
         return None
     if not 0 <= position < len(executed_line):
         return None
-    # Tracing generates commented_sql, so only the plan SQL may be cached. A nested
-    # statement can also have a cached single-line layout without the line breaks left
-    # by UUID comment removal. Lex each available layout in its own coordinate system.
-    candidates = [
-        getattr(statement, "_commented_sql", None),
-        getattr(statement, "_sql_query", None),
-    ]
-    # A compiled WITH query contains other statements; its coordinates are already
-    # resolved by _resolve_error_line. Read the owning statement's cached layout instead.
-    plan_sql = plan.queries[-1].sql
-    if not plan_sql.lstrip().upper().startswith("WITH "):
-        candidates.append(plan_sql)
-    if plan_sql.lstrip().upper().startswith("WITH "):
-        line_number = None
-    if line_number is not None:
-        # The caller verified this is the executed query: use its exact coordinates,
-        # not text matching, which is ambiguous when inner and outer clauses repeat.
-        candidates = [plan_sql.strip()]
+    if schema_query:
+        # The schema owner was resolved through schema intervals. Never compare
+        # its error line with a cached execution layout, even if the text matches.
+        schema_sql = plan.schema_query
+        if not isinstance(schema_sql, str):
+            return None
+        candidates = [schema_sql.strip() if line_number is not None else schema_sql]
+    else:
+        # Tracing generates commented_sql, so only the plan SQL may be cached. A nested
+        # statement can also have a cached single-line layout without the line breaks left
+        # by UUID comment removal. Lex each available layout in its own coordinate system.
+        candidates = [
+            getattr(statement, "_commented_sql", None),
+            getattr(statement, "_sql_query", None),
+        ]
+        # A compiled WITH query contains other statements; its coordinates are already
+        # resolved by _resolve_error_line. Read the owning statement's cached layout instead.
+        plan_sql = plan.queries[-1].sql
+        if not plan_sql.lstrip().upper().startswith("WITH "):
+            candidates.append(plan_sql)
+        if plan_sql.lstrip().upper().startswith("WITH "):
+            line_number = None
+        if line_number is not None:
+            # The caller verified this is the executed query: use its exact coordinates,
+            # not text matching, which is ambiguous when inner and outer clauses repeat.
+            candidates = [plan_sql.strip()]
 
     def line_offsets(sql: str) -> List[int]:
         offsets = []
@@ -627,7 +858,7 @@ def _get_clause_trace_node(
             continue
         if len(offsets) != 1:
             return None
-        clause_spans = _select_clause_spans(statement, sql)
+        clause_spans = _select_clause_spans(statement, sql, schema_query=schema_query)
         if not clause_spans:
             return None
         spans, from_start, from_end = clause_spans
@@ -639,6 +870,148 @@ def _get_clause_trace_node(
             return None
         owner = nodes[0]
     return owner
+
+
+def _cached_sql(plan: Union["SnowflakePlan", "Selectable"]) -> Optional[str]:
+    """The cached SQL of a plan, without resolving it or generating SQL."""
+    from snowflake.snowpark._internal.analyzer.select_statement import Selectable
+
+    if isinstance(plan, Selectable):
+        cached = plan._snowflake_plan or getattr(plan, "_sql_error_plan", None)
+        if cached is None:
+            return getattr(plan, "_sql_query", None)
+        return cached.queries[-1].sql
+    return plan.queries[-1].sql
+
+
+def _get_cached_plan_from_line_number(
+    plan: Union["SnowflakePlan", "Selectable"], line_number: int
+) -> Optional[Tuple["SnowflakePlan", Optional[List[TraceNode]]]]:
+    """Return the cached owner and effective trace nodes without mutating either.
+
+    An LQB SetStatement can have cached SQL but no SnowflakePlan. Its operands
+    already have cached SQL; validate their exact placement before descending.
+    Missing or inconsistent metadata means no attribution, not a parent guess.
+    """
+    from snowflake.snowpark._internal.analyzer.binary_plan_node import SetOperation
+    from snowflake.snowpark._internal.analyzer.select_statement import (
+        Selectable,
+        SetStatement,
+    )
+
+    from snowflake.snowpark._internal.analyzer.snowflake_plan import SnowflakePlan
+    from snowflake.snowpark._internal.analyzer.snowflake_plan_node import Limit
+    from snowflake.snowpark._internal.analyzer.unary_plan_node import Sort
+
+    trace_nodes = None
+    while True:
+        if plan.df_trace_nodes:
+            trace_nodes = plan.df_trace_nodes
+        if isinstance(plan, Selectable):
+            cached: Optional["SnowflakePlan"] = plan._snowflake_plan or getattr(
+                plan, "_sql_error_plan", None
+            )
+            if cached is not None:
+                plan = cached
+                if plan.df_trace_nodes:
+                    trace_nodes = plan.df_trace_nodes
+            elif isinstance(plan, SetStatement):
+                sql = plan._sql_query
+                if sql is None:
+                    return None
+                cursor = 0
+                selected = None
+                for index, operand in enumerate(plan.set_operands):
+                    child = operand.selectable
+                    child_sql = _cached_sql(child)
+                    # The first operand's operator is not rendered: a nested set
+                    # operation, e.g. union then except, has one on its first operand.
+                    prefix = ((operand.operator or "") if index else "") + "(\n"
+                    if child_sql is None or not sql.startswith(prefix, cursor):
+                        return None
+                    cursor += len(prefix)
+                    if not sql.startswith(child_sql, cursor):
+                        return None
+                    start_line = sql.count("\n", 0, cursor)
+                    end_line = start_line + child_sql.count("\n")
+                    if start_line <= line_number <= end_line:
+                        selected = child, line_number - start_line
+                    cursor += len(child_sql)
+                    if not sql.startswith("\n)", cursor):
+                        return None
+                    cursor += 2
+                if cursor != len(sql) or selected is None:
+                    return None
+                plan, line_number = selected
+                continue
+            else:
+                return None
+        interval = next(
+            (
+                interval
+                for interval in plan.queries[-1].query_line_intervals
+                if interval.start <= line_number <= interval.end
+            ),
+            None,
+        )
+        if interval is None:
+            return None
+        source = plan.source_plan
+        if isinstance(source, SetOperation):
+            # These renderers do not emit child UUID intervals. A self-owned
+            # interval cannot identify which operand caused the error.
+            return None
+        if (
+            isinstance(source, Limit)
+            and (
+                source.is_limit_append
+                or (
+                    isinstance(source.child, SnowflakePlan)
+                    and isinstance(source.child.source_plan, Sort)
+                )
+            )
+        ) or (isinstance(source, Sort) and source.is_order_by_append):
+            # Append renderers omit child markers, so even a self-owned interval
+            # includes child SQL. Descend only through its exact cached prefix.
+            children = plan.children_plan_nodes
+            if len(children) != 1:
+                return None
+            child = children[0]
+            child_sql = _cached_sql(child)
+            if not child_sql or not plan.queries[-1].sql.startswith(child_sql):
+                return None
+            child_end_line = child_sql.count("\n")
+            if line_number < child_end_line or (
+                line_number == child_end_line
+                and plan.queries[-1].sql[len(child_sql) :].startswith("\n")
+            ):
+                plan = child
+                continue
+            if line_number == child_end_line:
+                # LIMIT may share the child's last line. Without column offsets
+                # neither owner is proven, even when the prefix matches.
+                return None
+        if interval.uuid == plan.uuid or (
+            isinstance(source, Selectable) and interval.uuid == source.uuid
+        ):
+            return plan, trace_nodes
+        child = next(
+            (
+                child
+                for child in plan.children_plan_nodes
+                if child.uuid == interval.uuid
+            ),
+            None,
+        )
+        if child is None:
+            return None
+        child_sql = _cached_sql(child)
+        # The child's intervals are valid only when its cached layout is verbatim.
+        if child_sql is None or plan.queries[-1].sql.split("\n")[
+            interval.start : interval.end + 1
+        ] != child_sql.split("\n"):
+            return None
+        plan, line_number = child, line_number - interval.start
 
 
 def get_python_source_from_sql_error(
@@ -663,7 +1036,8 @@ def get_python_source_from_sql_error(
         Error message with the affected Python lines numbers if found, otherwise an empty string.
     """
     sql_compilation_error_regex = re.compile(
-        r""".*SQL compilation error:\s*error line (\d+) at position (\d+).*""",
+        r"""[^'"\r\n]*?SQL compilation error:[ \t]*(?:\r?\n[ \t]*)?"""
+        r"""(?:[A-Za-z]+[ \t]+)*?error line (\d+) at position (\d+)(?=\s|$)""",
     )
     match = sql_compilation_error_regex.match(error_msg)
     if not match:
@@ -675,11 +1049,12 @@ def get_python_source_from_sql_error(
     )
     if resolved is None:
         return ""
-    plan_root, line_number = resolved
-    # The line intervals describe the sql of the plan. A line of another query of the plan
-    # (its schema query) only identifies the plan, so all of its operations are reported.
+    # Keep the routing decision with the resolved owner: another thread can
+    # replace the schema cache before this diagnostic is formatted.
+    plan_root, line_number, schema_error, trace_nodes, cached_only = resolved
     own_only = executed_sql is not None and (
-        plan_root is not top_plan
+        schema_error
+        or plan_root is not top_plan
         or _same_query(executed_sql.strip(), top_plan.queries[-1].sql)
     )
 
@@ -687,14 +1062,33 @@ def get_python_source_from_sql_error(
         get_plan_from_line_numbers,
     )
 
-    plan = (
-        plan_root
-        if line_number is None
-        else get_plan_from_line_numbers(plan_root, line_number)
-    )
+    if line_number is None:
+        plan = plan_root
+    elif cached_only:
+        cached = _get_cached_plan_from_line_number(plan_root, line_number)
+        if cached is None:
+            return ""
+        plan, trace_nodes = cached
+    else:
+        plan, trace_nodes = get_plan_from_line_numbers(plan_root, line_number)
+    if plan is None:
+        return ""
+    if schema_error:
+        from snowflake.snowpark._internal.analyzer.select_statement import (
+            SelectStatement,
+        )
+
+        # SelectStatement schema SQL can reuse or embed unmarked child SQL. An
+        # interval assigned to this plan therefore does not prove exclusive
+        # ownership; retain inherited context until schema provenance can narrow it.
+        if isinstance(plan.source_plan, SelectStatement):
+            own_only = False
     # An error in a SELECT statement that flattens several operations is mapped to the one
     # that wrote the part of the statement with the error, found from the executed line.
-    if own_only and executed_sql is not None:
+    if (own_only or schema_error) and executed_sql is not None:
+        # Schema intervals require conservative fallback, but independently verified
+        # projection provenance can still identify one operation.
+        owner_sql = plan.schema_query if schema_error else plan.queries[-1].sql
         executed_lines = executed_sql.strip().split("\n")
         if sql_line_number < len(executed_lines):
             clause_node = _get_clause_trace_node(
@@ -702,24 +1096,27 @@ def get_python_source_from_sql_error(
                 int(match.group(2)),
                 executed_lines[sql_line_number],
                 sql_line_number
-                if _same_query(executed_sql.strip(), plan.queries[-1].sql)
+                if owner_sql is not None
+                and _same_query(executed_sql.strip(), owner_sql)
                 else None,
+                schema_query=schema_error,
             )
             if clause_node is not None:
                 location = _format_source_location(clause_node.src)
                 # Lifted clauses can belong to an inherited operation. Its provenance
                 # must still identify an operation present in this plan's trace nodes.
-                if location and location in _extract_source_locations_from_plan(plan):
-                    return f"\nSQL compilation error corresponds to Python source at {location}.\n"
-    source_locations = _extract_source_locations_from_plan(plan, own_only=own_only)
+                if clause_node.src is not None and location in {
+                    _format_source_location(src)
+                    for src in _extract_source_locations_from_plan(
+                        plan, trace_nodes=trace_nodes
+                    )
+                }:
+                    return _format_sql_error_sources([clause_node.src])
+    source_locations = _extract_source_locations_from_plan(
+        plan, own_only=own_only, trace_nodes=trace_nodes
+    )
 
-    if source_locations:
-        if len(source_locations) == 1:
-            return f"\nSQL compilation error corresponds to Python source at {source_locations[0]}.\n"
-        else:
-            locations_str = "\n  - ".join(source_locations)
-            return f"\nSQL compilation error corresponds to Python sources at:\n  - {locations_str}\n"
-    return ""
+    return _format_sql_error_sources(source_locations)
 
 
 # The number of describe queries a SQL compilation error without a line number may issue to
@@ -791,7 +1188,7 @@ def get_line_less_error_context(
 
     target = signature(error)
     describes = 0
-    source_locations: List[str] = []
+    source_locations: List[SrcPosition] = []
 
     if not main_query_failed:
         query = top_plan.queries[0]
@@ -854,22 +1251,24 @@ def get_line_less_error_context(
         if not owner_trace_nodes:
             return False
         for trace_node in owner_trace_nodes:
-            location = _format_source_location(trace_node.src)
-            if location and location not in source_locations:
-                source_locations.append(location)
+            if trace_node.src is not None:
+                source_locations.append(trace_node.src)
         return True
 
     if not visit(top_plan, []) or not source_locations:
         return ""
-    if len(source_locations) == 1:
-        return f"\nSQL compilation error corresponds to Python source at {source_locations[0]}.\n"
-    locations_str = "\n  - ".join(source_locations)
-    return f"\nSQL compilation error corresponds to Python sources at:\n  - {locations_str}\n"
+    return _format_sql_error_sources(source_locations)
+
+
+_MAX_MISSING_OBJECT_NODES = 2000
 
 
 def get_missing_object_context(top_plan: "SnowflakePlan", error_msg: str) -> str:
     """
-    Extract Python source location context for missing object errors.
+    Locate a unique named reference using cached plans and invocation traces only.
+
+    Raw SQL, view-internal objects, ambiguous references, incomplete provenance,
+    and traversals exceeding the node budget deliberately produce no attribution.
 
     Args:
         top_plan (SnowflakePlan): The top-level SnowflakePlan object that contains the SQL
@@ -891,107 +1290,246 @@ def get_missing_object_context(top_plan: "SnowflakePlan", error_msg: str) -> str
     # Extract the object name from the error message
     object_name = match.group(1)
 
-    # For missing object errors, the compilation error is at the top level
-    # (with query like select * from non_existent_table), so we use the top plan directly
-    found_locations = {}
-    if top_plan.df_trace_nodes is not None:
-        for trace_node in top_plan.df_trace_nodes:
-            location = _format_source_location(trace_node.src)
-            if location != "":
-                found_locations[location] = None
-    if found_locations:
-        if len(found_locations) == 1:
-            return f"\nMissing object '{object_name}' corresponds to Python source at {list(found_locations.keys())[0]}.\n"
+    from snowflake.snowpark._internal.analyzer.select_statement import (
+        Selectable,
+        SelectableEntity,
+        SelectSQL,
+    )
+    from snowflake.snowpark._internal.analyzer.snowflake_plan import SnowflakePlan
+    from snowflake.snowpark._internal.analyzer.snowflake_plan_node import SnowflakeTable
+    from snowflake.snowpark._internal.utils import parse_table_name, quote_name
+    from snowflake.snowpark.exceptions import SnowparkInvalidObjectNameException
+
+    try:
+        target_name = tuple(quote_name(part) for part in parse_table_name(object_name))
+    except SnowparkInvalidObjectNameException:
+        return ""
+
+    # Read only cached plans and traces. Resolving a Selectable here can issue a
+    # describe query (and recursively fail while diagnosing the original error).
+    stack: List[Union[SnowflakePlan, Selectable, TraceNode]] = [top_plan]
+    visited = set()
+    references = set()
+    traces = {}
+    while stack:
+        node = stack.pop()
+        if id(node) in visited:
+            continue
+        visited.add(id(node))
+        if len(visited) > _MAX_MISSING_OBJECT_NODES:
+            return ""
+        children: List[Union[SnowflakePlan, Selectable, TraceNode]]
+        if isinstance(node, TraceNode):
+            if node.trace_call_id is not None:
+                traces.setdefault(node.trace_call_id, []).append(node)
+            children = list(node.parents)
+        elif isinstance(node, (SnowflakePlan, Selectable)):
+            if isinstance(node, SelectSQL):
+                # Raw SQL may hide another reference to the same object. Neither
+                # parsing SQL nor expanding view definitions belongs in this lookup.
+                return ""
+            source = getattr(node, "source_plan", None)
+            entity = node.entity if isinstance(node, SelectableEntity) else source
+            reference_trace = None
+            if isinstance(entity, SnowflakeTable):
+                try:
+                    recorded_name = tuple(
+                        quote_name(part) for part in parse_table_name(entity.name)
+                    )
+                except SnowparkInvalidObjectNameException:
+                    return ""
+                # Preserve quoted case and every explicit qualifier. A last-part
+                # match is allowed only when one recorded spelling is unqualified.
+                if recorded_name == target_name or (
+                    min(len(recorded_name), len(target_name)) == 1
+                    and recorded_name[-1] == target_name[-1]
+                ):
+                    reference_trace = getattr(entity, "_df_trace_reference", None)
+                    call_id = (
+                        reference_trace.trace_call_id
+                        if reference_trace is not None
+                        else node._df_trace_call_id
+                    )
+                    if call_id is None:
+                        return ""
+                    references.add(call_id)
+            if isinstance(node, SnowflakePlan) and source is None:
+                return ""
+            children = list(node.children_plan_nodes)
+            if reference_trace is not None:
+                children.append(reference_trace)
+            if isinstance(source, Selectable):
+                children.append(source)
+            cached_plan = getattr(node, "_snowflake_plan", None)
+            if cached_plan is not None:
+                children.append(cached_plan)
+            children.extend(node.df_trace_nodes or [])
         else:
-            locations_str = "\n  - ".join(list(found_locations.keys()))
-            return f"\nMissing object '{object_name}' corresponds to Python sources at:\n  - {locations_str}\n"
+            return ""
+        if len(stack) + len(children) > _MAX_MISSING_OBJECT_NODES:
+            return ""
+        stack.extend(reversed(children))
+
+    # A shared/self-joined reference has one invocation ID. Distinct calls that
+    # match the server spelling are ambiguous even if they occur on the same line.
+    if len(references) != 1:
+        return ""
+    found_locations = {
+        location
+        for trace_node in traces.get(next(iter(references)), [])
+        if (location := _format_source_location(trace_node.src))
+    }
+    if len(found_locations) == 1:
+        return f"\nMissing object '{object_name}' corresponds to Python source at {next(iter(found_locations))}.\n"
     return ""
 
 
-def get_existing_object_context(top_plan: "SnowflakePlan", error_msg: str) -> str:
-    """
-    Extract table/object name from error messages like 'Object "TABLE" already exists'
-    and return information about where that table was referenced in the Python source code.
+def object_name_matches(recorded_name: str, target_name: str) -> bool:
+    """Compare identifiers, preserving quoted case and all explicit qualifiers.
 
-    Args:
-        top_plan: The top level SnowflakePlan object that contains the error.
-        error_msg: The error message containing the object/table name.
-
-    Returns:
-        Error message with the Python source locations where the table was referenced,
-        otherwise an empty string.
+    A last-part match is allowed only when one name is unqualified. This compares
+    recorded spellings, not server object identity across changes of database/schema.
     """
-    sql_compilation_error_regex = re.compile(
-        r""".*SQL compilation error:\s*Object '([^']+)' already exists.*""",
+    from snowflake.snowpark._internal.utils import parse_table_name, quote_name
+    from snowflake.snowpark.exceptions import SnowparkInvalidObjectNameException
+
+    try:
+        recorded = tuple(quote_name(part) for part in parse_table_name(recorded_name))
+        target = tuple(quote_name(part) for part in parse_table_name(target_name))
+    except SnowparkInvalidObjectNameException:
+        return False
+    return recorded == target or (
+        min(len(recorded), len(target)) == 1 and recorded[-1] == target[-1]
     )
-    match = sql_compilation_error_regex.match(error_msg)
+
+
+# Only inspect an initial CREATE target, never text inside a SQL string or comment.
+_SQL_IDENTIFIER = r'(?:"(?:[^"]|"")+"|[a-zA-Z_][a-zA-Z0-9_$]*)'
+_CREATE_OBJECT = re.compile(
+    r"^\s*CREATE\s+(?:OR\s+REPLACE\s+)?"
+    r"(?:(?:LOCAL\s+|GLOBAL\s+)?TEMP(?:ORARY)?\s+|VOLATILE\s+|"
+    r"TRANSIENT\s+|DYNAMIC\s+|ICEBERG\s+|SECURE\s+|MATERIALIZED\s+)*"
+    r"(?:TABLE|VIEW)\s+(?:IF\s+NOT\s+EXISTS\s+)?"
+    rf"({_SQL_IDENTIFIER}(?:\.(?:{_SQL_IDENTIFIER})?){{0,2}})(?=\s|\(|;|$)",
+    re.IGNORECASE,
+)
+
+
+def created_object_name(sql: str) -> Optional[str]:
+    """Return a supported CREATE TABLE/VIEW target without executing the SQL."""
+    match = _CREATE_OBJECT.match(sql)
+    if not match:
+        return None
+    name = match.group(1)
+    if name.upper() == "IDENTIFIER":
+        # IDENTIFIER(<string or bind>) is a target expression, not the object
+        # token IDENTIFIER followed by column definitions. Do not parse comments.
+        suffix = sql[match.end() :]
+        if re.match(r"\s*(?:/\*|--)", suffix):
+            return None
+        if re.match(r"\s*\(", suffix) and not re.match(
+            rf"\s*\(\s*{_SQL_IDENTIFIER}\s+[a-zA-Z_]", suffix
+        ):
+            return None
+    return name
+
+
+def _existing_object_sql_name(server_name: str) -> Optional[str]:
+    """Convert a uniquely parseable server rendering to a SQL identifier.
+
+    Already-exists messages wrap special names in quotes but do not double
+    embedded quotes. Thus a rendered '"a"."b"' could be two components or a
+    single name containing quotes and a dot. Never choose between such parses.
+    """
+    candidates = []
+
+    def parse(start: int, parts: Tuple[str, ...]) -> None:
+        if len(candidates) > 1 or len(parts) == 3:
+            return
+        if server_name[start : start + 1] == '"':
+            ends = [
+                index + 1
+                for index in range(start + 2, len(server_name))
+                if server_name[index] == '"'
+                and (index + 1 == len(server_name) or server_name[index + 1] == ".")
+            ]
+        else:
+            match = re.match(r"[a-zA-Z_][a-zA-Z0-9_$]*", server_name[start:])
+            ends = [start + match.end()] if match else []
+            if len(parts) == 1 and server_name[start : start + 1] == ".":
+                ends = [start]  # Preserve the omitted schema in DB..TABLE.
+        for end in ends:
+            part = server_name[start:end]
+            if part.startswith('"'):
+                part = '"' + part[1:-1].replace('"', '""') + '"'
+            parsed = (*parts, part)
+            if end == len(server_name):
+                candidates.append(".".join(parsed))
+            elif server_name[end] == ".":
+                parse(end + 1, parsed)
+            if len(candidates) > 1:
+                return
+
+    parse(0, ())
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def get_existing_object_context(top_plan: "SnowflakePlan", error_msg: str) -> str:
+    """Find an earlier recorded reference, not proof of successful object creation.
+
+    Invocation IDs distinguish repeated calls at the same source location. The
+    failing plan's construction call is the cutoff, rather than its later collect()
+    call: SQL DataFrames can be constructed and executed in a different order.
+    """
+    match = re.search(
+        r"SQL compilation error:\s*Object '(.+)' already exists", error_msg
+    )
     if not match:
         return ""
-
     object_name = match.group(1)
-
-    def normalize_sql_identifier(name: str) -> str:
-        """Normalize SQL identifier by removing quotes and converting to uppercase."""
-        return name.strip('"').strip("'").upper()
-
-    def object_name_match(extracted_name: str, error_object_name: str) -> bool:
-        """Check if two object names match exactly, accounting for schema prefixes."""
-        extracted_norm = normalize_sql_identifier(extracted_name)
-        error_norm = normalize_sql_identifier(error_object_name)
-        return error_norm in extracted_norm or extracted_norm in error_norm
-
-    def sql_contains_object_creation(sql_query: str, target_object: str) -> bool:
-        """Check if SQL query contains a CREATE statement for the target object."""
-        query_upper = sql_query.upper()
-        target_upper = normalize_sql_identifier(target_object)
-
-        # Extract just the table name from the qualified name
-        # target_object could be "DB.SCHEMA.TABLE" or just "TABLE"
-        table_name_parts = target_upper.split(".")
-        table_name = table_name_parts[-1]  # Get the last part (table name)
-
-        # Pattern to match SQL identifiers that can be quoted or unquoted
-        # Matches: identifier, "identifier", 'identifier'
-        identifier_pattern = r'(?:["\']?[^"\'\s.]+["\']?)'
-
-        create_patterns = [
-            # Simple table name: CREATE TABLE table_name
-            rf"\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:TEMP\s+|TEMPORARY\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?['\"]?{re.escape(table_name)}['\"]?\b",
-            rf"\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:TEMP\s+|TEMPORARY\s+)?VIEW\s+(?:IF\s+NOT\s+EXISTS\s+)?['\"]?{re.escape(table_name)}['\"]?\b",
-            # Schema-qualified: CREATE TABLE schema.table_name or "schema".table_name
-            rf"\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:TEMP\s+|TEMPORARY\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?{identifier_pattern}\.{re.escape(table_name)}\b",
-            rf"\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:TEMP\s+|TEMPORARY\s+)?VIEW\s+(?:IF\s+NOT\s+EXISTS\s+)?{identifier_pattern}\.{re.escape(table_name)}\b",
-            # Database-qualified: CREATE TABLE database.schema.table_name or "database"."schema".table_name
-            rf"\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:TEMP\s+|TEMPORARY\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?{identifier_pattern}\.{identifier_pattern}\.{re.escape(table_name)}\b",
-            rf"\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:TEMP\s+|TEMPORARY\s+)?VIEW\s+(?:IF\s+NOT\s+EXISTS\s+)?{identifier_pattern}\.{identifier_pattern}\.{re.escape(table_name)}\b",
-        ]
-
-        for pattern in create_patterns:
-            if re.search(pattern, query_upper):
-                return True
-        return False
-
+    server_sql_name = _existing_object_sql_name(object_name)
+    if server_sql_name is None:
+        return ""
     registry = getattr(top_plan.session, "_df_trace_registry", None)
-    if registry is None:
+    call_id = getattr(top_plan, "_df_trace_call_id", None)
+    if registry is None or call_id is None:
         return ""
 
-    for creation in registry.items():
+    def reference_name(creation) -> Optional[str]:
+        if creation.kind == "sql":
+            return created_object_name(creation.name_or_query)
         if creation.kind in ("table", "view"):
-            # case when we create an object by using .save_as_table(), create_temp_view(),
-            # create_or_replace_view() or create_or_replace_temp_view()
-            if creation.name_or_query and object_name_match(
-                creation.name_or_query, object_name
-            ):
-                location = _format_source_location(creation.src)
-                if location:
-                    return f"\nObject '{object_name}' was first referenced at {location}.\n"
-        elif creation.kind == "sql":
-            # case when we create an object by using session.sql()
-            if sql_contains_object_creation(creation.name_or_query, object_name):
-                location = _format_source_location(creation.src)
-                if location:
-                    return f"\nObject '{object_name}' was first referenced at {location}.\n"
+            return creation.name_or_query
+        return None
 
+    entries = registry.items()
+    current_names = [
+        (index, name)
+        for index, creation in enumerate(entries)
+        if creation.trace_call_id == call_id
+        and (name := reference_name(creation))
+        and object_name_matches(name, server_sql_name)
+    ]
+    # Do not infer a cutoff from an unrelated plan's construction call. The
+    # current record also preserves qualifiers omitted from a server message.
+    if len(current_names) != 1:
+        return ""
+    current_index, target_name = current_names[0]
+    for creation in entries[:current_index]:
+        if creation.trace_call_id is None or creation.trace_call_id >= call_id:
+            continue
+        name = reference_name(creation)
+        if (
+            name
+            and object_name_matches(name, server_sql_name)
+            and object_name_matches(name, target_name)
+        ):
+            location = _format_source_location(creation.src)
+            if location:
+                return (
+                    f"\nObject '{object_name}' has an earlier recorded reference at {location}.\n"
+                    "Recorded calls may be lazy or unsuccessful.\n"
+                )
     return ""
 
 

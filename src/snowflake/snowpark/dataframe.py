@@ -111,7 +111,7 @@ from snowflake.snowpark._internal.analyzer.unary_plan_node import (
     Unpivot,
     ViewType,
 )
-from snowflake.snowpark._internal import debug_config, df_trace
+from snowflake.snowpark._internal import df_trace
 from snowflake.snowpark._internal.df_trace import (
     TraceNode,
     traces_inputs,
@@ -767,7 +767,7 @@ class DataFrame:
 
         self._alias: Optional[str] = None
 
-        if debug_config.enabled(self._session, "eager_schema_validation"):
+        if context._debug_eager_schema_validation:
             # Getting the plan attributes may run a describe query
             # and populates the schema for the dataframe.
             self._plan.attributes
@@ -4434,7 +4434,7 @@ class DataFrame:
 
         Args:
 
-            func_name: The SQL function name.
+            func: The SQL function name.
             func_arguments: The positional arguments for the SQL function.
             func_named_arguments: The named arguments for the SQL function, if it accepts named arguments.
 
@@ -5433,17 +5433,14 @@ class DataFrame:
         if isinstance(self._session._conn, MockServerConnection):
             return DataFrame(self._session, _ast_stmt=_ast_stmt)
 
-        result_columns = [
-            attr.name
-            for attr in self._session._analyzer.resolve(
-                Lateral(self._plan, table_function)
-            ).attributes
-        ]
+        # Capture this operation's provenance before the describe query can fail.
+        result = DataFrame(
+            self._session, Lateral(self._plan, table_function), _ast_stmt=_ast_stmt
+        )
+        result_columns = [attr.name for attr in result._plan.attributes]
         common_col_names = [k for k, v in Counter(result_columns).items() if v > 1]
         if len(common_col_names) == 0:
-            return DataFrame(
-                self._session, Lateral(self._plan, table_function), _ast_stmt=_ast_stmt
-            )
+            return result
         prefix = _generate_prefix("a")
         child = self.select(
             _alias_if_needed(

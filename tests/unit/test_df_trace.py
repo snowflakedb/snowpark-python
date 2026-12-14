@@ -6,9 +6,9 @@ import ast
 import copy
 import inspect
 import threading
-from unittest import mock
-from contextlib import contextmanager
 from pathlib import Path
+from contextlib import contextmanager
+from unittest import mock
 
 import pytest
 
@@ -17,7 +17,12 @@ import snowflake.snowpark._internal.proto.generated.ast_pb2 as proto
 from snowflake.snowpark import Session, context
 from snowflake.snowpark._internal.server_connection import ServerConnection
 from snowflake.snowpark._internal.ast.utils import with_src_position
-from snowflake.snowpark._internal.utils import publicapi
+from snowflake.snowpark._internal.utils import (
+    AstFlagSource,
+    is_ast_enabled,
+    publicapi,
+    set_ast_state,
+)
 from snowflake.snowpark._internal.df_trace import (
     ObjectCreationRegistry,
     SrcPosition,
@@ -29,6 +34,16 @@ from snowflake.snowpark._internal.df_trace import (
 )
 
 SRC_DIR = Path(snowflake.snowpark.__file__).parent
+
+
+@pytest.fixture(autouse=True)
+def reset_features(monkeypatch):
+    for flag in (
+        "_debug_eager_schema_validation",
+        "_enable_dataframe_trace_on_error",
+        "_enable_trace_sql_errors_to_dataframe",
+    ):
+        monkeypatch.setattr(context, flag, False)
 
 
 # ------------------------------------------------------------------ capture
@@ -101,6 +116,206 @@ def test_capture_steps_out_of_the_library_imported_through_a_symlink(tmp_path):
         check=True,
     )
     assert out.stdout.strip() == str(script)
+
+
+def _source_call(filename, module_name, api):
+    namespace = {"__name__": module_name, "api": api}
+    exec(compile("def call():\n    return api()\n", filename, "exec"), namespace)
+    return namespace["call"]
+
+
+@pytest.mark.parametrize(
+    "filename,module_name,internal",
+    [
+        (
+            "/env/site-packages/modin/logging/logger_decorator.py",
+            "modin.logging.logger_decorator",
+            True,
+        ),
+        (
+            "/checkout/modin/logging/logger_decorator.py",
+            "modin.logging.logger_decorator",
+            True,
+        ),
+        ("/work/notebook.py", None, False),
+        ("<ipython-input-1>", "__main__", False),
+        ("/work/modin.py", "modin", False),
+        (
+            "/work/modin/logging/logger_decorator.py",
+            "modin.logging.logger_decorator",
+            False,
+        ),
+        ("/env/site-packages/customer/pipeline.py", "customer.pipeline", False),
+        ("/env/site-packages/modin_extra/pipeline.py", "modin_extra.pipeline", False),
+        ("/env/site-packages/modin/user_callback.py", "customer.callback", False),
+    ],
+)
+def test_capture_modin_package_frames(monkeypatch, filename, module_name, internal):
+    import sys
+    from types import SimpleNamespace
+
+    monkeypatch.setitem(
+        sys.modules,
+        "modin",
+        SimpleNamespace(__path__=["/env/site-packages/modin", "/checkout/modin"]),
+    )
+    wrapper = _source_call(filename, module_name, lambda: capture_user_src_position())
+    expected_line = inspect.currentframe().f_lineno + 1
+    position = wrapper()
+    assert position.filename == (__file__ if internal else filename)
+    assert position.start_line == (expected_line if internal else 2)
+
+
+def test_capture_keeps_user_callback_inside_modin(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    monkeypatch.setitem(sys.modules, "modin", SimpleNamespace(__path__=["/env/modin"]))
+    callback = _source_call(
+        "/work/callback.py", "customer.callback", lambda: capture_user_src_position()
+    )
+    wrapper = _source_call("/env/modin/wrapper.py", "modin.wrapper", callback)
+    position = wrapper()
+    assert position.filename == "/work/callback.py"
+    assert position.start_line == 2
+    if sys.version_info >= (3, 11):
+        assert (position.start_column, position.end_line, position.end_column) == (
+            11,
+            2,
+            16,
+        )
+
+
+def test_capture_explicit_depth_keeps_modin_frame(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    monkeypatch.setitem(sys.modules, "modin", SimpleNamespace(__path__=["/env/modin"]))
+    wrapper = _source_call(
+        "/env/modin/wrapper.py", "modin.wrapper", lambda: capture_user_src_position(2)
+    )
+    assert wrapper().filename == "/env/modin/wrapper.py"
+
+
+@pytest.mark.parametrize("package_loaded", [False, True])
+def test_capture_does_not_import_modin_or_resolve_paths(monkeypatch, package_loaded):
+    import sys
+    from types import SimpleNamespace
+
+    if package_loaded:
+        monkeypatch.setitem(
+            sys.modules, "modin", SimpleNamespace(__path__=["/env/modin"])
+        )
+    else:
+        monkeypatch.delitem(sys.modules, "modin", raising=False)
+    wrapper = _source_call(
+        "/env/modin/wrapper.py", "modin.wrapper", lambda: capture_user_src_position()
+    )
+    with mock.patch(
+        "builtins.__import__", side_effect=AssertionError("unexpected import")
+    ), mock.patch.object(
+        Path, "resolve", side_effect=AssertionError("unexpected filesystem lookup")
+    ):
+        position = wrapper()
+    assert position is not None
+    assert position.filename == (
+        __file__ if package_loaded else "/env/modin/wrapper.py"
+    )
+
+
+def test_capture_modin_frames_in_parallel(monkeypatch):
+    import sys
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+
+    monkeypatch.setitem(sys.modules, "modin", SimpleNamespace(__path__=["/env/modin"]))
+    wrapper = _source_call(
+        "/env/modin/wrapper.py", "modin.wrapper", lambda: capture_user_src_position()
+    )
+    callers = [
+        _source_call(f"/work/user_{index}.py", "customer.pipeline", wrapper)
+        for index in range(32)
+    ]
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        positions = list(executor.map(lambda caller: caller(), callers))
+    assert [position.filename for position in positions] == [
+        f"/work/user_{index}.py" for index in range(32)
+    ]
+    assert all(position.start_line == 2 for position in positions)
+
+
+def test_modin_wrapped_lazy_plan_keeps_user_source(monkeypatch, flatten_ast_state):
+    import sys
+    from types import SimpleNamespace
+
+    monkeypatch.setitem(sys.modules, "modin", SimpleNamespace(__path__=["/env/modin"]))
+    with _tracing_session() as session:
+        session._sql_simplifier_enabled = False
+        namespace = {"session": session}
+        exec(
+            compile(
+                "def convert():\n    return session.range(2)\n",
+                str(SRC_DIR / "modin" / "plugin" / "conversion.py"),
+                "exec",
+            ),
+            namespace,
+        )
+        wrapper = _source_call(
+            "/env/modin/wrapper.py", "modin.wrapper", namespace["convert"]
+        )
+        expected_line = inspect.currentframe().f_lineno + 1
+        dataframe = wrapper()
+        assert dataframe._trace_node.src.filename == __file__
+        assert dataframe._trace_node.src.start_line == expected_line
+        select_line = inspect.currentframe().f_lineno + 1
+        selected = dataframe.select("nonexistent_col")
+        assert selected._trace_node.src.filename == __file__
+        assert selected._trace_node.src.start_line == select_line
+        assert dataframe._trace_node in selected._trace_node.parents
+        assert selected._plan.df_trace_nodes[-1] is selected._trace_node
+        assert session.ast_enabled is flatten_ast_state
+        assert (selected._ast_id is not None) is flatten_ast_state
+
+
+@pytest.mark.parametrize("pipeline", [False, True])
+def test_pandas_conversion_trace_sources(flatten_ast_state, pipeline):
+    pd = pytest.importorskip("modin.pandas")
+    import snowflake.snowpark.modin.plugin  # noqa: F401
+    from modin.config import AutoSwitchBackend
+
+    auto_switch = AutoSwitchBackend.get()
+    try:
+        AutoSwitchBackend.disable()
+        with _tracing_session() as session, mock.patch(
+            "snowflake.snowpark.context.get_active_session", return_value=session
+        ):
+            session._conn._telemetry_client = mock.Mock()
+            session._sql_simplifier_enabled = False
+            pandas_frame = pd.DataFrame({"a": [1, 2], "b": ["x", "y"]})
+            conversion_line = inspect.currentframe().f_lineno + 1
+            dataframe = pandas_frame.to_snowpark(index=False)
+            assert dataframe._trace_node.src.filename == __file__
+            assert dataframe._trace_node.src.start_line == conversion_line
+            if pipeline:
+                dataframe = dataframe.select('"a"', '"b"')
+                dataframe = dataframe.filter('"a" > 0')
+            select_line = inspect.currentframe().f_lineno + 1
+            dataframe = dataframe.select("nonexistent_col")
+            assert dataframe._trace_node.src.start_line == select_line
+            nodes, visited = [dataframe._trace_node], set()
+            while nodes:
+                node = nodes.pop()
+                if node.node_id in visited:
+                    continue
+                visited.add(node.node_id)
+                assert node.src is not None
+                assert node.src.filename == __file__
+                nodes.extend(node.parents)
+            assert len(visited) >= 3
+            assert session.ast_enabled is flatten_ast_state
+            assert (dataframe._ast_id is not None) is flatten_ast_state
+    finally:
+        AutoSwitchBackend.put(auto_switch)
 
 
 # ------------------------------------------------------------------ graph basics
@@ -222,6 +437,109 @@ def test_node_ids_are_unique_across_threads():
     assert len(set(ids)) == len(ids) == 4000
 
 
+@pytest.mark.parametrize("name", [["DB", '"s"', '"a.b"'], ("DB", '"s"', '"a.b"')])
+def test_object_registry_preserves_qualifiers_and_invocation(name):
+    from snowflake.snowpark._internal import df_trace
+
+    session = mock.Mock(_df_trace_registry=ObjectCreationRegistry())
+    with mock.patch.object(
+        df_trace, "is_tracing_enabled", return_value=True
+    ), mock.patch.object(df_trace, "current_trace_call", return_value=42):
+        df_trace.record_object_creation(session, "table", name)
+    entry = session._df_trace_registry.items()[0]
+    assert entry.name_or_query == 'DB."s"."a.b"'
+    assert entry.trace_call_id == 42
+
+
+def test_object_registry_does_not_consume_name_iterator():
+    from snowflake.snowpark._internal import df_trace
+
+    session = mock.Mock(_df_trace_registry=ObjectCreationRegistry())
+    name = iter(["DB", "SCHEMA", "T"])
+    with mock.patch.object(df_trace, "is_tracing_enabled", return_value=True):
+        df_trace.record_object_creation(session, "table", name)
+    assert list(name) == ["DB", "SCHEMA", "T"]
+    assert session._df_trace_registry.items() == []
+
+
+def test_object_registry_disabled_does_not_capture():
+    from snowflake.snowpark._internal import df_trace
+
+    session = mock.Mock(_df_trace_registry=ObjectCreationRegistry())
+    with mock.patch.object(
+        df_trace, "is_tracing_enabled", return_value=False
+    ), mock.patch.object(df_trace, "capture_user_src_position") as capture:
+        df_trace.record_object_creation(session, "table", "T")
+    capture.assert_not_called()
+    assert session._df_trace_registry.items() == []
+
+
+@pytest.mark.parametrize("ast_enabled", [False, True])
+@pytest.mark.parametrize(
+    "feature",
+    ["enable_dataframe_trace_on_error", "enable_trace_sql_errors_to_dataframe"],
+)
+def test_object_registry_global_flags_keep_calls_and_sessions_independent(
+    feature, ast_enabled, monkeypatch
+):
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+
+    from snowflake.snowpark._internal import df_trace, utils
+    from snowflake.snowpark._internal.debug_utils import get_existing_object_context
+
+    monkeypatch.setattr(utils, "_ast_state", utils._AstState())
+    utils.set_ast_state(utils.AstFlagSource.TEST, ast_enabled)
+    sessions = [
+        SimpleNamespace(_df_trace_registry=ObjectCreationRegistry(), _conn=None)
+        for _ in range(2)
+    ]
+    context.configure_development_features(**{feature: True})
+
+    @publicapi
+    def record(session, name, fail=False):
+        df_trace.record_object_creation(session, "table", name)
+        call_id = df_trace.current_trace_call(session)
+        if fail:
+            raise RuntimeError("failed invocation")
+        return call_id
+
+    def worker(worker_id):
+        ids = []
+        for index in range(25):
+            # Both sessions use the same name, but only the first has a prior call.
+            name = f'"worker_{worker_id}_{index}"'
+            prior_id = record(sessions[0], name)
+            current_id = record(sessions[0], name)
+            other_id = record(sessions[1], name)
+            message = f"SQL compilation error: Object '{name}' already exists."
+            plan = SimpleNamespace(session=sessions[0], _df_trace_call_id=current_id)
+            assert "earlier recorded reference" in get_existing_object_context(
+                plan, message
+            )
+            plan = SimpleNamespace(session=sessions[1], _df_trace_call_id=other_id)
+            assert get_existing_object_context(plan, message) == ""
+            with pytest.raises(RuntimeError, match="failed invocation"):
+                record(sessions[1], name, fail=True)
+            assert df_trace.current_trace_call() is None
+            ids.extend((prior_id, current_id, other_id))
+        return ids
+
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        ids = [call_id for batch in executor.map(worker, range(8)) for call_id in batch]
+    assert None not in ids
+    assert len(set(ids)) == len(ids) == 600
+    assert utils.is_ast_enabled() is ast_enabled
+    before = [session._df_trace_registry.items() for session in sessions]
+    context.configure_development_features(**{feature: False})
+    with mock.patch.object(df_trace, "capture_user_src_position") as capture:
+        assert record(sessions[0], "OFF") is None
+        assert record(sessions[1], "OFF") is None
+    capture.assert_not_called()
+    assert [session._df_trace_registry.items() for session in sessions] == before
+    assert df_trace.current_trace_call() is None
+
+
 # ------------------------------------------------------------------ no AST in the debug path
 def _imports(path):
     tree = ast.parse(path.read_text())
@@ -257,11 +575,7 @@ def test_configure_development_features_does_not_use_the_ast():
     source = inspect.getsource(context.configure_development_features)
     assert (
         "ast"
-        not in source.replace("last", "")
-        .replace("fast", "")
-        .replace("least", "")
-        .lower()
-        .split('"""')[-1]
+        not in source.replace("last", "").replace("fast", "").lower().split('"""')[-1]
     )
 
 
@@ -269,6 +583,10 @@ def test_wrap_exception_reads_trace_nodes_not_ast_ids():
     from snowflake.snowpark._internal.analyzer import snowflake_plan
 
     source = inspect.getsource(snowflake_plan.SnowflakePlan.Decorator.wrap_exception)
+    assert "_get_debug_context" in source
+    source += inspect.getsource(
+        snowflake_plan.SnowflakePlan.Decorator._get_debug_context
+    )
     assert "df_trace_nodes" in source
     assert "df_ast_ids" not in source
     assert "_ast_batch" not in source
@@ -296,17 +614,155 @@ def _tracing_session():
         lambda x, y: ServerConnection._get_client_side_session_parameter(conn, x, y)
     )
     session = Session(conn)
-    session._debug.enable_dataframe_trace_on_error()
+    original = {
+        "enable_eager_schema_validation": context._debug_eager_schema_validation,
+        "enable_dataframe_trace_on_error": context._enable_dataframe_trace_on_error,
+        "enable_trace_sql_errors_to_dataframe": context._enable_trace_sql_errors_to_dataframe,
+    }
     try:
+        context.configure_development_features(enable_dataframe_trace_on_error=True)
         yield session
     finally:
+        context.configure_development_features(**original)
         session.close()
+
+
+@pytest.fixture(params=[False, True], ids=["ast_off", "ast_on"])
+def flatten_ast_state(request):
+    original = is_ast_enabled()
+    try:
+        set_ast_state(AstFlagSource.TEST, request.param)
+        yield request.param
+        assert is_ast_enabled() == request.param
+    finally:
+        set_ast_state(AstFlagSource.TEST, original)
+
+
+@pytest.mark.parametrize("eager", [False, True])
+@pytest.mark.parametrize("trace", [False, True])
+@pytest.mark.parametrize("sql_trace", [False, True])
+def test_tracing_session_restores_global_flags_on_exception(
+    eager, trace, sql_trace, flatten_ast_state
+):
+    original = {
+        "enable_eager_schema_validation": eager,
+        "enable_dataframe_trace_on_error": trace,
+        "enable_trace_sql_errors_to_dataframe": sql_trace,
+    }
+    context.configure_development_features(**original)
+    with pytest.raises(RuntimeError, match="injected failure"):
+        with _tracing_session():
+            context.configure_development_features(
+                **{flag: not enabled for flag, enabled in original.items()}
+            )
+            raise RuntimeError("injected failure")
+    assert context._debug_eager_schema_validation == eager
+    assert context._enable_dataframe_trace_on_error == trace
+    assert context._enable_trace_sql_errors_to_dataframe == sql_trace
+    assert is_ast_enabled() == flatten_ast_state
+
+
+@pytest.mark.parametrize("simplifier", [False, True])
+def test_flatten_has_own_provenance_before_schema_resolution(
+    simplifier, flatten_ast_state
+):
+    from snowflake.snowpark._internal.analyzer.snowflake_plan import SnowflakePlan
+    from snowflake.snowpark._internal.analyzer.table_function import Lateral
+    from snowflake.snowpark.functions import array_construct, col
+
+    with _tracing_session() as session:
+        session._conn._telemetry_client = mock.Mock()
+        session.sql_simplifier_enabled = simplifier
+        df = session.create_dataframe([(1,)], schema=["a"])
+        original_nodes = df._plan.df_trace_nodes
+        original_contents = list(original_nodes)
+        attributes = SnowflakePlan.attributes.fget
+        inspected = []
+
+        def inspect_attributes(plan):
+            if isinstance(plan.source_plan, Lateral):
+                inspected.append(plan)
+                assert plan is not df._plan
+                assert plan.df_trace_nodes
+                node = plan.df_trace_nodes[-1]
+                assert node.src.start_line == flatten_line
+                assert node.parents == [df._trace_node]
+                assert plan.df_trace_nodes is not original_nodes
+                raise RuntimeError("stop at lateral schema resolution")
+            return attributes(plan)
+
+        with mock.patch.object(
+            SnowflakePlan, "attributes", property(inspect_attributes)
+        ):
+            with pytest.raises(RuntimeError, match="stop at lateral schema resolution"):
+                flatten_line = inspect.currentframe().f_lineno + 1
+                df.flatten(array_construct(col("a")))
+        assert len(inspected) == 1
+        assert df._plan.df_trace_nodes is original_nodes
+        assert df._plan.df_trace_nodes == original_contents
+
+
+@pytest.mark.parametrize("simplifier", [False, True])
+@pytest.mark.parametrize("copy_kind", ["copy", "without_ast", "alias"])
+@pytest.mark.parametrize("ast_enabled", [False, True])
+@pytest.mark.parametrize(
+    "feature",
+    [None, "enable_dataframe_trace_on_error", "enable_trace_sql_errors_to_dataframe"],
+)
+def test_table_copy_preserves_reference_without_mutating_original(
+    simplifier, copy_kind, feature, ast_enabled, mock_server_connection, monkeypatch
+):
+    from snowflake.snowpark import Session
+    from snowflake.snowpark._internal import utils
+    from snowflake.snowpark._internal.debug_utils import get_missing_object_context
+
+    monkeypatch.setattr(utils, "_ast_state", utils._AstState())
+    utils.set_ast_state(utils.AstFlagSource.TEST, ast_enabled)
+    if feature is not None:
+        context.configure_development_features(**{feature: True})
+    with Session(mock_server_connection) as session:
+        session._conn._telemetry_client = mock.Mock()
+        session.sql_simplifier_enabled = simplifier
+        table = session.table("T")
+        original_trace = table._trace_node
+        original_nodes = list(table._plan.df_trace_nodes or [])
+        original_sql = table._plan.queries[-1].sql
+        # Aliasing needs existing attributes; do not resolve schema in this test.
+        monkeypatch.setattr(
+            session._conn, "get_result_attributes", mock.Mock(return_value=[])
+        )
+        if copy_kind == "alias":
+            copied = table.alias("a")
+        elif copy_kind == "without_ast":
+            copied = table._copy_without_ast()
+        else:
+            copied = copy.copy(table)
+        copied_again = copy.copy(copied)
+        assert table._plan.df_trace_nodes == (original_nodes or None)
+        assert table._plan.queries[-1].sql == original_sql
+        assert copied._plan.queries[-1].sql == original_sql
+        assert table._trace_node is original_trace
+        session._conn._cursor.execute.reset_mock()
+        session._conn._cursor.describe.reset_mock()
+        for candidate in (copied, copied_again):
+            result = get_missing_object_context(
+                candidate._plan,
+                "SQL compilation error: Object 'T' does not exist or not authorized.",
+            )
+            if feature is not None:
+                assert f"line {original_trace.src.start_line}" in result
+            else:
+                assert result == ""
+        session._conn._cursor.execute.assert_not_called()
+        session._conn._cursor.describe.assert_not_called()
+        assert session.ast_enabled is ast_enabled
 
 
 @pytest.fixture()
 def tracing_flags():
-    with _tracing_session():
-        yield
+    context.configure_development_features(enable_dataframe_trace_on_error=True)
+    yield
+    context.configure_development_features()
 
 
 class _Container:
@@ -494,11 +950,15 @@ def test_publicapi_records_only_when_tracing_is_on():
 
     node = TraceNode(None)
     column = Column(ScalarSubquery(_plan_with(node)))
+    context.configure_development_features()
     off = _dataframe()
     _returning(off)(column)
-    with _tracing_session():
+    context.configure_development_features(enable_trace_sql_errors_to_dataframe=True)
+    try:
         on = _dataframe()
         _returning(on)(column)
+    finally:
+        context.configure_development_features()
     assert off._trace_node.parents == []
     assert on._trace_node.parents == [node]
 
@@ -506,22 +966,73 @@ def test_publicapi_records_only_when_tracing_is_on():
 def test_registration_node_only_when_tracing_is_on():
     from snowflake.snowpark._internal.df_trace import registration_trace_node
 
+    context.configure_development_features()
     assert registration_trace_node("udf") is None
-    with _tracing_session():
+    context.configure_development_features(enable_dataframe_trace_on_error=True)
+    try:
         node = registration_trace_node("udf")
+    finally:
+        context.configure_development_features()
     assert node.kind == "udf"
     assert node.src.filename == __file__
 
 
-def test_tracing_flags_on_counts_the_tracing_sessions():
+def test_tracing_flags_on_follows_the_tracing_flags():
     from snowflake.snowpark._internal.df_trace import tracing_flags_on
 
-    assert tracing_flags_on() is False
-    with _tracing_session() as session:
-        assert tracing_flags_on() is True
-        session._debug.disable_dataframe_trace_on_error()
+    context.configure_development_features()
+    try:
         assert tracing_flags_on() is False
-        session._debug.enable_trace_sql_errors_to_dataframe()
+        context.configure_development_features(enable_dataframe_trace_on_error=True)
         assert tracing_flags_on() is True
-    # a closed session is released
-    assert tracing_flags_on() is False
+        context.configure_development_features(
+            enable_dataframe_trace_on_error=False,
+            enable_trace_sql_errors_to_dataframe=True,
+        )
+        assert tracing_flags_on() is True
+        context.configure_development_features(enable_eager_schema_validation=True)
+        context.configure_development_features(
+            enable_trace_sql_errors_to_dataframe=False
+        )
+        assert tracing_flags_on() is False
+    finally:
+        context.configure_development_features()
+
+
+@pytest.mark.parametrize(
+    "feature",
+    ["enable_dataframe_trace_on_error", "enable_trace_sql_errors_to_dataframe"],
+)
+def test_tracing_configuration_applies_to_existing_and_later_sessions(feature):
+    from unittest import mock
+
+    from snowflake.snowpark._internal.df_trace import is_tracing_enabled
+
+    first = mock.Mock(_conn=mock.Mock())
+    second = mock.Mock(_conn=mock.Mock())
+    assert not is_tracing_enabled(first)
+    assert not is_tracing_enabled(second)
+    context.configure_development_features(**{feature: True})
+    later = mock.Mock(_conn=mock.Mock())
+    for session in (first, second, later):
+        assert is_tracing_enabled(session)
+    context.configure_development_features(**{feature: False})
+    for session in (first, second, later):
+        assert not is_tracing_enabled(session)
+
+
+def test_local_testing_sessions_are_not_tracing():
+    from unittest import mock
+
+    from snowflake.snowpark._internal.df_trace import is_tracing_enabled
+    from snowflake.snowpark.mock._connection import MockServerConnection
+
+    local = mock.Mock(_conn=mock.create_autospec(MockServerConnection))
+    remote = mock.Mock(_conn=mock.Mock())
+    context.configure_development_features(enable_trace_sql_errors_to_dataframe=True)
+    try:
+        assert is_tracing_enabled(local) is False
+        assert is_tracing_enabled(remote) is True
+    finally:
+        context.configure_development_features()
+    assert is_tracing_enabled(remote) is False
