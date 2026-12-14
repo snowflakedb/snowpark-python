@@ -244,7 +244,7 @@ def fix_drift_between_column_sf_type_and_dtype(col: ColumnEmulator):
         ArrayType: object,
         BinaryType: object,
         BooleanType: bool,
-        ByteType: numpy.int8 if not col.sf_type.nullable else "Int8",
+        ByteType: numpy.int64 if not col.sf_type.nullable else "Int64",
         DateType: object,
         DecFloatType: numpy.float64,
         DecimalType: numpy.float64,
@@ -253,7 +253,7 @@ def fix_drift_between_column_sf_type_and_dtype(col: ColumnEmulator):
         IntegerType: numpy.int64 if not col.sf_type.nullable else "Int64",
         LongType: numpy.int64 if not col.sf_type.nullable else "Int64",
         NullType: object,
-        ShortType: numpy.int8 if not col.sf_type.nullable else "Int8",
+        ShortType: numpy.int64 if not col.sf_type.nullable else "Int64",
         StringType: object,
         TimestampType: object,  # "datetime64[us]", not working on Python3.8 pandas 2.0.8 + numpy 1.24.4
         TimeType: object,
