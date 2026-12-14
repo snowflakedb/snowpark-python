@@ -34,7 +34,7 @@
 - Fixed SQL error tracing, enabled with `context.configure_development_features(enable_trace_sql_errors_to_dataframe=True)` (Experimental), altering whitespace or comment-like text in submitted SQL, leaving internal comments in SQL after tracing was disabled, attributing errors in single-line subqueries to the enclosing operation, and omitting the source location for missing objects whose names contain an apostrophe.
 - Fixed SQL error tracing, enabled with `context.configure_development_features(enable_trace_sql_errors_to_dataframe=True)` (Experimental), reporting no Python source location, or the enclosing call instead of the failing DataFrame operation, for errors in the input of `limit` after `sort`, `rename`, `stat.sample_by`, set operations such as `union_all`, view creation, `Table.update`, `Table.delete`, `Table.merge` and `DataFrameWriter.copy_into_location`.
 - Fixed a bug in `DataFrameReader.jdbc` where a `query` ending with `;` (optionally followed by `--` or `/* */` comments) or with a `--` comment failed with a syntax error.
-- `DataFrameReader.jdbc` now supports partitioning on timestamp columns, including Oracle `DATE` columns, which the Oracle JDBC driver reports as timestamps.
+- `DataFrameReader.jdbc` now supports partitioning on timestamp columns, including Oracle `DATE` columns, which the Oracle JDBC driver reports as timestamps. The partition column is now matched against the source schema and quoted with the source database's identifier syntax; a name that is missing or matches several columns case-insensitively raises an error, so use a double-quoted exact name.
 
 ### Snowpark Local Testing Updates
 
