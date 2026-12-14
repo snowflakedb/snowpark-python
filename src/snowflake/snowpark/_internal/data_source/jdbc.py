@@ -396,6 +396,10 @@ def _strip_oracle_credentials(url: str) -> str:
     return _strip_jdbc_query_credentials(prefix + "@" + target + separator + query)
 
 
+_LINE_END_PATTERN = re.compile(r"[\r\n]")
+_DOLLAR_QUOTE_PATTERN = re.compile(r"\$(?:[A-Za-z_][A-Za-z_0-9]*)?\$")
+
+
 def strip_query_terminator(query: str) -> str:
     """Remove only terminal SQL semicolons, preserving comments and quoted text.
 
@@ -412,8 +416,8 @@ def strip_query_terminator(query: str) -> str:
             position += 1
             continue
         if query.startswith("--", position):
-            end = re.search(r"[\r\n]", query[position:])
-            position = position + end.start() if end else len(query)
+            end = _LINE_END_PATTERN.search(query, position)
+            position = end.start() if end else len(query)
             continue
         if query.startswith("/*", position):
             depth = 1
@@ -433,7 +437,7 @@ def strip_query_terminator(query: str) -> str:
             position += 1
             continue
         semicolons.clear()
-        dollar = re.match(r"\$(?:[A-Za-z_][A-Za-z_0-9]*)?\$", query[position:])
+        dollar = _DOLLAR_QUOTE_PATTERN.match(query, position)
         if dollar:
             delimiter = dollar.group()
             end = query.find(delimiter, position + len(delimiter))
