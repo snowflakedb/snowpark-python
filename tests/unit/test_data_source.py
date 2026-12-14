@@ -1767,6 +1767,7 @@ def test_jdbc_query_only_semicolons_raises(query):
     [
         ("jdbc:oracle:thin:@//host:1521/svc", "TIMESTAMP '2024-01-11 00:00:00'"),
         ("jdbc:postgresql://host/db", "'2024-01-11 00:00:00'"),
+        ("jdbc:sqlserver://host", "CAST('2024-01-11 00:00:00' AS DATETIME2)"),
     ],
 )
 def test_jdbc_partitions_on_timestamp_column(url, lower_literal):
@@ -1862,7 +1863,7 @@ def test_jdbc_timestamp_partition_precision_and_offsets(timezone):
 @pytest.mark.parametrize(
     "timezone, bound",
     [
-        (TimestampTimeZone.NTZ, "2024-01-01+00:00"),
+        (TimestampTimeZone.NTZ, "2024-01-01 00:00:00+00:00"),
         (TimestampTimeZone.TZ, "2024-01-01"),
         (TimestampTimeZone.LTZ, "2024-01-01"),
     ],
@@ -1872,8 +1873,6 @@ def test_timestamp_partition_rejects_ambiguous_offsets(timezone, bound):
         to_internal_value,
     )
 
-    if timezone == TimestampTimeZone.NTZ:
-        bound = "2024-01-01 00:00:00+00:00"
     with pytest.raises(ValueError, match="offset"):
         to_internal_value(bound, TimestampType(timezone))
 
@@ -1897,6 +1896,10 @@ def test_dbapi_partitioner_still_rejects_timestamp_column():
     [
         ("jdbc:oracle:thin:@//host:1521/svc", "TIMESTAMP '2024-01-01 00:00:00 +05:30'"),
         ("jdbc:postgresql://host/db", "'2024-01-01 00:00:00+05:30'"),
+        (
+            "jdbc:sqlserver://host",
+            "CAST('2024-01-01 00:00:00+05:30' AS DATETIMEOFFSET)",
+        ),
     ],
 )
 def test_jdbc_partition_bound_literal_with_offset(url, expected):

@@ -746,9 +746,15 @@ class JDBC:
 
     def _partition_bound_literal(self, value: datetime.datetime) -> str:
         literal = value.isoformat(sep=" ")
+        dbms = get_jdbc_dbms(self.url)
+        # SQL Server cannot convert a string with microseconds or an offset to
+        # DATETIME, so compare against an explicitly typed DATETIME2 value.
+        if dbms == "sqlserver":
+            target = "DATETIMEOFFSET" if value.utcoffset() is not None else "DATETIME2"
+            return f"CAST('{literal}' AS {target})"
         # Oracle does not implicitly convert an ISO string to DATE or TIMESTAMP
         # under the default NLS formats, so use an ANSI timestamp literal there.
-        if get_jdbc_dbms(self.url) == "oracle":
+        if dbms == "oracle":
             # Oracle TIMESTAMP WITH TIME ZONE literals need a space before the
             # offset ('... 00:00:00 +05:30'); isoformat() omits it (ORA-01830).
             if value.utcoffset() is not None:
