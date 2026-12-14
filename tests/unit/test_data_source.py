@@ -15,6 +15,7 @@ from snowflake.snowpark._internal.data_source.datasource_reader import DataSourc
 from snowflake.snowpark._internal.data_source.jdbc import JDBC, _java_string_literal
 from snowflake.snowpark._internal.data_source.utils import (
     DBMS_TYPE,
+    STATEMENT_PARAMS_DATA_SOURCE_JDBC,
     resolve_udtf_packages,
 )
 from snowflake.snowpark.context import (
@@ -2014,6 +2015,10 @@ def test_jdbc_reader_cleans_up_failed_setup(failure, cleanup_fails, use_scoped):
             .args[0]
             .startswith(f"CREATE {temp_type} TABLE ")
         )
+        if not cleanup_fails:
+            reader._session.sql.return_value.collect.assert_any_call(
+                statement_params={STATEMENT_PARAMS_DATA_SOURCE_JDBC: "1"}
+            )
 
 
 @pytest.mark.parametrize("cleanup_fails", [False, True])

@@ -2705,7 +2705,7 @@ class DataFrameReader:
             self._session.sql(
                 f'CREATE {temp_type} TABLE {partitions_table} ("PARTITION" VARCHAR)',
                 _emit_ast=False,
-            ).collect()
+            ).collect(statement_params=statements_params_for_telemetry)
             self._session.create_dataframe(
                 [[query] for query in partitions], schema=["partition"]
             ).write.save_as_table(
