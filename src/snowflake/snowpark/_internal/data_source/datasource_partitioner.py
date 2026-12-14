@@ -307,7 +307,7 @@ class DataSourcePartitioner:
         if processed_lower_bound > processed_upper_bound:
             raise ValueError("lower_bound cannot be greater than upper_bound")
 
-        if processed_lower_bound == processed_upper_bound or num_partitions <= 1:
+        if processed_upper_bound - processed_lower_bound <= 1 or num_partitions <= 1:
             return [select_query]
 
         if (processed_upper_bound - processed_lower_bound) >= num_partitions or (

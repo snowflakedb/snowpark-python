@@ -1916,3 +1916,30 @@ def test_jdbc_partition_bound_literal_with_offset(url, expected):
         2024, 1, 1, tzinfo=datetime.timezone(datetime.timedelta(hours=5, minutes=30))
     )
     assert client._partition_bound_literal(value) == expected
+
+
+@pytest.mark.parametrize(
+    "datatype, lower_bound, upper_bound",
+    [
+        (IntegerType(), 0, 1),
+        (
+            TimestampType(TimestampTimeZone.NTZ),
+            "2024-01-01",
+            "2024-01-01 00:00:00.000001",
+        ),
+    ],
+)
+def test_partitioner_unit_range_returns_unfiltered_query(
+    datatype, lower_bound, upper_bound
+):
+    from snowflake.snowpark._internal.data_source import DataSourcePartitioner
+
+    assert DataSourcePartitioner.generate_partitions(
+        "SELECT * FROM T",
+        StructType([StructField("C", datatype)]),
+        column="C",
+        lower_bound=lower_bound,
+        upper_bound=upper_bound,
+        num_partitions=5,
+        allow_timestamp_column=True,
+    ) == ["SELECT * FROM T"]
