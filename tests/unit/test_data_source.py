@@ -1239,6 +1239,7 @@ def test_local_ingestion_raises_when_upload_fails_while_fetch_threads_wait():
         ("java.math.BigDecimal", 10, 2, DecimalType(10, 2)),
         ("java.math.BigDecimal", 50, 10, DecimalType(38, 10)),  # keeps the scale
         ("java.math.BigDecimal", 5, -2, DecimalType(38, 0)),  # NUMBER(5, -2)
+        ("java.math.BigDecimal", 2, 5, DecimalType(38, 5)),  # NUMBER(2, 5)
         ("java.math.BigDecimal", None, None, DecimalType(38, 0)),
         # integer types never gain a fraction, even without a reported precision
         ("java.lang.Long", 0, 0, DecimalType(38, 0)),

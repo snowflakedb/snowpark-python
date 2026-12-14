@@ -850,7 +850,8 @@ class JDBC:
             f"Snowpark does not support column {field_name} with precision"
             f" {precision} and scale {scale}. Precision 38 will be used."
         )
-        # Keep the fraction when only the precision is too large; a negative scale
+        # Keep the fraction when the precision is too large or below the scale
+        # (e.g. Oracle NUMBER(2, 5)); a negative scale
         # (e.g. Oracle NUMBER(5, -2)) means the value is an integer.
         if scale is not None and 0 <= scale <= 38:
             return DecimalType(38, scale)
