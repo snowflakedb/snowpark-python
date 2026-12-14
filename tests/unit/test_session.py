@@ -1,12 +1,14 @@
 #
 # Copyright (c) 2012-2025 Snowflake Computing Inc. All rights reserved.
 #
+import gc
 import importlib.abc
 import json
 import logging
 import os
 import sys
 import types
+import weakref
 from typing import Optional
 from unittest import mock
 from unittest.mock import MagicMock
@@ -603,6 +605,26 @@ def test_session_close_atexit():
             # _close_at_exit will be called when the interpreter is shutting down
             mocked_session._close_at_exit()
             m.assert_called_once()
+
+
+def test_closed_session_is_garbage_collected():
+    session = Session(
+        ServerConnection(
+            {"": ""},
+            mock.Mock(
+                spec=SnowflakeConnection,
+                _telemetry=mock.Mock(),
+                _session_parameters=mock.Mock(),
+                is_closed=mock.Mock(return_value=False),
+                expired=False,
+            ),
+        ),
+    )
+    session.close()
+    session_ref = weakref.ref(session)
+    del session
+    gc.collect()
+    assert session_ref() is None
 
 
 def test_connection():
