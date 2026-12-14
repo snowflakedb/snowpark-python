@@ -95,6 +95,13 @@ class SnowflakeFile(RawIOBase):
         from_result_api: bool = False,
     ) -> None:
         super().__init__()
+        # The underlying IO stream. Set it before anything can raise, because IOBase
+        # calls close() when the object is finalized, even if __init__ failed.
+        self._file_stream = None
+        if mode not in _READ_MODES + _WRITE_MODES:
+            raise ValueError(
+                f"Invalid mode '{mode}' for SnowflakeFile. Supported modes are 'r', 'rb', 'w' and 'wb'."
+            )
         # The URL/URI of the file to be opened by the SnowflakeFile object
         self._file_location: str = file_location
         # The mode of file stream
@@ -330,7 +337,8 @@ class SnowflakeFile(RawIOBase):
 
         Closes the underlying IO Stream of the SnowflakeFile.
         """
-        self._file_stream.close()
+        if self._file_stream is not None:
+            self._file_stream.close()
 
     def detach(self) -> None:
         """

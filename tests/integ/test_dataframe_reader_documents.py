@@ -2,7 +2,10 @@
 # Copyright (c) 2012-2025 Snowflake Computing Inc. All rights reserved.
 #
 
+import io
 import json
+import os
+import uuid
 
 import pytest
 
@@ -12,6 +15,7 @@ from snowflake.snowpark._internal.document_reader import (
 )
 from snowflake.snowpark._internal.document_reader_options import ExtractionSpec
 from snowflake.snowpark import Session
+from snowflake.snowpark.exceptions import SnowparkSQLException
 from snowflake.snowpark.functions import col, try_parse_json
 from snowflake.snowpark.types import (
     BooleanType,
@@ -20,7 +24,7 @@ from snowflake.snowpark.types import (
     StringType,
     VariantType,
 )
-from tests.utils import TestFiles, Utils
+from tests.utils import IS_NOT_ON_GITHUB, TestFiles, Utils
 
 # Tests that make the reader register server-side Python (the extraction procedure for
 # schema reads, or a stored procedure of their own) carry @pytest.mark.udf, so the
@@ -214,6 +218,94 @@ def test_images_are_extracted_with_a_schema_alongside_pdfs(session, image_stage)
     assert all(row["MAIN_SUBJECT"] for row in rows)
 
 
+# The S3 test resources live in the GitHub repo's Actions secrets and variables, as for
+# test_write_copy_into_location_storage_integration in test_dataframe.py.
+@pytest.fixture(scope="module", params=["s3", "S3"])
+def external_stage(request, session, resources_path):
+    """An external stage on the S3 test bucket holding invoice.pdf. The URL's scheme is
+    written lower- and upper-case: DESC STAGE returns it as written, while LIST names
+    the files with a lower-case scheme."""
+    if IS_NOT_ON_GITHUB and not os.getenv("SNOWPARK_PYTHON_API_TEST_BUCKET_PATH"):
+        pytest.skip("The S3 test resources are only available on GitHub")
+    if any(cloud in session.connection.host.split(".") for cloud in ["gcp", "azure"]):
+        pytest.skip("The S3 test resources are only available on AWS deployments")
+    integration = os.getenv("SNOWPARK_PYTHON_API_S3_STORAGE_INTEGRATION")
+    bucket_path = os.getenv("SNOWPARK_PYTHON_API_TEST_BUCKET_PATH")
+    assert integration and bucket_path, "AWS test resources are not available"
+    rest = bucket_path.partition("://")[2].rstrip("/")
+    url = f"{request.param}://{rest}/documents_ci_test/{uuid.uuid4().hex}/"
+    stage_name, source_name = Utils.random_stage_name(), Utils.random_stage_name()
+    session.sql(
+        f"CREATE OR REPLACE TEMP STAGE {stage_name} URL = '{url}' "
+        f"STORAGE_INTEGRATION = {integration}"
+    ).collect()
+    session.sql(f"CREATE OR REPLACE TEMP STAGE {source_name}").collect()
+    # PUT cannot write to an external stage, so the file is copied over from an
+    # internal one.
+    session.file.put(
+        TestFiles(resources_path).test_invoice_pdf,
+        f"@{source_name}",
+        auto_compress=False,
+    )
+    session.sql(f"COPY FILES INTO @{stage_name}/ FROM @{source_name}/").collect()
+    yield stage_name
+    session.sql(f"REMOVE @{stage_name}").collect()
+    Utils.drop_stage(session, stage_name)
+    Utils.drop_stage(session, source_name)
+
+
+def test_external_stage_is_parsed(session, external_stage):
+    rows = session.read.documents(f"@{external_stage}/").collect()
+
+    assert len(rows) == 1
+    assert rows[0]["_document_error"] is None and rows[0]["CONTENT"]
+
+
+@pytest.mark.udf
+def test_external_stage_is_extracted_with_a_schema(session, external_stage):
+    rows = (
+        session.read.option("schema", INVOICE_SCHEMA)
+        .documents(f"@{external_stage}/")
+        .collect()
+    )
+
+    assert len(rows) == 1
+    assert rows[0]["_document_error"] is None and rows[0]["INVOICE_NUMBER"]
+
+
+_EXTERNAL_STAGE_SWITCH = "PYTHON_SNOWPARK_DOCUMENTS_EXTERNAL_STAGES"
+
+
+def test_the_external_stage_switch_is_read_from_the_session_parameters(
+    db_parameters,
+):
+    params = {
+        **db_parameters,
+        "session_parameters": {
+            **(db_parameters.get("session_parameters") or {}),
+            _EXTERNAL_STAGE_SWITCH: False,
+        },
+    }
+    off = Session.builder.configs(params).create()
+    try:
+        assert off._documents_external_stages is False
+    finally:
+        off.close()
+
+
+@pytest.mark.parametrize("external_stage", ["s3"], indirect=True)
+def test_external_stage_switch_off_reads_as_before(session, external_stage):
+    # Off, the stage is not described, so its files are named as before external
+    # stages were supported: the stage name followed by the URL cut short, which is
+    # not found.
+    session._documents_external_stages = False
+    try:
+        with pytest.raises(SnowparkSQLException, match="was not found"):
+            session.read.documents(f"@{external_stage}/").collect()
+    finally:
+        session._documents_external_stages = True
+
+
 # ---------------------------------------------------------------------------
 # Extract: schema and/or prompt -> AI_COMPLETE on the FILE, unparsed
 # ---------------------------------------------------------------------------
@@ -367,6 +459,49 @@ def test_token_switch_off_returns_a_schema_read_without_tokens(
     assert row["INVOICE_NUMBER"]
     assert row["TOTAL_AMOUNT"]
     assert row["_document_error"] is None
+
+
+# PYTHON_SNOWPARK_DOCUMENTS_HEIC_CONVERSION -- an internal kill switch for the HEIC
+# conversion of schema reads, read from the session's parameters like the token switch.
+_HEIC_SWITCH = "PYTHON_SNOWPARK_DOCUMENTS_HEIC_CONVERSION"
+
+
+def test_the_heic_switch_is_read_from_the_session_parameters(db_parameters):
+    params = {
+        **db_parameters,
+        "session_parameters": {
+            **(db_parameters.get("session_parameters") or {}),
+            _HEIC_SWITCH: False,
+        },
+    }
+    off = Session.builder.configs(params).create()
+    try:
+        assert off._documents_heic_conversion is False
+    finally:
+        off.close()
+
+
+@pytest.mark.udf
+def test_heic_switch_off_rejects_heic_as_before(session):
+    # Off, a HEIC image is an unsupported file type again, refused before its bytes
+    # are read, so any bytes stand in for one.
+    stage_name = Utils.random_stage_name()
+    session.sql(f"CREATE OR REPLACE TEMP STAGE {stage_name}").collect()
+    session.file.put_stream(
+        io.BytesIO(b"not read"), f"@{stage_name}/photo.heic", auto_compress=False
+    )
+    session._documents_heic_conversion = False
+    try:
+        rows = (
+            session.read.option("schema", INVOICE_SCHEMA)
+            .documents(f"@{stage_name}/")
+            .collect()
+        )
+    finally:
+        session._documents_heic_conversion = True
+        Utils.drop_stage(session, stage_name)
+    assert len(rows) == 1
+    assert "file type .heic is not supported" in rows[0]["_document_error"]
 
 
 @pytest.mark.udf

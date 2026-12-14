@@ -10,7 +10,7 @@ import sys
 import uuid as uuid_lib
 from collections import defaultdict, deque
 from enum import Enum
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cached_property
 from typing import (
     TYPE_CHECKING,
@@ -144,6 +144,7 @@ from snowflake.snowpark._internal.utils import (
 from snowflake.snowpark.row import Row
 from snowflake.snowpark.types import StructType
 import snowflake.snowpark.context as context
+from snowflake.snowpark._internal.analyzer import analyzer_utils
 
 from collections.abc import Iterable
 
@@ -159,6 +160,60 @@ class SnowflakePlan(LogicalPlan):
             r"""(?s).*invalid identifier '([^']*)?'.*"""
         )
         __wrap_exception_regex_sub = re.compile(r"""^"|"$""")
+
+        @staticmethod
+        def _get_debug_context(top_plan, error, query):
+            """Build diagnostics without converting or mutating the exception."""
+            debug_context_arr = []
+
+            def add_debug_context(builder, *builder_args):
+                # Each diagnostic is independent: one failure must not hide the others.
+                try:
+                    if context := builder(*builder_args):
+                        debug_context_arr.append(context)
+                except Exception as trace_error:
+                    _logger.debug(
+                        "Error when getting the %s context: %s",
+                        getattr(builder, "__name__", "debug"),
+                        trace_error,
+                    )
+
+            if top_plan is not None:
+                if top_plan._async_trace_flags is None:
+                    trace_sql_errors = context._enable_trace_sql_errors_to_dataframe
+                    dataframe_trace = context._enable_dataframe_trace_on_error
+                else:
+                    trace_sql_errors, dataframe_trace = top_plan._async_trace_flags
+                message = error.msg
+                if (
+                    "SQL compilation error:" in message
+                    and "error line" in message
+                    and trace_sql_errors
+                ):
+                    add_debug_context(
+                        get_python_source_from_sql_error, top_plan, message, query
+                    )
+                elif (
+                    "SQL compilation error:" in message
+                    and trace_sql_errors
+                    and "does not exist or not authorized" not in message
+                    and "already exists" not in message
+                ):
+                    add_debug_context(
+                        get_line_less_error_context, top_plan, error, query
+                    )
+                if top_plan.df_trace_nodes and dataframe_trace:
+                    add_debug_context(
+                        get_df_transform_trace_message, top_plan.df_trace_nodes[-1]
+                    )
+                if "does not exist or not authorized" in message and trace_sql_errors:
+                    add_debug_context(get_missing_object_context, top_plan, message)
+                if "already exists" in message and trace_sql_errors:
+                    add_debug_context(get_existing_object_context, top_plan, message)
+
+            if debug_context_arr:
+                return "\n" + "\n".join(debug_context_arr)
+            return ""
 
         @staticmethod
         def wrap_exception(func):
@@ -177,81 +232,12 @@ class SnowflakePlan(LogicalPlan):
                     query = getattr(e, "query", None)
                     tb = sys.exc_info()[2]
                     assert e.msg is not None
-                    # extract top_plan and its most recent trace node from args
-                    top_plan, trace_node = None, None
-                    for arg in args:
-                        if isinstance(arg, SnowflakePlan):
-                            top_plan = arg
-                            break
-                    if top_plan is not None and top_plan.df_trace_nodes:
-                        trace_node = top_plan.df_trace_nodes[-1]
-                    debug_context_arr = []
-                    try:
-                        if top_plan is not None:
-                            trace_sql_errors = (
-                                context._enable_trace_sql_errors_to_dataframe
-                            )
-                            if (
-                                "SQL compilation error:" in e.msg
-                                and "error line" in e.msg
-                                and trace_sql_errors
-                            ):
-                                if error_source_context := get_python_source_from_sql_error(
-                                    top_plan, e.msg, query
-                                ):
-                                    debug_context_arr.append(error_source_context)
-                            elif (
-                                "SQL compilation error:" in e.msg
-                                and trace_sql_errors
-                                # these errors have their own context below
-                                and "does not exist or not authorized" not in e.msg
-                                and "already exists" not in e.msg
-                            ):
-                                try:
-                                    if line_less_error_context := get_line_less_error_context(
-                                        top_plan, e, query
-                                    ):
-                                        debug_context_arr.append(
-                                            line_less_error_context
-                                        )
-                                except Exception as trace_error:
-                                    _logger.debug(
-                                        f"Error when getting the line-less SQL error context: {trace_error}"
-                                    )
-                            if (
-                                trace_node is not None
-                                and context._enable_dataframe_trace_on_error
-                            ):
-                                if df_transform_trace := get_df_transform_trace_message(
-                                    trace_node
-                                ):
-                                    debug_context_arr.append(df_transform_trace)
-                            if (
-                                "does not exist or not authorized" in e.msg
-                                and trace_sql_errors
-                            ):
-                                if missing_object_context := get_missing_object_context(
-                                    top_plan, e.msg
-                                ):
-                                    debug_context_arr.append(missing_object_context)
-                            if ("already exists" in e.msg) and trace_sql_errors:
-                                if existing_object_context := get_existing_object_context(
-                                    top_plan, e.msg
-                                ):
-                                    debug_context_arr.append(existing_object_context)
-                    except Exception as trace_error:
-                        # If we encounter an error when getting the df_transform_debug_trace,
-                        # we will ignore the error and not add the debug trace to the error message.
-                        _logger.info(
-                            f"Error when getting the df_transform_debug_trace: {trace_error}"
-                        )
-                        pass
-
-                    if debug_context_arr:
-                        debug_header = "\n\n--- Additional Debug Information ---\n"
-                        debug_context = debug_header + "\n".join(debug_context_arr)
-                    else:
-                        debug_context = ""
+                    top_plan = next(
+                        (arg for arg in args if isinstance(arg, SnowflakePlan)), None
+                    )
+                    debug_context = SnowflakePlan.Decorator._get_debug_context(
+                        top_plan, e, query
+                    )
 
                     if "unexpected 'as'" in e.msg.lower():
                         ne = SnowparkClientExceptionMessages.SQL_PYTHON_REPORT_UNEXPECTED_ALIAS(
@@ -335,10 +321,10 @@ class SnowflakePlan(LogicalPlan):
                                             node.quoted_identifiers
                                         )
 
-                            # No context available to enhance error message
+                            # No column identifiers available to enhance error message
                             if not quoted_identifiers:
                                 ne = SnowparkClientExceptionMessages.SQL_EXCEPTION_FROM_PROGRAMMING_ERROR(
-                                    e
+                                    e, debug_context=debug_context
                                 )
                                 raise ne.with_traceback(tb) from None
 
@@ -518,6 +504,18 @@ class SnowflakePlan(LogicalPlan):
         self._last_execution_queries: Optional[
             Dict["PlanQueryType", List["Query"]]
         ] = None
+        # Only async diagnostic snapshots pin the flags at submission time.
+        self._async_trace_flags: Optional[Tuple[bool, bool]] = None
+
+    @property
+    def schema_query(self) -> Optional[str]:
+        return self._schema_query
+
+    @schema_query.setter
+    def schema_query(self, sql: Optional[str]) -> None:
+        self._schema_query = sql
+        # Replacing schema SQL (e.g. with metadata values) invalidates its coordinates.
+        self._schema_query_line_intervals: List[QueryLineInterval] = []
 
     @property
     def uuid(self) -> str:
@@ -779,9 +777,33 @@ class SnowflakePlan(LogicalPlan):
         )
         final_sql = remove_comments(last_query.sql, child_uuids)
         if self.schema_query:
+            schema_intervals = get_line_numbers(
+                self.schema_query, child_uuids, self.uuid
+            )
             self.schema_query = remove_comments(self.schema_query, child_uuids)
+            self._schema_query_line_intervals = schema_intervals
         last_query.sql = final_sql
         last_query.query_line_intervals = query_line_intervals
+
+    def _copy_query_line_intervals(self, copied: "SnowflakePlan") -> None:
+        if context._enable_trace_sql_errors_to_dataframe:
+            # The SQL has already had its UUID comments removed. The constructor
+            # cannot recover its child intervals; rebind the retained owners instead.
+            owners = {self.uuid: copied.uuid}
+            owners.update(
+                (child.uuid, copied_child.uuid)
+                for child, copied_child in zip(
+                    self.children_plan_nodes, copied.children_plan_nodes
+                )
+            )
+            copied.queries[-1].query_line_intervals = [
+                replace(interval, uuid=owners.get(interval.uuid, interval.uuid))
+                for interval in self.queries[-1].query_line_intervals
+            ]
+            copied._schema_query_line_intervals = [
+                replace(interval, uuid=owners.get(interval.uuid, interval.uuid))
+                for interval in self._schema_query_line_intervals
+            ]
 
     def __copy__(self) -> "SnowflakePlan":
         if self.session._cte_optimization_enabled:
@@ -799,7 +821,11 @@ class SnowflakePlan(LogicalPlan):
             )
         else:
             plan = SnowflakePlan(
-                self.queries.copy() if self.queries else [],
+                # The new plan sets the line intervals of its last query: copy the
+                # queries, so that the line intervals of this plan are kept.
+                [copy.copy(q) for q in (self.queries or [])]
+                if context._enable_trace_sql_errors_to_dataframe
+                else (self.queries.copy() if self.queries else []),
                 self.schema_query,
                 self.post_actions.copy() if self.post_actions else None,
                 copy.copy(self.expr_to_alias) if self.expr_to_alias else None,
@@ -810,6 +836,7 @@ class SnowflakePlan(LogicalPlan):
                 session=self.session,
                 referenced_ctes=self.referenced_ctes,
             )
+        self._copy_query_line_intervals(plan)
         plan.df_ast_ids = self.df_ast_ids
         plan.df_trace_nodes = self.df_trace_nodes
         plan._df_trace_call_id = self._df_trace_call_id
@@ -848,6 +875,7 @@ class SnowflakePlan(LogicalPlan):
             session=self.session,
             referenced_ctes=self.referenced_ctes,
         )
+        self._copy_query_line_intervals(copied_plan)
         copied_plan._is_valid_for_replacement = True
         if copied_source_plan:
             copied_source_plan._is_valid_for_replacement = True
@@ -1438,6 +1466,19 @@ class SnowflakePlanBuilder:
                     iceberg_config=iceberg_config,
                     use_scoped_temp_objects=use_scoped_temp_objects,
                     is_generated=is_generated,
+                    # Large query breakdown splits a plan into partitions: mark the
+                    # child, so that a SQL error in a partition maps to its operations.
+                    # The child plan is a copy, so it is marked with the uuid of the
+                    # node the line intervals are looked up in. Only mark in
+                    # multiline mode: single-line markers add newline bytes.
+                    child_uuid=(
+                        source_plan.children[0].uuid
+                        if creation_source == TableCreationSource.LARGE_QUERY_BREAKDOWN
+                        and source_plan is not None
+                        and analyzer_utils.NEW_LINE == "\n"
+                        and context._enable_trace_sql_errors_to_dataframe
+                        else None
+                    ),
                 ),
                 child,
                 source_plan,
@@ -2527,11 +2568,15 @@ class CteSegment:
     """A part of a query compiled with CTE optimization: the definition of a CTE or the main
     query after the ``WITH`` clause. ``start`` and ``end`` are character offsets in the compiled
     sql; ``plan`` is the plan that generated the part, and its last query has the line intervals
-    of the part."""
+    of the part. ``cached_only`` is set for the queries of a plan split by
+    large query breakdown, whose schemaless compiler nodes must not be resolved during
+    diagnostics: only their cached SQL is read. It is not set for a WITH query of an
+    unsplit plan."""
 
     start: int
     end: int
     plan: "SnowflakePlan"
+    cached_only: bool = False
 
 
 class Query:
@@ -2565,7 +2610,8 @@ class Query:
         self.is_ddl_on_temp_object = is_ddl_on_temp_object
         self.params = params or []
         self.query_line_intervals = query_line_intervals or []
-        # Set when tracing sql errors is enabled and CTE optimization added a WITH clause.
+        # Set when tracing sql errors is enabled and CTE optimization added a WITH clause,
+        # or large query breakdown split the plan into several queries.
         self.cte_segments = cte_segments
 
     def __repr__(self) -> str:
@@ -2614,4 +2660,9 @@ class BatchInsertQuery(Query):
             rows=self.rows,
         )
         copied_query.query_id_place_holder = self.query_id_place_holder
+        copied_query.is_ddl_on_temp_object = self.is_ddl_on_temp_object
+        copied_query.temp_obj_name_placeholder = self.temp_obj_name_placeholder
+        copied_query.params = self.params
+        copied_query.query_line_intervals = self.query_line_intervals
+        copied_query.cte_segments = self.cte_segments
         return copied_query

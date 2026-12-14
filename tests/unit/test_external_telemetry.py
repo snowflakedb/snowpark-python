@@ -25,6 +25,7 @@ def test_import_or_missing_opentelemetry_imports_resources(monkeypatch):
 
     sdk = types.ModuleType("opentelemetry.sdk")
     sdk_logs = types.ModuleType("opentelemetry.sdk._logs")
+    sdk_logs_export = types.ModuleType("opentelemetry.sdk._logs.export")
     sdk_resources = types.ModuleType("opentelemetry.sdk.resources")
 
     class Resource:
@@ -53,6 +54,7 @@ def test_import_or_missing_opentelemetry_imports_resources(monkeypatch):
         "opentelemetry": opentelemetry,
         "opentelemetry.sdk": sdk,
         "opentelemetry.sdk._logs": sdk_logs,
+        "opentelemetry.sdk._logs.export": sdk_logs_export,
         "opentelemetry.sdk.resources": sdk_resources,
         "opentelemetry.exporter": exporter,
         "opentelemetry.exporter.otlp": exporter_otlp,
@@ -269,3 +271,144 @@ def test_enable_event_table_telemetry_collection_skips_without_requests(
         "Opentelemetry dependencies are missing, no telemetry export into event table: db.sc.tb"
         in caplog.text
     )
+
+
+def _fake_import_module(registry):
+    def fake_import_module(name):
+        if name not in registry:
+            raise ImportError(name)
+        return registry[name]
+
+    return fake_import_module
+
+
+_LOGS_MODULE_NAMES = [
+    ("opentelemetry.logs", "opentelemetry._logs"),
+    ("opentelemetry.sdk.logs", "opentelemetry.sdk._logs"),
+    ("opentelemetry.sdk.logs.export", "opentelemetry.sdk._logs.export"),
+    (
+        "opentelemetry.exporter.otlp.proto.http.log_exporter",
+        "opentelemetry.exporter.otlp.proto.http._log_exporter",
+    ),
+]
+
+
+def test_import_logs_modules_prefers_new_modules(monkeypatch):
+    # opentelemetry >= 1.46.0 has both names; the old ones are deprecated aliases that warn
+    # on import, so they must not be imported.
+    registry = {}
+    for new_name, old_name in _LOGS_MODULE_NAMES:
+        registry[new_name] = types.ModuleType(new_name)
+        registry[old_name] = types.ModuleType(old_name)
+    imported = []
+
+    def fake_import_module(name):
+        imported.append(name)
+        return registry[name]
+
+    monkeypatch.setattr(ett.importlib, "import_module", fake_import_module)
+
+    assert ett._import_logs_modules() == tuple(
+        registry[new_name] for new_name, _ in _LOGS_MODULE_NAMES
+    )
+    assert imported == [new_name for new_name, _ in _LOGS_MODULE_NAMES]
+
+
+def test_import_logs_modules_falls_back_to_deprecated_modules(monkeypatch):
+    # opentelemetry < 1.46.0 only has the old names.
+    registry = {
+        old_name: types.ModuleType(old_name) for _, old_name in _LOGS_MODULE_NAMES
+    }
+    monkeypatch.setattr(ett.importlib, "import_module", _fake_import_module(registry))
+
+    assert ett._import_logs_modules() == tuple(
+        registry[old_name] for _, old_name in _LOGS_MODULE_NAMES
+    )
+
+
+def test_import_logging_handler_prefers_sdk_handler(monkeypatch):
+    # opentelemetry-sdk < 1.46.0 has a LoggingHandler, which keeps being used.
+    class SdkHandler(logging.Handler):
+        pass
+
+    sdk_logs = types.ModuleType("opentelemetry.sdk._logs")
+    sdk_logs.LoggingHandler = SdkHandler
+    monkeypatch.setattr(ett.importlib, "import_module", _fake_import_module({}))
+
+    assert ett._import_logging_handler(sdk_logs) is SdkHandler
+
+
+def test_import_logging_handler_uses_snowpark_handler_without_sdk_handler(
+    monkeypatch,
+):
+    # opentelemetry-sdk >= 1.46.0 has no LoggingHandler.
+    class SnowparkHandler(logging.Handler):
+        pass
+
+    handler_module = types.ModuleType(
+        "snowflake.snowpark._internal.otel_logging_handler"
+    )
+    handler_module.LoggingHandler = SnowparkHandler
+    monkeypatch.setattr(
+        ett.importlib,
+        "import_module",
+        _fake_import_module(
+            {"snowflake.snowpark._internal.otel_logging_handler": handler_module}
+        ),
+    )
+    sdk_logs = types.ModuleType("opentelemetry.sdk.logs")
+
+    assert ett._import_logging_handler(sdk_logs) is SnowparkHandler
+
+    # The Snowpark handler needs the opentelemetry.logs API of opentelemetry >= 1.46.0.
+    monkeypatch.setattr(ett.importlib, "import_module", _fake_import_module({}))
+    assert ett._import_logging_handler(sdk_logs) is None
+
+
+def test_enable_event_table_telemetry_collection_skips_logs_without_handler(
+    monkeypatch, caplog
+):
+    monkeypatch.setattr(ett, "installed_requests", True)
+    monkeypatch.setattr(ett, "installed_opentelemetry", True)
+    monkeypatch.setattr(ett, "LoggingHandler", None)
+    response = MagicMock(status_code=200, text="endpoint")
+    monkeypatch.setattr(
+        ett, "requests", MagicMock(get=MagicMock(return_value=response))
+    )
+    monkeypatch.setattr(ett, "opentelemetry", MagicMock())
+
+    telemetry = ett.EventTableTelemetry(session=MagicMock())
+    monkeypatch.setattr(telemetry, "_get_external_telemetry_auth_token", lambda: {})
+    init_log_level = MagicMock()
+    init_trace_level = MagicMock()
+    monkeypatch.setattr(telemetry, "_init_log_level", init_log_level)
+    monkeypatch.setattr(telemetry, "_init_trace_level", init_trace_level)
+
+    with caplog.at_level(logging.WARNING, logger=ett._logger.name):
+        telemetry.enable_event_table_telemetry_collection(
+            "db.sc.tb", logging.INFO, True
+        )
+
+    assert "the installed opentelemetry version is not supported" in caplog.text
+    init_log_level.assert_not_called()
+    # Traces are still collected.
+    init_trace_level.assert_called_once()
+
+
+def test_proxy_log_provider_get_logger_accepts_base_class_parameter_names():
+    # The global logger provider of opentelemetry-api passes the arguments after the name by
+    # keyword, using the base class's parameter names.
+    real_provider = MagicMock()
+    provider = ett.ProxyLogProvider(real_provider)
+
+    provider.get_logger("name", version="1.0", schema_url="url", attributes={"k": 1})
+    provider.get_logger("name", "1.0", "url", {"k": 1})
+
+    expected = (
+        ("name",),
+        {"version": "1.0", "schema_url": "url", "attributes": {"k": 1}},
+    )
+    assert [tuple(c) for c in real_provider.get_logger.call_args_list] == [
+        expected,
+        expected,
+    ]

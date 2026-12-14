@@ -169,9 +169,7 @@ def test_cache_result(session, trace_settings):
     df = fail(base(session))
     with pytest.raises(SnowparkSQLException) as ex:
         df.cache_result()
-    mapped = [BASE, FAIL]
-    if not trace_settings.simplifier:
-        mapped = [FAIL]
+    mapped = [FAIL]
     assert_debug_output(ex, trace=[FAIL, BASE], mapped=mapped)
 
 
@@ -179,9 +177,7 @@ def test_print_schema(session, trace_settings):
     df = fail(base(session))
     with pytest.raises(SnowparkSQLException) as ex:
         df.print_schema()
-    mapped = [BASE, FAIL]
-    if not trace_settings.simplifier:
-        mapped = [FAIL]
+    mapped = [FAIL]
     assert_debug_output(ex, trace=[FAIL, BASE], mapped=mapped)
 
 
@@ -234,9 +230,7 @@ def test_write_save_as_table(session, trace_settings):
     df = fail(base(session))
     with pytest.raises(SnowparkSQLException) as ex:
         df.write.mode("overwrite").save_as_table(random_name("DF_TRACE_T"))
-    mapped = [BASE, FAIL]
-    if not trace_settings.simplifier:
-        mapped = [FAIL]
+    mapped = [FAIL]
     assert_debug_output(ex, trace=[FAIL, BASE], mapped=mapped)
 
 
@@ -341,9 +335,7 @@ def test_write_insert_into(session, trace_settings, df_trace_table):
     df = fail(base(session))
     with pytest.raises(SnowparkSQLException) as ex:
         df.write.insert_into(df_trace_table)
-    mapped = [BASE, FAIL]
-    if not trace_settings.simplifier:
-        mapped = [FAIL]
+    mapped = [FAIL]
     assert_debug_output(ex, trace=[FAIL, BASE], mapped=mapped)
 
 

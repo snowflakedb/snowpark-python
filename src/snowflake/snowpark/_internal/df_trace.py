@@ -168,6 +168,7 @@ class ObjectCreation:
     kind: str  # "table", "view" or "sql"
     name_or_query: str
     src: Optional[SrcPosition]
+    trace_call_id: Optional[int] = None
 
 
 class ObjectCreationRegistry:
@@ -178,11 +179,17 @@ class ObjectCreationRegistry:
         self._items: List[ObjectCreation] = []
         self._lock = threading.Lock()
 
-    def add(self, kind: str, name_or_query: str, src: Optional[SrcPosition]) -> None:
+    def add(
+        self,
+        kind: str,
+        name_or_query: str,
+        src: Optional[SrcPosition],
+        trace_call_id: Optional[int] = None,
+    ) -> None:
         with self._lock:
             if len(self._items) >= self._max_size:
                 del self._items[0]
-            self._items.append(ObjectCreation(kind, name_or_query, src))
+            self._items.append(ObjectCreation(kind, name_or_query, src, trace_call_id))
 
     def items(self) -> List[ObjectCreation]:
         with self._lock:
@@ -199,12 +206,13 @@ def record_object_creation(session, kind: str, name_or_query) -> None:
     try:
         value = name_or_query
         if kind != "sql" and not isinstance(value, str):
-            # The 'already exists' context compares the last part of a structured name.
-            try:
-                value = list(value)[-1]
-            except Exception:  # pragma: no cover
-                value = str(value)
-        registry.add(kind, value, capture_user_src_position())
+            # Preserve qualifiers without consuming a caller's one-shot iterator.
+            if not isinstance(value, (list, tuple)):
+                return
+            value = ".".join(value)
+        registry.add(
+            kind, value, capture_user_src_position(), current_trace_call(session)
+        )
     except Exception:
         # The trace is only debug information: never fail the user's call because of it.
         _logger.debug("Failed to record the object creation", exc_info=True)

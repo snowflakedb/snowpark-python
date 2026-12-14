@@ -421,13 +421,15 @@ class Table(DataFrame):
                 }
             )
 
-        return Table(
+        result = Table(
             self.table_name,
             session=self._session,
             is_temp_table_for_cleanup=self._is_temp_table_for_cleanup,
             _emit_ast=False,
             **kwargs,
         )
+        self._copy_reference_trace(result)
+        return result
 
     def __copy__(self) -> "Table":
         kwargs = {}
@@ -441,13 +443,29 @@ class Table(DataFrame):
                 }
             )
 
-        return Table(
+        result = Table(
             self.table_name,
             session=self._session,
             is_temp_table_for_cleanup=self._is_temp_table_for_cleanup,
             _emit_ast=self._session.ast_enabled,
             **kwargs,
         )
+        self._copy_reference_trace(result)
+        return result
+
+    def _copy_reference_trace(self, result: "Table") -> None:
+        # Table copies rebuild their leaf, unlike DataFrame copies. Preserve the
+        # original reference on that fresh leaf, not on any shared input plan.
+        if self._trace_node is None:
+            return
+        source = self._plan.source_plan
+        target = result._plan.source_plan
+        if self._select_statement is not None:
+            source = self._select_statement.from_.entity
+        if result._select_statement is not None:
+            target = result._select_statement.from_.entity
+        if isinstance(source, SnowflakeTable) and isinstance(target, SnowflakeTable):
+            target._df_trace_reference = source._df_trace_reference or self._trace_node
 
     def __enter__(self):
         return self
