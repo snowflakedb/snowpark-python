@@ -498,6 +498,8 @@ class JDBC:
         self.table_or_query = (
             strip_query_terminator(table_or_query) if is_query else table_or_query
         )
+        if is_query and not self.table_or_query:
+            raise ValueError("query must not be empty")
 
         self.external_access_integration = external_access_integration
         self.imports = imports
