@@ -2,6 +2,7 @@
 # Copyright (c) 2012-2025 Snowflake Computing Inc. All rights reserved.
 #
 
+import importlib
 import io
 import logging
 import os
@@ -10,8 +11,10 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from snowflake.connector.errors import ProgrammingError
 from snowflake.snowpark import Session
 from snowflake.snowpark._internal.analyzer.snowflake_plan import Query, SnowflakePlan
+from snowflake.snowpark._internal.server_connection import ER_NO_PYARROW
 from snowflake.snowpark._internal.utils import IS_V5_DRIVER
 
 if IS_V5_DRIVER:
@@ -140,6 +143,29 @@ def test_run_query_exceptions(mock_server_connection, caplog):
             SnowparkFetchDataException, match="Failed to fetch a pandas Dataframe"
         ):
             mock_server_connection.run_query("fake query", to_pandas=True)
+
+
+@pytest.mark.parametrize(
+    "missing_packages, expected_message",
+    [
+        ({"pyarrow"}, "Required packages are not installed: pyarrow\\."),
+        (set(), "Optional dependency: 'pandas' is not installed"),
+    ],
+)
+def test_fetch_pandas_missing_dependency_error_names_missing_packages(
+    mock_server_connection, missing_packages, expected_message
+):
+    find_spec = importlib.util.find_spec
+    cursor = MagicMock(_query_result_format="arrow")
+    cursor.fetch_pandas_all.side_effect = ProgrammingError(
+        msg="Optional dependency: 'pandas' is not installed", errno=ER_NO_PYARROW
+    )
+    with mock.patch(
+        "importlib.util.find_spec",
+        side_effect=lambda name: None if name in missing_packages else find_spec(name),
+    ):
+        with pytest.raises(SnowparkFetchDataException, match=expected_message):
+            mock_server_connection._to_data_or_iter(cursor, to_pandas=True)
 
 
 def test_get_result_set_exception(mock_server_connection):
