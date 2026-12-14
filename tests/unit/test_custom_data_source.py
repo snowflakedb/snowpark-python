@@ -181,7 +181,9 @@ def test_input_partition():
     assert InputPartition(1) == InputPartition(1)
     assert InputPartition(1) != InputPartition(2)
     assert repr(InputPartition(1)) == "InputPartition(value=1)"
-    assert SimpleReader().partitions() == [InputPartition(None)]
+    # like in PySpark, the base class doesn't implement partitions()
+    with pytest.raises(NotImplementedError):
+        SimpleReader().partitions()
 
 
 def test_data_source_defaults():
@@ -592,32 +594,41 @@ def test_custom_partition_reader_invalid_items_are_not_retried(item, match):
 
 
 class _FlakyReader(DataSourceReader):
-    def __init__(self, error, fail_times, fail_after_output) -> None:
+    def __init__(self, error, fail_times, fail_after_output, counter_path) -> None:
         self.error = error
         self.fail_times = fail_times
         self.fail_after_output = fail_after_output
-        self.calls = 0
+        # every attempt gets a fresh copy of the reader, so the calls are counted in a file
+        self.counter_path = counter_path
 
     def read(self, partition):
-        self.calls += 1
+        with open(self.counter_path, "a") as f:
+            f.write("x")
+        with open(self.counter_path) as f:
+            calls = len(f.read())
         if self.fail_after_output:
             # a full batch is output before the failure
             yield (1, "a")
             yield (3, "c")
-        if self.calls <= self.fail_times:
+        if calls <= self.fail_times:
             raise self.error
         yield (2, "b")
 
 
 @requires_pyarrow
 @pytest.mark.parametrize("error", [TypeError("bad"), ValueError("bad"), KeyError("k")])
-def test_custom_partition_reader_user_errors_before_output_are_retried(error):
+def test_custom_partition_reader_user_errors_before_output_are_retried(error, tmp_path):
     from snowflake.snowpark._internal.data_source.utils import (
         _task_fetch_data_from_source_with_retry,
     )
 
+    counter = tmp_path / "calls"
+
     def run(fail_times, fail_after_output=False):
-        reader = _partition_reader(_FlakyReader(error, fail_times, fail_after_output))
+        counter.write_text("")
+        reader = _partition_reader(
+            _FlakyReader(error, fail_times, fail_after_output, str(counter))
+        )
         results = queue.Queue()
         _task_fetch_data_from_source_with_retry(
             reader, (0, cloudpickle.dumps(None)), 0, results
@@ -626,7 +637,7 @@ def test_custom_partition_reader_user_errors_before_output_are_retried(error):
 
     # a failure before any output is retried, and all the rows are loaded
     reader, results = run(fail_times=1)
-    assert reader._reader.calls == 2
+    assert len(counter.read_text()) == 2
     assert results.qsize() == 2  # a parquet file and the completion signal
     # failing every attempt raises after 3 attempts
     with pytest.raises(SnowparkDataframeReaderException, match="3 attempts") as info:
@@ -639,9 +650,7 @@ def test_custom_partition_reader_user_errors_before_output_are_retried(error):
 
 def test_custom_partition_reader_pickle():
     reader = _partition_reader(_BatchReader([(1, "a")]))
-    reader._reader = threading.Lock()  # an unpicklable cached reader
     restored = pickle.loads(pickle.dumps(reader))
-    assert restored._reader is None
     assert restored.batch_size == 2
 
 
@@ -1392,7 +1401,7 @@ def test_arrow_map_in_fixed_size_list_is_staged_as_object():
         assert table.column(0).to_pylist() == ['[{"a": 1}]']
 
 
-def test_default_partition_is_input_partition_none():
+def test_default_partition_is_none():
     class NoPartitions:
         def __init__(self) -> None:
             self.calls = []
@@ -1405,11 +1414,27 @@ def test_default_partition_is_input_partition_none():
         def partitions(self):
             raise NotImplementedError
 
-    for reader in (NoPartitions(), NotImplementedPartitions()):
+    class EmptyPartitions(NoPartitions):
+        def partitions(self):
+            return []
+
+    class NotImplementedInGenerator(NoPartitions):
+        def partitions(self):
+            yield InputPartition(1)
+            raise NotImplementedError
+
+    for reader in (
+        NoPartitions(),
+        NotImplementedPartitions(),
+        EmptyPartitions(),
+        NotImplementedInGenerator(),
+    ):
         partitions = _get_partitions(reader)
-        assert partitions == [InputPartition(None)]
+        assert partitions == [None]
         reader.read(partitions[0])
-        assert reader.calls == [InputPartition(None)]
+        assert reader.calls == [None]
+    # the base class of readers has the same default
+    assert _get_partitions(_BatchReader([])) == [None]
 
 
 @requires_pyarrow
@@ -1550,7 +1575,13 @@ def test_json_dumps_keeps_decimals_exact():
         conversion._json_dumps([decimal.Decimal("9007199254740993"), 1])
         == "[9007199254740993, 1]"
     )
-    assert conversion._json_dumps(decimal.Decimal("1E+2")) == "1E+2"
+    # written without an exponent, which Snowflake may read as a float
+    assert conversion._json_dumps(decimal.Decimal("1E+2")) == "100"
+    assert conversion._json_dumps(decimal.Decimal("1.2345E-7")) == "0.00000012345"
+    assert conversion._json_dumps(decimal.Decimal("0E-10")) == "0.0000000000"
+    assert conversion._json_dumps(decimal.Decimal("1E+101")) == "1E+101"
+    assert conversion._json_dumps(decimal.Decimal("1E-101")) == "1E-101"
+    assert len(conversion._json_dumps(decimal.Decimal("1E+999999999"))) < 20
     assert conversion._json_dumps(decimal.Decimal("-0.50")) == "-0.50"
     value = {
         "d": decimal.Decimal("1.10"),
@@ -1694,3 +1725,236 @@ def test_parquet_buffer_state_is_reset_for_each_partition():
         assert not reader._produced_buffer
         with pytest.raises(OSError):
             reader.data_to_parquet_bytesio(table)
+
+
+def test_numpy_and_pandas_values_in_semi_structured_values():
+    np = pytest.importorskip("numpy")
+    pd = pytest.importorskip("pandas")
+    dumps = conversion._json_dumps
+    assert dumps(np.datetime64("2024-01-02")) == '"2024-01-02"'
+    assert dumps(np.datetime64("2024-01-02T03:04:05")) == '"2024-01-02T03:04:05"'
+    assert dumps([np.datetime64("2024-01-02T03:04:05.123", "ms")]) == (
+        '["2024-01-02T03:04:05.123000"]'
+    )
+    assert dumps(np.datetime64("2024-01-02T03:04:05.123456789")) == (
+        '"2024-01-02T03:04:05.123456789"'
+    )
+    assert dumps({"a": np.datetime64("NaT")}) == '{"a": null}'
+    assert dumps(np.datetime64("NaT")) is None
+    for value in (np.timedelta64(5, "ns"), [np.timedelta64(1, "D")]):
+        with pytest.raises(ValueError, match="time delta"):
+            dumps(value)
+    assert dumps({"a": pd.NaT, "b": [pd.NaT]}) == '{"a": null, "b": [null]}'
+    assert dumps(np.array([1, 2])) == "[1, 2]"
+    assert dumps(np.array([[1.5], [2.5]])) == "[[1.5], [2.5]]"
+
+
+@requires_pyarrow
+def test_semi_structured_rows_are_type_checked():
+    np = pytest.importorskip("numpy")
+    import array
+
+    def staged(datatype, value):
+        matcher = FieldMatcher(StructType([StructField("A", datatype)]))
+        return (
+            conversion.rows_to_arrow_table([(value,)], matcher, 0).column(0)[0].as_py()
+        )
+
+    struct = StructType(
+        [StructField("X", LongType()), StructField('"y"', StringType())]
+    )
+    for value in (
+        [1, 2],
+        (1, 2),
+        array.array("i", [1, 2]),
+        np.array([1, 2]),
+        Row(1, 2),
+    ):
+        assert staged(ArrayType(), value) == "[1, 2]"
+    assert staged(MapType(StringType(), LongType()), {"a": 1}) == '{"a": 1}'
+    assert staged(struct, {"X": 1, "y": "a"}) == '{"X": 1, "y": "a"}'
+    assert staged(struct, Row(X=1, y="a")) == '{"X": 1, "y": "a"}'
+    # a sequence is converted to an object keyed by the field names
+    for value in ((1, "a"), [1, "a"], Row(1, "a")):
+        assert staged(struct, value) == '{"X": 1, "y": "a"}'
+    for value in (1, "x", {"a": 1}.items(), {1, 2}, Row(a=1)):
+        with pytest.raises(SnowparkDataframeReaderException, match="column A"):
+            staged(ArrayType(), value)
+    for value in (1, [1], "x", Row(1, 2)):
+        with pytest.raises(SnowparkDataframeReaderException, match="column A"):
+            staged(MapType(StringType(), LongType()), value)
+    for value in (1, "x", (1,), [1, 2, 3], Row(1, 2, 3), {1, 2}):
+        with pytest.raises(SnowparkDataframeReaderException, match="column A"):
+            staged(struct, value)
+    # variants accept anything, and nulls are always accepted
+    assert staged(VariantType(), 5) == "5"
+    assert staged(ArrayType(), None) is None
+
+
+def test_validate_schema_rejects_duplicates_bad_decimals_and_nested_types():
+    validate_schema(
+        StructType(
+            [
+                StructField("A", DecimalType(38, 38)),
+                StructField("B", ArrayType()),
+                StructField("C", MapType(StringType(), ArrayType(LongType()))),
+                StructField("D", StructType([StructField("X", DateType())])),
+            ]
+        )
+    )
+    for fields in (
+        [StructField("a", LongType()), StructField('"A"', LongType())],
+        [StructField("a", LongType()), StructField("A", LongType())],
+    ):
+        with pytest.raises(ValueError, match="more than one column named A"):
+            validate_schema(StructType(fields))
+    # quoted names with different cases are different columns
+    validate_schema(
+        StructType([StructField('"a"', LongType()), StructField('"A"', LongType())])
+    )
+    for precision, scale in ((0, 0), (39, 0), (10, 11), (10, -1)):
+        with pytest.raises(ValueError, match="Column C .*precision"):
+            validate_schema(
+                StructType([StructField("C", DecimalType(precision, scale))])
+            )
+    for datatype in (
+        ArrayType(GeographyType()),
+        MapType(GeographyType(), StringType()),
+        MapType(StringType(), GeographyType()),
+        StructType([StructField("X", ArrayType(DecFloatType()))]),
+        ArrayType(ArrayType(GeographyType())),
+    ):
+        with pytest.raises(NotImplementedError, match="of column C .*don't support"):
+            validate_schema(StructType([StructField("C", datatype)]))
+    with pytest.raises(ValueError, match="precision"):
+        validate_schema(StructType([StructField("C", ArrayType(DecimalType(40, 0)))]))
+
+
+@pytest.mark.parametrize(
+    "result",
+    [None, "ab", b"ab", {"a": InputPartition(1)}, 5, [1], [InputPartition(1), None]],
+)
+def test_partitions_must_be_input_partitions(result):
+    class Reader:
+        def partitions(self):
+            return result
+
+        def read(self, partition):
+            return iter(())
+
+    with pytest.raises(TypeError, match="must return a list of InputPartition"):
+        _get_partitions(Reader())
+
+
+def test_partitions_accepts_tuples_and_generators():
+    class Reader:
+        def __init__(self, make) -> None:
+            self.make = make
+
+        def partitions(self):
+            return self.make()
+
+    first, second = InputPartition(1), InputPartition(2)
+    assert _get_partitions(Reader(lambda: (first, second))) == [first, second]
+    assert _get_partitions(Reader(lambda: (p for p in [first]))) == [first]
+
+
+def test_to_float_rejects_values_beyond_the_float_range():
+    for value in (decimal.Decimal("1e999"), decimal.Decimal("-1e999")):
+        with pytest.raises(ValueError, match="out of range"):
+            conversion._to_float(value)
+    with pytest.raises(OverflowError):
+        conversion._to_float(10**400)
+    assert conversion._to_float(decimal.Decimal("1e300")) == 1e300
+    assert conversion._to_float(float("inf")) == float("inf")
+    assert conversion._to_float(decimal.Decimal("Infinity")) == float("inf")
+
+
+class _StatefulReader(DataSourceReader):
+    def __init__(self) -> None:
+        self.seen = 0
+
+    def read(self, partition):
+        self.seen += 1
+        yield (self.seen, "a")
+
+
+@requires_pyarrow
+def test_each_partition_gets_a_fresh_reader():
+    reader = _partition_reader(_StatefulReader())
+    for partition_idx in range(3):
+        tables = list(reader.read((partition_idx, cloudpickle.dumps(None))))
+        assert tables[0].column("ID").to_pylist() == [1]
+
+
+@requires_pyarrow
+@pytest.mark.parametrize("result", [None, 5, object()])
+def test_read_must_return_an_iterable(result):
+    from snowflake.snowpark._internal.data_source.utils import (
+        _task_fetch_data_from_source_with_retry,
+    )
+
+    class Reader(DataSourceReader):
+        def read(self, partition):
+            return result
+
+    class Counting(Reader):
+        calls = 0
+
+    reader = _partition_reader(Reader())
+    with pytest.raises(
+        SnowparkDataframeReaderException,
+        match="read\\(\\) must return an iterator.*partition 3",
+    ) as info:
+        _task_fetch_data_from_source_with_retry(
+            reader, (3, cloudpickle.dumps(None)), 3, queue.Queue()
+        )
+    assert "attempts" not in str(info.value)
+
+
+@requires_pyarrow
+def test_read_may_return_a_list():
+    class Reader(DataSourceReader):
+        def read(self, partition):
+            return [(1, "a"), (2, "b")]
+
+    reader = _partition_reader(Reader())
+    tables = list(reader.read((0, cloudpickle.dumps(None))))
+    assert [r["ID"] for t in tables for r in t.to_pylist()] == [1, 2]
+
+
+@requires_pyarrow
+def test_reader_stops_for_every_item_when_the_stop_event_is_set():
+    from snowflake.snowpark._internal.data_source.utils import (
+        _task_fetch_data_from_source,
+    )
+
+    stop_event = threading.Event()
+    consumed = []
+
+    class Reader(DataSourceReader):
+        def read(self, partition):
+            for i in range(1000):
+                consumed.append(i)
+                if i == 3:
+                    stop_event.set()
+                yield (i, "a")
+
+    reader = CustomPartitionReader(b"", SCHEMA, 100000)
+    results = queue.Queue()
+    # the unpickled reader would be a copy of the stop event, so the reader is not pickled
+    with mock.patch(
+        "snowflake.snowpark._internal.data_source.custom.ingestion.cloudpickle.loads",
+        side_effect=[Reader(), None],
+    ):
+        _task_fetch_data_from_source(reader, (0, b""), 0, results, stop_event)
+    # the read stopped quietly after the item that set the event, instead of at the end of the batch
+    assert consumed == [0, 1, 2, 3]
+    assert all(item[1] is None for item in list(results.queue))  # no Parquet data
+    # the stop event is optional
+    reader = CustomPartitionReader(
+        cloudpickle.dumps(_BatchReader([(1, "a")])), SCHEMA, 2
+    )
+    results = queue.Queue()
+    _task_fetch_data_from_source(reader, (0, cloudpickle.dumps(None)), 0, results)
+    assert results.qsize() == 2

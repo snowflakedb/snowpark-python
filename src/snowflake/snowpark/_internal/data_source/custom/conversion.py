@@ -6,7 +6,9 @@ format staged for ``COPY INTO``."""
 
 import datetime
 import decimal
+import array
 import json
+import math
 import numbers
 import re
 from io import BytesIO
@@ -60,20 +62,52 @@ _SUPPORTED_TYPES = (
 ) + _SEMI_STRUCTURED_TYPES
 
 
-def validate_schema(schema: StructType) -> None:
+def _validate_datatype(datatype: Optional[DataType], description: str) -> None:
     from snowflake.snowpark.types import DecFloatType
 
+    if not isinstance(datatype, _SUPPORTED_TYPES) or isinstance(datatype, DecFloatType):
+        raise NotImplementedError(
+            f"{description} has type {datatype}, which custom data sources don't support yet."
+        )
+    if isinstance(datatype, DecimalType):
+        if (
+            not 1 <= datatype.precision <= 38
+            or not 0 <= datatype.scale <= datatype.precision
+        ):
+            raise ValueError(
+                f"{description} has type {datatype}, but the precision of a decimal must be between "
+                "1 and 38, and its scale between 0 and the precision."
+            )
+    # the description of the enclosing type within a sentence, e.g. "an element of column A"
+    inner = description[0].lower() + description[1:]
+    if isinstance(datatype, ArrayType):
+        if datatype.element_type is not None:
+            _validate_datatype(datatype.element_type, f"An element of {inner}")
+    elif isinstance(datatype, MapType):
+        if datatype.key_type is not None:
+            _validate_datatype(datatype.key_type, f"A key of {inner}")
+        if datatype.value_type is not None:
+            _validate_datatype(datatype.value_type, f"A value of {inner}")
+    elif isinstance(datatype, StructType):
+        for field in datatype.fields:
+            _validate_datatype(field.datatype, f"Field {field.name} of {inner}")
+
+
+def validate_schema(schema: StructType) -> None:
     if not schema.fields:
         raise ValueError(
             "The schema of a custom data source must have at least one field."
         )
+    seen = set()
     for field in schema.fields:
-        if not isinstance(field.datatype, _SUPPORTED_TYPES) or isinstance(
-            field.datatype, DecFloatType
-        ):
-            raise NotImplementedError(
-                f"Column {field.name} has type {field.datatype}, which custom data sources don't support yet."
+        name = unquote_if_quoted(field.name)
+        if name in seen:
+            raise ValueError(
+                f"The schema of a custom data source has more than one column named {name}, "
+                "and column names are case-insensitive unless they are quoted."
             )
+        seen.add(name)
+        _validate_datatype(field.datatype, f"Column {field.name}")
 
 
 def is_semi_structured(datatype: DataType) -> bool:
@@ -204,9 +238,25 @@ def _numpy_scalar_to_python(value: Any) -> Any:
     if type(value).__module__ == "numpy" and hasattr(value, "item"):
         import numpy
 
+        if isinstance(value, numpy.datetime64):
+            if numpy.isnat(value):
+                return None
+            item = value.item()
+            if isinstance(item, (datetime.date, datetime.datetime)):
+                return item
+            # nanoseconds don't fit into datetime objects, and item() returns integers for them
+            return str(numpy.datetime_as_string(value))
+        if isinstance(value, numpy.timedelta64):
+            raise ValueError(
+                f"{value!r} is a time delta, which has no JSON representation"
+            )
         if isinstance(value, numpy.generic):
             return value.item()
     return value
+
+
+def _is_numpy_array(value: Any) -> bool:
+    return type(value).__module__ == "numpy" and type(value).__name__ == "ndarray"
 
 
 def _to_json_compatible(value: Any) -> Any:
@@ -218,8 +268,11 @@ def _to_json_compatible(value: Any) -> Any:
         return [_to_json_compatible(v) for v in value]
     if isinstance(value, dict):
         return {k: _to_json_compatible(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
+    if isinstance(value, (list, tuple)) or _is_numpy_array(value):
         return [_to_json_compatible(v) for v in value]
+    if type(value).__name__ == "NaTType":
+        # pandas.NaT is a datetime, whose isoformat() is 'NaT'
+        return None
     return _numpy_scalar_to_python(value)
 
 
@@ -251,6 +304,9 @@ def _json_dumps_exact_decimals(value: Any) -> str:
     if isinstance(value, decimal.Decimal):
         if not value.is_finite():
             raise ValueError(f"{value!r} is not a finite number")
+        # Snowflake may read JSON numbers with an exponent as floats
+        if abs(value.adjusted()) <= 100:
+            return format(value, "f")
         return str(value)
     if isinstance(value, dict):
         items = (
@@ -521,8 +577,70 @@ def _to_float(value: Any) -> Any:
     if isinstance(value, (decimal.Decimal, numbers.Real)) and not isinstance(
         value, float
     ):
-        return float(value)
+        result = float(value)
+        if math.isinf(result) and not (
+            isinstance(value, decimal.Decimal) and not value.is_finite()
+        ):
+            raise ValueError(f"{value!r} is out of range for a double column")
+        return result
     return value
+
+
+def _semi_structured_converter(datatype: DataType) -> Callable[[Any], Any]:
+    """Like PySpark, rows are checked against the Python types of the column type."""
+    if isinstance(datatype, VariantType):
+        return _json_dumps
+    if isinstance(datatype, ArrayType):
+        expected = "a list, tuple, array.array or numpy.ndarray"
+
+        def accepts(value: Any) -> bool:
+            if isinstance(value, Row):
+                return not value._fields
+            return isinstance(value, (list, tuple, array.array)) or _is_numpy_array(
+                value
+            )
+
+        def to_object(value: Any) -> Any:
+            return value
+
+    elif isinstance(datatype, MapType):
+        expected = "a dict"
+
+        def accepts(value: Any) -> bool:
+            return isinstance(value, dict)
+
+        def to_object(value: Any) -> Any:
+            return value
+
+    else:
+        field_names = [unquote_if_quoted(f.name) for f in datatype.fields]
+        expected = (
+            "a dict, a Row with field names, or a tuple, list or Row without field names "
+            f"with {len(field_names)} values"
+        )
+
+        def accepts(value: Any) -> bool:
+            if isinstance(value, Row) and value._fields:
+                return True
+            if isinstance(value, (dict, list, tuple)):
+                return isinstance(value, dict) or len(value) == len(field_names)
+            return False
+
+        def to_object(value: Any) -> Any:
+            if isinstance(value, (list, tuple)) and not (
+                isinstance(value, Row) and value._fields
+            ):
+                return dict(zip(field_names, value))
+            return value
+
+    def convert(value: Any) -> Any:
+        if not accepts(value):
+            raise ValueError(
+                f"{value!r} is not {expected}, which {datatype} columns require"
+            )
+        return _json_dumps(to_object(value))
+
+    return convert
 
 
 def _arrow_type_and_converter(
@@ -551,7 +669,7 @@ def _arrow_type_and_converter(
     if isinstance(datatype, TimestampType):
         return pa.string(), _to_timestamp_string
     if is_semi_structured(datatype):
-        return pa.string(), _json_dumps
+        return pa.string(), _semi_structured_converter(datatype)
     raise NotImplementedError(f"Unsupported type {datatype}")  # pragma: no cover
 
 

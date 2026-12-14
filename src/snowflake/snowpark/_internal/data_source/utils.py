@@ -302,6 +302,11 @@ def _task_fetch_data_from_source(
         logger.debug(f"Added parquet BytesIO to queue: {parquet_id}")
         return True
 
+    set_stop_event = getattr(worker, "set_stop_event", None)
+    if set_stop_event is not None:
+        # an optional hook, which lets a reader notice the stop event while it reads a batch
+        set_stop_event(stop_event)
+
     for i, result in enumerate(worker.read(partition)):
         if stop_event and stop_event.is_set():
             return

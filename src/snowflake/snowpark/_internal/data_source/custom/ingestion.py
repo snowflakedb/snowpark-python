@@ -3,6 +3,7 @@
 #
 import functools
 import pickle
+import threading
 import time
 from collections import defaultdict
 from io import BytesIO
@@ -80,11 +81,27 @@ class _UserReadError(Exception):
     """
 
 
-def _call_user_read(reader: Any, partition: Any) -> Iterator[Any]:
+def _call_user_read(reader: Any, partition: Any, partition_idx: int) -> Iterator[Any]:
     try:
-        yield from reader.read(partition)
+        result = reader.read(partition)
     except Exception as exc:
         raise _UserReadError() from exc
+    try:
+        iterator = iter(result)
+    except TypeError:
+        # retrying won't help
+        raise SnowparkDataframeReaderException(
+            f"DataSourceReader.read() must return an iterator, such as a generator, or a list of "
+            f"rows or Arrow data, but it returned {result!r} for partition {partition_idx}."
+        ) from None
+    while True:
+        try:
+            item = next(iterator)
+        except StopIteration:
+            return
+        except Exception as exc:
+            raise _UserReadError() from exc
+        yield item
 
 
 class CustomPartitionReader:
@@ -97,29 +114,32 @@ class CustomPartitionReader:
         self.pickled_reader = pickled_reader
         self.schema = schema
         self.batch_size = batch_size
-        self._reader = None
         self._partition_idx = None
         # whether a Parquet buffer of the current partition was already produced
         self._produced_buffer = False
+        self._stop_event = None
 
-    def __getstate__(self) -> Dict[str, Any]:
-        state = self.__dict__.copy()
-        state["_reader"] = None
-        return state
+    def set_stop_event(self, stop_event: Optional[threading.Event]) -> None:
+        """Called by the worker, so that ``read()`` notices that another partition has failed
+        after each item instead of after each batch."""
+        self._stop_event = stop_event
 
     def read(self, partition: Tuple[int, bytes]) -> Iterator["pyarrow.Table"]:
         partition_idx, pickled_partition = partition
         self._partition_idx = partition_idx
         self._produced_buffer = False
-        if self._reader is None:
-            # each worker unpickles its own copy of the reader, so readers are not shared across threads
-            self._reader = cloudpickle.loads(self.pickled_reader)
+        # like in PySpark, each partition and each retry gets a fresh reader, so state that read()
+        # keeps on the reader doesn't leak between them, or across threads
+        reader = cloudpickle.loads(self.pickled_reader)
         matcher = FieldMatcher(self.schema)
         input_partition = cloudpickle.loads(pickled_partition)
         produced_output = False
         rows = []
         try:
-            for item in _call_user_read(self._reader, input_partition):
+            for item in _call_user_read(reader, input_partition, partition_idx):
+                if self._stop_event is not None and self._stop_event.is_set():
+                    # another partition failed, and the main thread raises its error
+                    return
                 if is_arrow_data(item):
                     if rows:
                         produced_output = True
@@ -217,19 +237,16 @@ def read_custom_data_source(
     telemetry_json_string["num_partitions"] = len(partitions)
     statement_params = {STATEMENT_PARAMS_DATA_SOURCE_CUSTOM: "1"}
 
-    if not partitions:
-        df = session.create_dataframe([], schema=schema, _emit_ast=_emit_ast)
-    else:
-        df = _local_ingestion(
-            session,
-            reader,
-            partitions,
-            schema,
-            engine_options,
-            statement_params,
-            telemetry_json_string,
-            _emit_ast,
-        )
+    df = _local_ingestion(
+        session,
+        reader,
+        partitions,
+        schema,
+        engine_options,
+        statement_params,
+        telemetry_json_string,
+        _emit_ast,
+    )
 
     telemetry_json_string["end_to_end_duration"] = time.perf_counter() - start_time
     session._conn._telemetry_client.send_data_source_perf_telemetry(
@@ -240,14 +257,33 @@ def read_custom_data_source(
 
 
 def _get_partitions(reader: Any) -> List[Any]:
+    """Returns the partitions of the reader. Like in PySpark, a reader that doesn't implement
+    ``partitions()`` or returns no partitions has a single partition, and ``read()`` is called
+    with ``None``."""
     partitions = getattr(reader, "partitions", None)
     if partitions is None:
-        return [InputPartition(None)]
+        return [None]
     try:
-        return list(partitions())
+        result = partitions()
+        if result is None or isinstance(result, (str, bytes, dict)):
+            raise TypeError(
+                f"DataSourceReader.partitions() must return a list of InputPartition objects, got {result!r}."
+            )
+        try:
+            result = list(result)
+        except TypeError:
+            raise TypeError(
+                f"DataSourceReader.partitions() must return a list of InputPartition objects, got {result!r}."
+            ) from None
     except NotImplementedError:
-        # like PySpark, a reader that doesn't implement partitions() gets a single InputPartition(None)
-        return [InputPartition(None)]
+        return [None]
+    for partition in result:
+        if not isinstance(partition, InputPartition):
+            raise TypeError(
+                "DataSourceReader.partitions() must return a list of InputPartition objects, "
+                f"got an element {partition!r}."
+            )
+    return result or [None]
 
 
 def _local_ingestion(

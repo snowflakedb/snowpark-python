@@ -184,15 +184,17 @@ class DataSourceReader(ABC):
 
     def partitions(self) -> Sequence[InputPartition]:
         """Returns the partitions of the data. Each partition is read by a separate
-        :meth:`read` call, and partitions are read in parallel.
+        :meth:`read` call, and partitions are read in parallel. It must return a list of
+        :class:`InputPartition` objects.
 
-        Defaults to a single partition, ``InputPartition(None)``.
+        Like in PySpark, if this method isn't implemented, raises ``NotImplementedError`` or returns
+        an empty list, there is a single partition and :meth:`read` is called with ``None``.
         """
-        return [InputPartition(None)]
+        raise NotImplementedError
 
     @abstractmethod
     def read(
-        self, partition: InputPartition
+        self, partition: Optional[InputPartition]
     ) -> Iterator[
         Union[Tuple, "Row", Dict[str, Any], "pyarrow.RecordBatch", "pyarrow.Table"]
     ]:
@@ -219,7 +221,8 @@ class DataSourceReader(ABC):
         for ``STRING``. Dictionary and view types are decoded, and a ``null`` column fits any column.
 
         Args:
-            partition: One of the partitions returned by :meth:`partitions`.
+            partition: One of the partitions returned by :meth:`partitions`, or ``None`` if there
+                is a single default partition.
         """
         pass
 
@@ -228,7 +231,7 @@ class DataSourceReader(ABC):
 class DataSourceReaderLike(Protocol):
     """The protocol of a data source reader. :class:`DataSourceReader` implements it.
 
-    ``partitions()`` is optional and defaults to a single ``InputPartition(None)``, like in PySpark.
+    ``partitions()`` is optional and defaults to a single partition, and ``read()`` is called with ``None``, like in PySpark.
     """
 
     def read(self, partition: Any) -> Iterator[Any]:

@@ -70,6 +70,9 @@ class RangeReader(DataSourceReader):
         return [InputPartition(i) for i in range(0, self.n, self.step)]
 
     def read(self, partition):
+        if partition is None:
+            # the default partition, which is used when partitions() returns no partitions
+            return
         for i in range(partition.value, min(partition.value + self.step, self.n)):
             if self.fail is not None and i == int(self.fail):
                 raise ValueError(f"cannot read {i}")
@@ -331,7 +334,7 @@ def test_user_schema(session):
     assert df.sort("id").collect() == _expected_range(3)
 
 
-def test_no_partitions(session):
+def test_no_partitions_reads_the_default_partition(session):
     df = session.read.format("range_source").option("n", 0).load()
     assert df.collect() == []
     assert df.columns == ["ID", "LABEL"]
