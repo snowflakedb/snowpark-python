@@ -6,6 +6,11 @@
 
 #### New Features
 
+- Added support for the following functions in `functions.py`:
+  - `try_to_file`
+  - `fl_filter_pages`
+- `to_file` now accepts an optional second argument `relative_path` for the `(stage_name, relative_path)` form, and a `dict` literal for the metadata-object form.
+
 #### Improvements
 
 - SQL error tracing, enabled with `context.configure_development_features(enable_trace_sql_errors_to_dataframe=True)` (Experimental), now displays the mapped DataFrame operation's Python source location and code, and no longer adds the `Additional Debug Information` separator.
