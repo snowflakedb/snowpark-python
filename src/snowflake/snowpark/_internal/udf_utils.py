@@ -997,6 +997,13 @@ def generate_python_code(
         # check https://snowflakecomputing.atlassian.net/browse/SNOW-651381
         source_code_comment = code_generation.comment_source_code(error_msg)
 
+    # the generated code is embedded in a $$-quoted string, which a pair of
+    # dollar signs in the comment would end
+    if "$$" in source_code_comment:
+        source_code_comment = code_generation.comment_source_code(
+            "Source code comment could not be generated because it contains two consecutive dollar signs."
+        )
+
     deserialization_code = f"""
 import pickle
 
