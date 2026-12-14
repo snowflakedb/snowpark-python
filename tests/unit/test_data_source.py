@@ -1166,7 +1166,7 @@ def test_local_ingestion_raises_when_upload_fails_while_fetch_threads_wait():
     import time
     import types
 
-    import pandas as pd
+    pd = pytest.importorskip("pandas")
 
     from snowflake.snowpark._internal.data_source import utils
     from snowflake.snowpark.exceptions import SnowparkDataframeReaderException

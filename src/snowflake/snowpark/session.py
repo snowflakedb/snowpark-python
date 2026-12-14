@@ -270,6 +270,14 @@ _PYTHON_SNOWPARK_ENABLE_QUERY_COMPILATION_STAGE = (
 # turned off, AI_COMPLETE is called without show_details and no token columns are
 # returned, as before the columns were added.
 _PYTHON_SNOWPARK_DOCUMENTS_TOKEN_USAGE = "PYTHON_SNOWPARK_DOCUMENTS_TOKEN_USAGE"
+# parameter used to turn off the external-stage file paths of DataFrameReader.documents()
+# reads. If turned off, the stage is not described and every file is named by the
+# stage's own name, as before external stages were supported.
+_PYTHON_SNOWPARK_DOCUMENTS_EXTERNAL_STAGES = "PYTHON_SNOWPARK_DOCUMENTS_EXTERNAL_STAGES"
+# parameter used to turn off the HEIC conversion of DataFrameReader.documents() schema
+# reads. If turned off, a HEIC or HEIF image is rejected as an unsupported file type and
+# no converter UDF is registered, as before the conversion was added.
+_PYTHON_SNOWPARK_DOCUMENTS_HEIC_CONVERSION = "PYTHON_SNOWPARK_DOCUMENTS_HEIC_CONVERSION"
 _PYTHON_SNOWPARK_USE_CTE_OPTIMIZATION_VERSION = (
     "PYTHON_SNOWPARK_USE_CTE_OPTIMIZATION_VERSION"
 )
@@ -819,6 +827,16 @@ class Session:
         self._documents_token_usage: bool = (
             self._conn._get_client_side_session_parameter(
                 _PYTHON_SNOWPARK_DOCUMENTS_TOKEN_USAGE, True
+            )
+        )
+        self._documents_external_stages: bool = (
+            self._conn._get_client_side_session_parameter(
+                _PYTHON_SNOWPARK_DOCUMENTS_EXTERNAL_STAGES, True
+            )
+        )
+        self._documents_heic_conversion: bool = (
+            self._conn._get_client_side_session_parameter(
+                _PYTHON_SNOWPARK_DOCUMENTS_HEIC_CONVERSION, True
             )
         )
         self._generate_multiline_queries: bool = (
@@ -3690,6 +3708,10 @@ class Session:
                 I.e. identifiers will be coerced to uppercase by Snowflake.  (Default value = True)
             auto_create_table: When true, will automatically create a table with corresponding columns for each column in
                 the passed in DataFrame. The table will not be created if it already exists
+            overwrite: Default value is ``False`` and the pyarrow Table data is appended to the existing table. If set to ``True`` and if auto_create_table is also set to ``True``,
+                then it drops the table. If set to ``True`` and if auto_create_table is set to ``False``,
+                then it truncates the table. Note that in both cases (when overwrite is set to ``True``) it will replace the existing
+                contents of the table with that of the passed in pyarrow Table.
             table_type: The table type of to-be-created table. The supported table types include ``temp``/``temporary``
                 and ``transient``. Empty means permanent table as per SQL convention.
             use_logical_type: Boolean that specifies whether to use Parquet logical types. With this file format option,

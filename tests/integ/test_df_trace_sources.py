@@ -10,17 +10,21 @@ to Python source mapping and the missing or existing object context. ``src`` giv
 entry of a call from the source of the test, so every position is checked exactly.
 """
 
+from types import SimpleNamespace
+
 import pytest
 
 from snowflake.snowpark.exceptions import SnowparkSQLException
 from snowflake.snowpark.functions import lit, parse_json, seq4
 from snowflake.snowpark.types import IntegerType, StringType, StructField, StructType
 from tests.integ.df_trace_utils import (
-    assert_debug_output,
     BASE,
-    base,
-    fail,
     FAIL,
+    assert_debug_output,
+    base,
+    debug_output,
+    fail,
+    mapped_source_locations,
     src,
 )
 
@@ -36,6 +40,68 @@ pytestmark = [
 _csv_schema = StructType(
     [StructField("ID", IntegerType()), StructField("NAME", StringType())]
 )
+
+
+def test_source_context_parser_ignores_snippet_headers():
+    text = (
+        '\nDataFrame operation that produced the failing SQL:\n  File "first.py", line 12\n'
+        '    assert "line 999" not in debug_context\n'
+        '    assert "--- Additional Debug Information ---" in message\n'
+        "\n    DataFrame operation that produced the failing SQL:\n"
+        '      File "snippet.py", line 999\n'
+        '\n  File "second.py", lines 20-23\n'
+        '    df.select(\n        "bad"\n    )\n'
+        '  File "unavailable.py", line 30\n'
+    )
+    assert mapped_source_locations(text) == [
+        ("first.py", 12, 12),
+        ("second.py", 20, 23),
+        ("unavailable.py", 30, 30),
+    ]
+    output = debug_output(SimpleNamespace(value=SimpleNamespace(debug_context=text)))
+    assert output.mapped == [
+        "first.py: line 12",
+        "second.py: lines 20-23",
+        "unavailable.py: line 30",
+    ]
+    assert output.lineage == ""
+    assert output.missing_object is None
+    assert output.existing_object is None
+
+
+@pytest.mark.parametrize("mapped", [False, True])
+@pytest.mark.parametrize("source_first", [False, True])
+def test_source_context_parser_preserves_other_sections(mapped, source_first):
+    lineage = (
+        "Trace of the most recent dataframe operations associated with the error "
+        '(total 1):\n\ntrace.py|7:0-7:9: df.bad()\n  File "not_mapped.py", line 999'
+    )
+    sections = [
+        lineage,
+        "Missing object 'MISSING' corresponds to Python source at missing.py: line 8.",
+        "Object 'EXISTING' has an earlier recorded reference at existing.py: line 9.\n"
+        "Recorded calls may be lazy or unsuccessful.",
+    ]
+    if mapped:
+        source = 'DataFrame operation that produced the failing SQL:\n  File "mapped.py", line 10\n    df.bad()'
+        sections.insert(0 if source_first else len(sections), source)
+    text = "\n\n" + "\n\n".join(sections)
+    output = debug_output(SimpleNamespace(value=SimpleNamespace(debug_context=text)))
+    assert output.lineage == lineage
+    assert output.mapped == (["mapped.py: line 10"] if mapped else [])
+    assert output.missing_object == ("MISSING", "missing.py: line 8")
+    assert output.existing_object == ("EXISTING", "existing.py: line 9")
+    assert mapped_source_locations(text) == ([("mapped.py", 10, 10)] if mapped else [])
+
+
+def test_source_context_parser_requires_header():
+    assert mapped_source_locations('  File "not_mapped.py", line 12\n') == []
+    assert (
+        mapped_source_locations(
+            '    DataFrame operation that produced the failing SQL:\n      File "not_mapped.py", line 12\n'
+        )
+        == []
+    )
 
 
 def test_table(session, trace_settings, df_trace_table):
