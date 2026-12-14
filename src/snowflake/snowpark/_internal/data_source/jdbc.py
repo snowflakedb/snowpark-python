@@ -45,6 +45,14 @@ logger = logging.getLogger(__name__)
 # Postgres numeric): keeps 18 fractional digits and 20 integer digits.
 UNBOUNDED_NUMERIC_SCALE = 18
 
+# Integer java types never carry a fraction, even when precision is unreported.
+_INTEGER_JAVA_TYPES = {
+    "java.math.BigInteger",
+    "java.lang.Long",
+    "java.lang.Integer",
+    "java.lang.Short",
+}
+
 # reference for java type to snowflake type:
 # https://docs.snowflake.com/en/developer-guide/udf-stored-procedure-data-type-mapping
 
@@ -817,8 +825,13 @@ class JDBC:
 
     @staticmethod
     def _to_numeric_type(
-        field_name: str, precision: Optional[int], scale: Optional[int]
+        field_name: str,
+        java_type: Optional[str],
+        precision: Optional[int],
+        scale: Optional[int],
     ) -> Union[DecimalType, DoubleType]:
+        if java_type in _INTEGER_JAVA_TYPES and (precision == 0 or scale == -127):
+            return DecimalType(38, 0)
         # Oracle reports scale -127 for floating-point numbers: precision 0 for an
         # unconstrained NUMBER and the binary precision for FLOAT(p).
         if scale == -127:
@@ -864,7 +877,9 @@ class JDBC:
                 java_to_snow_type if jdbc_to_snow_type is None else jdbc_to_snow_type
             )
             if snow_type == DecimalType:
-                data_type = self._to_numeric_type(field_name, precision, scale)
+                data_type = self._to_numeric_type(
+                    field_name, java_type, precision, scale
+                )
             elif snow_type == TimestampType and jdbc_type in (
                 JDBCType.TIMESTAMP,
                 None,

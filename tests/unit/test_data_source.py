@@ -1231,18 +1231,22 @@ def test_local_ingestion_raises_when_upload_fails_while_fetch_threads_wait():
 
 
 @pytest.mark.parametrize(
-    "precision, scale, expected",
+    "java_type, precision, scale, expected",
     [
-        (0, -127, DecimalType(38, 18)),  # Oracle unconstrained NUMBER
-        (126, -127, DoubleType()),  # Oracle FLOAT
-        (0, 0, DecimalType(38, 18)),  # Postgres numeric without precision
-        (10, 2, DecimalType(10, 2)),
-        (50, 10, DecimalType(38, 10)),  # precision above 38 keeps the scale
-        (5, -2, DecimalType(38, 0)),  # Oracle NUMBER(5, -2) is an integer
-        (None, None, DecimalType(38, 0)),
+        ("java.math.BigDecimal", 0, -127, DecimalType(38, 18)),  # Oracle NUMBER
+        ("java.math.BigDecimal", 126, -127, DoubleType()),  # Oracle FLOAT
+        ("java.math.BigDecimal", 0, 0, DecimalType(38, 18)),  # Postgres numeric
+        ("java.math.BigDecimal", 10, 2, DecimalType(10, 2)),
+        ("java.math.BigDecimal", 50, 10, DecimalType(38, 10)),  # keeps the scale
+        ("java.math.BigDecimal", 5, -2, DecimalType(38, 0)),  # NUMBER(5, -2)
+        ("java.math.BigDecimal", None, None, DecimalType(38, 0)),
+        # integer types never gain a fraction, even without a reported precision
+        ("java.lang.Long", 0, 0, DecimalType(38, 0)),
+        ("java.math.BigInteger", 0, -127, DecimalType(38, 0)),
+        ("java.lang.Integer", 10, 0, DecimalType(10, 0)),
     ],
 )
-def test_jdbc_numeric_type_mapping(precision, scale, expected):
+def test_jdbc_numeric_type_mapping(java_type, precision, scale, expected):
     """SNOW-4537763: unconstrained numerics used to be truncated to DECIMAL(38, 0)."""
     client = JDBC(
         session=Mock(),
@@ -1253,7 +1257,5 @@ def test_jdbc_numeric_type_mapping(precision, scale, expected):
         is_query=False,
         secret="cred",
     )
-    client.raw_schema = [
-        ("N", "NUMERIC", "java.math.BigDecimal", precision, scale, True)
-    ]
+    client.raw_schema = [("N", "NUMERIC", java_type, precision, scale, True)]
     assert client.to_snow_type().fields[0].datatype == expected
