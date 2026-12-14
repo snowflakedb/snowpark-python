@@ -2035,32 +2035,46 @@ def mock_date_trunc(part: str, datetime_expr: ColumnEmulator) -> ColumnEmulator:
 def mock_datediff(
     part: str, col1: ColumnEmulator, col2: ColumnEmulator
 ) -> ColumnEmulator:
-    from dateutil import relativedelta
-
     time_unit = unalias_datetime_part(part)
 
-    if time_unit in {
-        "week",
-        "day",
-        "hour",
-        "minute",
-        "second",
-        "millisecond",
-        "microsecond",
-    }:
+    if time_unit == "year":
 
         def func(x, y):
-            return (y - x) // datetime.timedelta(**{f"{time_unit}s": 1})
+            return y.year - x.year
 
-    elif time_unit in {"year", "month"}:
-        if time_unit == "year":
-            denom = 12
-        else:
-            denom = 1
+    elif time_unit == "month":
 
         def func(x, y):
-            delta = relativedelta.relativedelta(y, x)
-            return ((delta.years * 12) + delta.months) // denom
+            return (y.year - x.year) * 12 + y.month - x.month
+
+    elif time_unit == "week":
+
+        def func(x, y):
+            # Match the default WEEK_START behavior, using Mondays.
+            start_week = x.toordinal() - x.weekday()
+            end_week = y.toordinal() - y.weekday()
+            return (end_week - start_week) // 7
+
+    elif time_unit == "day":
+
+        def func(x, y):
+            return y.toordinal() - x.toordinal()
+
+    elif time_unit in {"hour", "minute", "second", "millisecond", "microsecond"}:
+        step = datetime.timedelta(**{f"{time_unit}s": 1})
+
+        def truncate(value):
+            if not isinstance(value, datetime.datetime):
+                return value
+            time_in_hour = datetime.timedelta(
+                minutes=value.minute,
+                seconds=value.second,
+                microseconds=value.microsecond,
+            )
+            return value - (time_in_hour % step)
+
+        def func(x, y):
+            return (truncate(y) - truncate(x)) // step
 
     else:
         raise SnowparkLocalTestingException(

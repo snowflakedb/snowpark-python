@@ -24,6 +24,7 @@ from snowflake.snowpark.functions import (
     current_date,
     current_time,
     current_timestamp,
+    datediff,
     dense_rank,
     desc,
     get,
@@ -54,6 +55,30 @@ from snowflake.snowpark.types import (
 from snowflake.snowpark.window import Window
 
 from tests.utils import Utils
+
+
+@pytest.mark.parametrize(
+    "unit,start,end,expected",
+    [
+        ("year", "2023-12-31", "2024-01-01", 1),
+        ("month", "2024-03-01", "2024-01-31", -2),
+        ("week", "2024-01-07T23:59:00", "2024-01-08T00:00:00", 1),
+        ("day", "2024-01-01T23:00:00", "2024-01-02T01:00:00", 1),
+        ("hour", "2024-01-01T01:59:59", "2024-01-01T02:00:00", 1),
+        ("minute", "2024-01-01T01:00:59", "2024-01-01T02:00:00", 60),
+        ("minute", "2024-01-01T01:00:59", "2024-01-01T01:00:01", 0),
+        ("second", "2024-01-01T00:00:00.999999", "2024-01-01T00:00:01", 1),
+        ("millisecond", "2024-01-01T00:00:00.000999", "2024-01-01T00:00:00.001", 1),
+    ],
+)
+def test_datediff_counts_boundaries(session, unit, start, end, expected):
+    parse = (
+        datetime.date.fromisoformat
+        if unit in {"year", "month"}
+        else datetime.datetime.fromisoformat
+    )
+    df = session.create_dataframe([(parse(start), parse(end))], schema=["a", "b"])
+    assert df.select(datediff(unit, "a", "b")).collect() == [Row(expected)]
 
 
 def test_col(session):
