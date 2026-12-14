@@ -31,6 +31,7 @@ from snowflake.snowpark.mock._options import numpy, pandas
 from snowflake.snowpark.mock._snowflake_data_type import (
     _TIMESTAMP_TYPE_MAPPING,
     _TIMESTAMP_TYPE_TIMEZONE_MAPPING,
+    NUMBER_CONTEXT,
     ColumnEmulator,
     ColumnType,
     TableEmulator,
@@ -283,6 +284,7 @@ def mock_max(column: ColumnEmulator) -> ColumnEmulator:
 
 def _sum(column: ColumnEmulator) -> ColumnEmulator:
     all_item_is_none = True
+    is_decimal = isinstance(column.sf_type.datatype, DecimalType)
     res = 0
     for data in column:
         if data is not None:
@@ -295,12 +297,15 @@ def _sum(column: ColumnEmulator) -> ColumnEmulator:
                 pass
             all_item_is_none = False
             try:
-                res += float(data)
+                if is_decimal:
+                    res = NUMBER_CONTEXT.add(res, Decimal(str(data)))
+                else:
+                    res += float(data)
             except ValueError as exc:
                 SnowparkLocalTestingException.raise_from_error(
                     exc, error_message=f"Numeric value '{data}' is not recognized."
                 )
-    if isinstance(column.sf_type.datatype, DecimalType):
+    if is_decimal:
         p, s = column.sf_type.datatype.precision, column.sf_type.datatype.scale
         new_type = DecimalType(min(38, p + 12), s)
     else:
@@ -752,15 +757,7 @@ def mock_to_decimal(
         [x] If the variant contains JSON null value, the output is NULL.
     """
 
-    def is_str_int(s):
-        if s[0] in ("-", "+"):
-            return s[1:].isdigit()
-        return s.isdigit()
-
-    def cast_as_float_convert_to_decimal(x: Union[Decimal, float, str, bool]):
-        # casting int of big value to float leads to precision loss
-        # e.g. float(9223372036854775807) = 9.223372036854776e+18
-        x = int(x) if is_str_int(str(x)) else float(x)
+    def cast_as_float_convert_to_decimal(x: float):
         if x in (math.inf, -math.inf, math.nan):
             SnowparkLocalTestingException.raise_from_error(
                 ValueError("Values of infinity and NaN cannot be converted to decimal")
@@ -771,13 +768,30 @@ def mock_to_decimal(
         remaining_decimal_len = min(precision - integer_part_len, scale)
         return Decimal(str(round(x, remaining_decimal_len)))
 
-    if isinstance(e.sf_type.datatype, (_NumericType, BooleanType, NullType)):
-        res = e.apply(
-            lambda x: try_convert(cast_as_float_convert_to_decimal, try_cast, x)
+    def convert_exactly_to_decimal(x: Union[Decimal, int, str, bool]):
+        value = Decimal(int(x) if isinstance(x, bool) else str(x))
+        if not value.is_finite():
+            SnowparkLocalTestingException.raise_from_error(
+                ValueError("Values of infinity and NaN cannot be converted to decimal")
+            )
+        integer_part_len = max(value.adjusted() + 1, 1)
+        if integer_part_len > precision:
+            raise SnowparkLocalTestingException(f"Numeric value '{x}' is out of range")
+        remaining_decimal_len = min(precision - integer_part_len, scale)
+        return value.quantize(
+            Decimal(1).scaleb(-remaining_decimal_len), context=NUMBER_CONTEXT
         )
+
+    def convert_to_decimal(x: Union[Decimal, float, str, bool]):
+        if isinstance(x, float):
+            return cast_as_float_convert_to_decimal(x)
+        return convert_exactly_to_decimal(x)
+
+    if isinstance(e.sf_type.datatype, (_NumericType, BooleanType, NullType)):
+        res = e.apply(lambda x: try_convert(convert_to_decimal, try_cast, x))
     elif isinstance(e.sf_type.datatype, (StringType, VariantType)):
         res = e.replace({"E": 0}).apply(
-            lambda x: try_convert(cast_as_float_convert_to_decimal, try_cast, x)
+            lambda x: try_convert(convert_to_decimal, try_cast, x)
         )
     else:
         SnowparkLocalTestingException.raise_from_error(
