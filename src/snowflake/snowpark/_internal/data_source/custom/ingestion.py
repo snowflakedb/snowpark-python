@@ -98,6 +98,9 @@ class CustomPartitionReader:
         self.schema = schema
         self.batch_size = batch_size
         self._reader = None
+        self._partition_idx = None
+        # whether a Parquet buffer of the current partition was already produced
+        self._produced_buffer = False
 
     def __getstate__(self) -> Dict[str, Any]:
         state = self.__dict__.copy()
@@ -106,6 +109,8 @@ class CustomPartitionReader:
 
     def read(self, partition: Tuple[int, bytes]) -> Iterator["pyarrow.Table"]:
         partition_idx, pickled_partition = partition
+        self._partition_idx = partition_idx
+        self._produced_buffer = False
         if self._reader is None:
             # each worker unpickles its own copy of the reader, so readers are not shared across threads
             self._reader = cloudpickle.loads(self.pickled_reader)
@@ -153,7 +158,18 @@ class CustomPartitionReader:
             ) from exc
 
     def data_to_parquet_bytesio(self, table: "pyarrow.Table") -> Optional[BytesIO]:
-        return arrow_table_to_parquet_bytesio(table)
+        try:
+            buffer = arrow_table_to_parquet_bytesio(table)
+        except Exception as exc:
+            if self._produced_buffer:
+                # earlier data of this partition may already be loaded, so a retry could duplicate rows
+                raise SnowparkDataframeReaderException(
+                    f"Failed to write the data of partition {self._partition_idx} of the custom data "
+                    f"source to Parquet after part of it was loaded: {exc!r}"
+                ) from exc
+            raise
+        self._produced_buffer = self._produced_buffer or buffer is not None
+        return buffer
 
 
 def read_custom_data_source(

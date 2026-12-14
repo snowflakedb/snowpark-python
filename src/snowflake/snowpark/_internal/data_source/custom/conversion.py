@@ -113,27 +113,49 @@ class FieldMatcher:
     def __init__(self, schema: StructType) -> None:
         self.fields = schema.fields
         self.names = [unquote_if_quoted(f.name) for f in schema.fields]
-        self._case_insensitive = [not f.name.startswith('"') for f in schema.fields]
+        self._exact = {}
+        self._lower = {}
+        for idx, (name, field) in enumerate(zip(self.names, self.fields)):
+            self._exact.setdefault(name, []).append(idx)
+            if not field.name.startswith('"'):
+                self._lower.setdefault(name.lower(), []).append(idx)
 
-    def match(self, input_names: Sequence[str]) -> List[Optional[int]]:
-        """Returns, for each schema field, the index of the matching input name or ``None``."""
-        exact = {}
-        lower = {}
+    def match(self, input_names: Sequence[str]) -> Tuple[List[Optional[int]], str]:
+        """Matches the input names to the schema fields, which must correspond exactly.
+
+        Returns, for each schema field, the index of the matching input name or ``None``, and
+        a description of the problems: schema fields without a match, input names without a
+        match, and input names that match the same field or several fields. It is empty if
+        the names correspond exactly to the schema fields."""
+        matched = [[] for _ in self.fields]
+        unexpected = []
+        ambiguous = []
         for i, name in enumerate(input_names):
             if not isinstance(name, str):
                 raise TypeError(
                     f"The names of the values yielded by DataSourceReader.read() must be strings, "
                     f"got {type(name).__name__}: {name!r}"
                 )
-            exact.setdefault(name, i)
-            lower.setdefault(name.lower(), i)
-        result = []
-        for name, case_insensitive in zip(self.names, self._case_insensitive):
-            idx = exact.get(name)
-            if idx is None and case_insensitive:
-                idx = lower.get(name.lower())
-            result.append(idx)
-        return result
+            # an exact match takes precedence, so "a" matches the quoted field "a" and not A
+            claimed = self._exact.get(name) or self._lower.get(name.lower(), [])
+            if not claimed:
+                unexpected.append(name)
+            elif len(claimed) > 1:
+                ambiguous.append(name)
+            for idx in claimed:
+                matched[idx].append(i)
+        problems = []
+        missing = [n for n, m in zip(self.names, matched) if not m]
+        if missing:
+            problems.append(f"is missing the schema fields {missing}")
+        if unexpected:
+            problems.append(f"has the names {unexpected}, which are not schema fields")
+        duplicates = [[input_names[i] for i in m] for m in matched if len(m) > 1]
+        if duplicates:
+            problems.append(f"has names that match the same schema field: {duplicates}")
+        if ambiguous:
+            problems.append(f"has names that match several schema fields: {ambiguous}")
+        return [m[0] if m else None for m in matched], "; ".join(problems)
 
 
 def to_row_tuple(item: Any, matcher: FieldMatcher) -> Tuple:
@@ -141,12 +163,10 @@ def to_row_tuple(item: Any, matcher: FieldMatcher) -> Tuple:
     num_fields = len(matcher.fields)
     if isinstance(item, Row):
         if item._fields:
-            return _match_named_values(list(item._fields), list(item), matcher, True)
+            return _match_named_values(list(item._fields), list(item), matcher)
         values = tuple(item)
     elif isinstance(item, dict):
-        return _match_named_values(
-            list(item.keys()), list(item.values()), matcher, False
-        )
+        return _match_named_values(list(item.keys()), list(item.values()), matcher)
     elif isinstance(item, (tuple, list)):
         values = tuple(item)
     else:
@@ -168,17 +188,15 @@ def to_row_tuple(item: Any, matcher: FieldMatcher) -> Tuple:
 
 
 def _match_named_values(
-    names: List[str], values: List[Any], matcher: FieldMatcher, strict: bool
+    names: List[str], values: List[Any], matcher: FieldMatcher
 ) -> Tuple:
-    indices = matcher.match(names)
-    if strict:
-        missing = [n for n, i in zip(matcher.names, indices) if i is None]
-        if missing:
-            raise ValueError(
-                f"DataSourceReader.read() yielded a row without the schema fields {missing}: "
-                f"{dict(zip(names, values))!r}"
-            )
-    return tuple(None if i is None else values[i] for i in indices)
+    indices, problems = matcher.match(names)
+    if problems:
+        raise ValueError(
+            f"The names of a row yielded by DataSourceReader.read() must be exactly the schema "
+            f"fields, but the row {problems}: {dict(zip(names, values))!r}"
+        )
+    return tuple(values[i] for i in indices)
 
 
 def _numpy_scalar_to_python(value: Any) -> Any:
@@ -205,10 +223,55 @@ def _to_json_compatible(value: Any) -> Any:
     return _numpy_scalar_to_python(value)
 
 
+def _contains_decimal(value: Any) -> bool:
+    if isinstance(value, decimal.Decimal):
+        return True
+    if isinstance(value, dict):
+        return any(_contains_decimal(v) for v in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_contains_decimal(v) for v in value)
+    return False
+
+
+def _json_key(key: Any) -> str:
+    # the keys that json accepts, converted like json does
+    if isinstance(key, str):
+        return key
+    if key is None or isinstance(key, (bool, int, float)):
+        return json.dumps(key)
+    raise TypeError(
+        f"keys must be str, int, float, bool or None, not {type(key).__name__}"
+    )
+
+
+def _json_dumps_exact_decimals(value: Any) -> str:
+    """Like ``json.dumps(value, cls=PythonObjJSONEncoder)``, but Decimals are written as JSON
+    numbers with all their digits instead of floats. The encoder of the json module writes floats
+    with ``float.__repr__`` and can't write other number texts, so containers are written here."""
+    if isinstance(value, decimal.Decimal):
+        if not value.is_finite():
+            raise ValueError(f"{value!r} is not a finite number")
+        return str(value)
+    if isinstance(value, dict):
+        items = (
+            f"{json.dumps(_json_key(k))}: {_json_dumps_exact_decimals(v)}"
+            for k, v in value.items()
+        )
+        return "{" + ", ".join(items) + "}"
+    if isinstance(value, (list, tuple)):
+        return "[" + ", ".join(_json_dumps_exact_decimals(v) for v in value) + "]"
+    if value is None or isinstance(value, (str, int, float)):
+        return json.dumps(value)
+    # the other types are converted by the encoder, whose result may contain decimals
+    return _json_dumps_exact_decimals(PythonObjJSONEncoder().default(value))
+
+
 def _json_dumps(value: Any) -> Optional[str]:
     value = _to_json_compatible(value)
     if value is None:
         return None
+    if _contains_decimal(value):
+        return _json_dumps_exact_decimals(value)
     return json.dumps(value, cls=PythonObjJSONEncoder)
 
 
@@ -217,6 +280,13 @@ def _json_dumps(value: Any) -> Optional[str]:
 _DATE_PATTERN = re.compile(r"([0-9]{4})-([0-9]{2})-([0-9]{2})", re.ASCII)
 _TIME_PATTERN = re.compile(
     r"([0-9]{2}):([0-9]{2})(?::([0-9]{2})(?:\.([0-9]{6}|[0-9]{3}))?)?", re.ASCII
+)
+
+
+_TIMESTAMP_PATTERN = re.compile(
+    r"([0-9]{4})-([0-9]{2})-([0-9]{2})"
+    r"(?:[T ]([0-9]{2}):([0-9]{2})(?::([0-9]{2})(?:\.([0-9]{1,9}))?)?(Z|[+-][0-9]{2}:[0-9]{2})?)?",
+    re.ASCII,
 )
 
 
@@ -265,8 +335,42 @@ def _to_binary(value: Any) -> Any:
     raise ValueError(f"{value!r} is not binary data or a string")
 
 
+def _check_timestamp_string(value: str) -> None:
+    error = ValueError(
+        f"{value!r} is not a timestamp string in the format "
+        "YYYY-MM-DD[ HH:MM[:SS[.fffffffff]][Z|+HH:MM]]"
+    )
+    match = _TIMESTAMP_PATTERN.fullmatch(value)
+    if match is None:
+        raise error
+    year, month, day, hour, minute, second, fraction, offset = match.groups()
+    try:
+        datetime.datetime(
+            int(year),
+            int(month),
+            int(day),
+            int(hour or 0),
+            int(minute or 0),
+            int(second or 0),
+            int((fraction or "0")[:6].ljust(6, "0")),
+        )
+        if offset and offset != "Z":
+            if int(offset[4:6]) >= 60:
+                raise ValueError("invalid offset")
+            datetime.timezone(
+                datetime.timedelta(hours=int(offset[1:3]), minutes=int(offset[4:6]))
+            )
+    except ValueError:
+        raise error from None
+
+
 def _check_timestamp_input(value: Any) -> None:
-    if not isinstance(value, (str, datetime.date)):
+    if isinstance(value, str):
+        _check_timestamp_string(value)
+    elif type(value).__name__ == "NaTType":
+        # pandas.NaT is a datetime whose isoformat() is 'NaT'
+        raise ValueError(f"{value!r} is not a timestamp, use None for NULL values")
+    elif not isinstance(value, datetime.date):
         raise ValueError(f"{value!r} is not a datetime, date or timestamp string")
 
 
@@ -284,7 +388,16 @@ def _is_bool(value: Any) -> bool:
 
 
 def _decimal_converter(precision: int, scale: int) -> Callable[[Any], Any]:
-    quantum = decimal.Decimal(1).scaleb(-scale)
+    quantum = decimal.Decimal((0, (1,), -scale))
+    # the context of the caller (precision, rounding, traps) doesn't apply. The default precision
+    # of 28 digits is less than the 38 digits of a Snowflake decimal.
+    context = decimal.Context(
+        prec=decimal.MAX_PREC,
+        rounding=decimal.ROUND_HALF_UP,
+        Emin=decimal.MIN_EMIN,
+        Emax=decimal.MAX_EMAX,
+        traps=[decimal.InvalidOperation],
+    )
 
     def convert(value: Any) -> Any:
         if _is_bool(value):
@@ -293,23 +406,24 @@ def _decimal_converter(precision: int, scale: int) -> Callable[[Any], Any]:
             raise ValueError(f"{value!r} is binary data, not a number")
         if isinstance(value, numbers.Integral):
             # includes numpy integers, which pyarrow doesn't accept for decimals
-            value = decimal.Decimal(int(value))
+            value = context.create_decimal(int(value))
         elif isinstance(value, numbers.Real):
-            value = decimal.Decimal(str(float(value)))
+            value = context.create_decimal(str(float(value)))
         elif isinstance(value, str):
-            value = decimal.Decimal(value)
+            value = context.create_decimal(value)
         if isinstance(value, decimal.Decimal):
-            # the default precision of 28 digits is less than the 38 digits of a Snowflake decimal
-            with decimal.localcontext() as ctx:
-                ctx.prec = decimal.MAX_PREC
-                if not value.is_finite():
-                    raise ValueError(f"{value!r} is not a finite number")
-                value = value.quantize(quantum, rounding=decimal.ROUND_HALF_UP)
+            if not value.is_finite():
+                raise ValueError(f"{value!r} is not a finite number")
+            too_large = ValueError(
+                f"{value!r} doesn't fit into {precision} digits, "
+                f"{scale} of them after the decimal point"
+            )
+            # checked before quantize(), which would compute all the digits of values like 1E+999999999
+            if value and value.adjusted() >= precision - scale:
+                raise too_large
+            value = value.quantize(quantum, context=context)
             if len(value.as_tuple().digits) > precision:
-                raise ValueError(
-                    f"{value!r} doesn't fit into {precision} digits, "
-                    f"{scale} of them after the decimal point"
-                )
+                raise too_large
         return value
 
     return convert
@@ -331,6 +445,10 @@ def _to_integer(value: Any) -> Any:
         return int(bool(value))
     if isinstance(value, int):
         return _check_int64(value, int(value))
+    if isinstance(value, decimal.Decimal) and value.is_finite() and value:
+        # checked before int(), which would compute all the digits of values like 1E+1000000
+        if value.adjusted() >= 19:
+            raise ValueError(f"{value!r} is out of range for a 64-bit integer column")
     if isinstance(value, (decimal.Decimal, numbers.Real)):
         try:
             integral = value == int(value)  # int() raises for NaN and infinity
@@ -342,17 +460,41 @@ def _to_integer(value: Any) -> Any:
     return value
 
 
-def _string_length_checker(length: int) -> Callable[[Any], Any]:
-    # COPY INTO fails with an opaque error for values that are longer than the column
-    def check(value: Any) -> Any:
-        text = value.decode("utf-8") if isinstance(value, (bytes, bytearray)) else value
-        if isinstance(text, str) and len(text) > length:
+def _string_converter(length: Optional[int]) -> Callable[[Any], str]:
+    # like PySpark, which converts all values with str(), and booleans to lower case
+    def convert(value: Any) -> str:
+        text = str(value).lower() if isinstance(value, bool) else str(value)
+        # COPY INTO fails with an opaque error for values that are longer than the column
+        if length and len(text) > length:
             raise ValueError(
                 f"The value has {len(text)} characters, but the column holds at most {length}"
             )
-        return value
+        return text
 
-    return check
+    return convert
+
+
+def _check_arrow_time_range(column: Any) -> None:
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    # Arrow doesn't check that times are within a day, and to_pylist() wraps them around
+    bounds = pc.min_max(column.cast(pa.int64())).as_py()
+    if bounds["min"] is not None and not (
+        0 <= bounds["min"] and bounds["max"] < 86400 * 10**6
+    ):
+        raise ValueError("A time value is not between 00:00:00 and 23:59:59.999999")
+
+
+def _dictionary_decode(column: Any) -> Any:
+    import pyarrow as pa
+
+    if isinstance(column, pa.ChunkedArray):
+        return pa.chunked_array(
+            [chunk.dictionary_decode() for chunk in column.chunks],
+            type=column.type.value_type,
+        )
+    return column.dictionary_decode()
 
 
 def _check_arrow_string_length(column: Any, length: int) -> None:
@@ -397,9 +539,7 @@ def _arrow_type_and_converter(
     if isinstance(datatype, _FractionalType):
         return pa.float64(), _to_float
     if isinstance(datatype, StringType):
-        return pa.string(), (
-            _string_length_checker(datatype.length) if datatype.length else None
-        )
+        return pa.string(), _string_converter(datatype.length)
     if isinstance(datatype, BinaryType):
         return pa.binary(), _to_binary
     if isinstance(datatype, BooleanType):
@@ -448,25 +588,21 @@ def rows_to_arrow_table(
 def _arrow_column_indices(
     column_names: List[str], matcher: FieldMatcher, partition_idx: int
 ) -> List[int]:
-    indices = matcher.match(column_names)
-    if all(i is not None for i in indices):
-        return indices
-    # columns are matched by position only if none of the names match
-    if all(i is None for i in indices) and len(column_names) == len(matcher.fields):
-        return list(range(len(column_names)))
-    missing = [n for n, i in zip(matcher.names, indices) if i is None]
-    raise SnowparkDataframeReaderException(
-        f"DataSourceReader.read() yielded Arrow data for partition {partition_idx} with columns "
-        f"{column_names}, which don't include the schema fields {missing}."
-    )
+    indices, problems = matcher.match(column_names)
+    if problems:
+        raise SnowparkDataframeReaderException(
+            f"The Arrow columns of partition {partition_idx} yielded by DataSourceReader.read() must "
+            f"be exactly the schema fields, but the Arrow data with the columns {column_names} {problems}."
+        )
+    return indices
 
 
-def _arrow_column_to_pylist(column: Any) -> List[Any]:
-    """Like ``to_pylist()``, but converts Arrow map values to dicts instead of lists of tuples."""
+def _is_list_like(arrow_type: "pyarrow.DataType") -> bool:
     import pyarrow as pa
 
-    list_checks = [
-        getattr(pa.types, name)
+    # older pyarrow versions have no list view types
+    return any(
+        getattr(pa.types, name)(arrow_type)
         for name in (
             "is_list",
             "is_large_list",
@@ -475,10 +611,12 @@ def _arrow_column_to_pylist(column: Any) -> List[Any]:
             "is_large_list_view",
         )
         if hasattr(pa.types, name)
-    ]
+    )
 
-    def is_list_like(arrow_type: "pyarrow.DataType") -> bool:
-        return any(check(arrow_type) for check in list_checks)
+
+def _arrow_column_to_pylist(column: Any) -> List[Any]:
+    """Like ``to_pylist()``, but converts Arrow map values to dicts instead of lists of tuples."""
+    import pyarrow as pa
 
     def has_map(arrow_type: "pyarrow.DataType") -> bool:
         if pa.types.is_map(arrow_type):
@@ -487,7 +625,9 @@ def _arrow_column_to_pylist(column: Any) -> List[Any]:
             return any(
                 has_map(arrow_type.field(i).type) for i in range(arrow_type.num_fields)
             )
-        if is_list_like(arrow_type):
+        if pa.types.is_dictionary(arrow_type):
+            return has_map(arrow_type.value_type)
+        if _is_list_like(arrow_type):
             return has_map(arrow_type.value_type)
         return False
 
@@ -501,7 +641,10 @@ def _arrow_column_to_pylist(column: Any) -> List[Any]:
                 f.name: convert(value[f.name], f.type)
                 for f in (arrow_type.field(i) for i in range(arrow_type.num_fields))
             }
-        if is_list_like(arrow_type):
+        if pa.types.is_dictionary(arrow_type):
+            # to_pylist() has decoded the values
+            return convert(value, arrow_type.value_type)
+        if _is_list_like(arrow_type):
             return [convert(v, arrow_type.value_type) for v in value]
         return value
 
@@ -511,62 +654,51 @@ def _arrow_column_to_pylist(column: Any) -> List[Any]:
     return [convert(v, column.type) for v in values]
 
 
+def _arrow_source_type_allowed(
+    arrow_type: "pyarrow.DataType", datatype: DataType
+) -> bool:
+    """Whether Arrow data of this type can be loaded into a column of the schema type. Like
+    PySpark, Arrow data is not converted between kinds of types, only widened without loss."""
+    import pyarrow.types as pat
+
+    if pat.is_null(arrow_type) or isinstance(datatype, VariantType):
+        return True
+    if isinstance(datatype, _IntegralType):
+        return pat.is_integer(arrow_type)
+    if isinstance(datatype, DecimalType):
+        return pat.is_decimal(arrow_type) or pat.is_integer(arrow_type)
+    if isinstance(datatype, _FractionalType):
+        return pat.is_floating(arrow_type)
+    if isinstance(datatype, StringType):
+        return pat.is_string(arrow_type) or pat.is_large_string(arrow_type)
+    if isinstance(datatype, BinaryType):
+        return (
+            pat.is_binary(arrow_type)
+            or pat.is_large_binary(arrow_type)
+            or pat.is_fixed_size_binary(arrow_type)
+        )
+    if isinstance(datatype, BooleanType):
+        return pat.is_boolean(arrow_type)
+    if isinstance(datatype, DateType):
+        return pat.is_date(arrow_type)
+    if isinstance(datatype, TimeType):
+        return pat.is_time(arrow_type)
+    if isinstance(datatype, TimestampType):
+        return pat.is_timestamp(arrow_type)
+    if isinstance(datatype, ArrayType):
+        return _is_list_like(arrow_type)
+    if isinstance(datatype, MapType):
+        return pat.is_map(arrow_type)
+    if isinstance(datatype, StructType):
+        return pat.is_struct(arrow_type)
+    return False  # pragma: no cover
+
+
 def _check_arrow_source_type(
     arrow_type: "pyarrow.DataType", datatype: DataType
 ) -> None:
-    """Rejects the conversions that rows don't support, instead of letting ``cast`` accept them,
-    for example integers as timestamps, or strings as numbers."""
-    import pyarrow as pa
-
-    is_binary = pa.types.is_binary(arrow_type) or pa.types.is_large_binary(arrow_type)
-    is_text = (
-        pa.types.is_string(arrow_type)
-        or pa.types.is_large_string(arrow_type)
-        or is_binary
-    )
-    if isinstance(datatype, (TimestampType, DateType, TimeType)):
-        # rows don't convert numbers or binary data to these types, and timestamps are not times
-        rejected = (
-            pa.types.is_integer(arrow_type)
-            or pa.types.is_floating(arrow_type)
-            or pa.types.is_binary(arrow_type)
-            or pa.types.is_large_binary(arrow_type)
-            or (isinstance(datatype, TimeType) and pa.types.is_timestamp(arrow_type))
-        )
-    elif isinstance(datatype, BooleanType):
-        rejected = not (pa.types.is_boolean(arrow_type) or pa.types.is_null(arrow_type))
-    elif isinstance(datatype, (_IntegralType, _FractionalType)):
-        # rows convert strings to decimals. Booleans are loaded as 0 and 1 into integer columns only,
-        # and temporal values are not numbers
-        rejected = (
-            (is_text and not isinstance(datatype, DecimalType))
-            or (is_binary and isinstance(datatype, DecimalType))
-            or (
-                pa.types.is_boolean(arrow_type)
-                and isinstance(datatype, _FractionalType)
-            )
-            or pa.types.is_temporal(arrow_type)
-        )
-    elif isinstance(datatype, StringType):
-        # rows don't convert booleans or temporal values to strings
-        rejected = pa.types.is_boolean(arrow_type) or pa.types.is_temporal(arrow_type)
-    else:
-        rejected = False
-    if rejected:
+    if not _arrow_source_type_allowed(arrow_type, datatype):
         raise ValueError(f"Arrow type {arrow_type} can't be converted to {datatype}")
-
-
-def _lossy_cast_allowed(arrow_type: "pyarrow.DataType", datatype: DataType) -> bool:
-    """Whether rows accept the precision loss of converting integers to floats, or of
-    truncating times to microseconds, so ``cast`` shouldn't raise for it. Timestamp columns
-    are staged as strings and never get here, and timestamps are rejected for time columns."""
-    import pyarrow as pa
-
-    if isinstance(datatype, _FractionalType):
-        return pa.types.is_integer(arrow_type)
-    if isinstance(datatype, TimeType):
-        return pa.types.is_time(arrow_type)
-    return False
 
 
 def arrow_to_staged_table(
@@ -582,8 +714,9 @@ def arrow_to_staged_table(
         column = data.column(col_idx)
         try:
             if pa.types.is_dictionary(column.type):
-                # decode before the checks and casts, which don't expect dictionaries
-                column = column.cast(column.type.value_type)
+                # decode before the checks and casts, which don't expect dictionaries. cast() can't
+                # decode dictionaries of nested types like maps
+                column = _dictionary_decode(column)
             # view types behave like their regular counterparts. Older pyarrow has no view types
             is_string_view = getattr(pa.types, "is_string_view", None)
             is_binary_view = getattr(pa.types, "is_binary_view", None)
@@ -594,52 +727,35 @@ def arrow_to_staged_table(
             if not field.nullable and column.null_count:
                 raise ValueError("NULL values in a NOT NULL column")
             _check_arrow_source_type(column.type, field.datatype)
-            if is_semi_structured(field.datatype):
+            arrow_type, _ = _arrow_type_and_converter(field.datatype)
+            if pa.types.is_null(column.type):
+                column = column.cast(arrow_type)
+            elif is_semi_structured(field.datatype):
                 column = pa.array(
                     [_json_dumps(v) for v in _arrow_column_to_pylist(column)],
                     type=pa.string(),
                 )
             elif isinstance(field.datatype, TimestampType):
                 # staged as ISO strings like the timestamps of rows, to keep the time zone offset
-                if not (
-                    pa.types.is_string(column.type)
-                    or pa.types.is_large_string(column.type)
+                column = pa.array(
+                    [
+                        None if v is None else _to_timestamp_string(v)
+                        for v in column.to_pylist()
+                    ],
+                    type=pa.string(),
+                )
+            elif column.type != arrow_type:
+                if isinstance(field.datatype, DecimalType) and pa.types.is_integer(
+                    column.type
                 ):
-                    if not pa.types.is_timestamp(column.type):
-                        column = column.cast(pa.timestamp("us"))
-                    column = pa.array(
-                        [
-                            None if v is None else _to_timestamp_string(v)
-                            for v in column.to_pylist()
-                        ],
-                        type=pa.string(),
-                    )
-            else:
-                arrow_type, converter = _arrow_type_and_converter(field.datatype)
-                if column.type != arrow_type:
-                    if isinstance(field.datatype, DecimalType) or (
-                        isinstance(field.datatype, (TimeType, DateType))
-                        and (
-                            pa.types.is_string(column.type)
-                            or pa.types.is_large_string(column.type)
-                        )
-                    ):
-                        # decimals round half-up like the decimals of rows, instead of raising or
-                        # truncating, and the strings of dates and times are parsed like in rows
-                        column = pa.array(
-                            [
-                                None if v is None else converter(v)
-                                for v in column.to_pylist()
-                            ],
-                            type=arrow_type,
-                        )
-                    else:
-                        column = column.cast(
-                            arrow_type,
-                            safe=not _lossy_cast_allowed(column.type, field.datatype),
-                        )
-                if isinstance(field.datatype, StringType) and field.datatype.length:
-                    _check_arrow_string_length(column, field.datatype.length)
+                    # pyarrow checks the precision of the integer type instead of the values
+                    column = column.cast(pa.decimal128(38, 0))
+                # safe casts raise instead of overflowing, rounding or truncating
+                column = column.cast(arrow_type, safe=True)
+            if isinstance(field.datatype, StringType) and field.datatype.length:
+                _check_arrow_string_length(column, field.datatype.length)
+            if isinstance(field.datatype, TimeType):
+                _check_arrow_time_range(column)
         except Exception as exc:
             raise _conversion_error(field, partition_idx, exc) from exc
         arrays.append(column)

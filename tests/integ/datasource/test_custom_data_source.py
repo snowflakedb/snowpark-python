@@ -123,6 +123,25 @@ ALL_TYPES_SCHEMA = (
 )
 
 
+ALL_TYPES_SCHEMA_NAMES = [
+    "i",
+    "d",
+    "f",
+    "b",
+    "bin",
+    "dt",
+    "t",
+    "ntz",
+    "ltz",
+    "tz",
+    "a",
+    "m",
+    "o",
+    "v",
+    "Quoted",
+]
+
+
 class AllTypesDataSource(DataSource):
     def schema(self):
         return ALL_TYPES_SCHEMA
@@ -154,20 +173,25 @@ class AllTypesReader(DataSourceReader):
                 {"nested": [1, {"a": None}]},
                 "q",
             )
-            yield {"I": 2, "Quoted": "only quoted"}
+            # dicts must have all the schema fields
+            yield {
+                **dict.fromkeys(ALL_TYPES_SCHEMA_NAMES),
+                "i": 2,
+                "Quoted": "only quoted",
+            }
         else:
             yield pa.record_batch(
                 {
                     "i": pa.array([3]),
-                    "d": pa.array([1.0]),
-                    "f": pa.array([2]),
+                    "d": pa.array([decimal.Decimal("1.00")]),
+                    "f": pa.array([2.0]),
                     "b": pa.array([False]),
                     "bin": pa.array([b"x"]),
                     "dt": pa.array([datetime.date(2024, 1, 1)]),
                     "t": pa.array([datetime.time(1)]),
                     "ntz": pa.array([NAIVE]),
                     "ltz": pa.array([AWARE]),
-                    "tz": pa.array([AWARE.isoformat()]),
+                    "tz": pa.array([AWARE]),
                     "a": pa.array([[3]]),
                     "m": pa.array([[("a", 1)]], pa.map_(pa.string(), pa.int64())),
                     "o": pa.array([{"x": 3}]),

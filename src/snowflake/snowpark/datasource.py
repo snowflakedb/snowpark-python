@@ -207,8 +207,16 @@ class DataSourceReader(ABC):
         - a dict, matched to the schema by field name.
 
         Field names are matched case-insensitively unless the schema field name is quoted.
-        Columns of a ``RecordBatch`` or ``Table`` are matched to the schema by name the same way, or by
-        position when the names don't match and the number of columns is the same.
+        The names of a dict or a named ``Row`` must be exactly the schema field names: a missing,
+        extra or duplicated name raises an error. Like in PySpark, values of any type are
+        converted into ``STRING`` columns with ``str()``, except that booleans become ``true`` or ``false``.
+
+        The columns of a ``RecordBatch`` or ``Table`` are matched to the schema by name only, the
+        same way, and must be exactly the schema fields. Like in PySpark, Arrow data is not
+        converted between kinds of types, so a column type must match the schema type. Only lossless
+        widenings are accepted: integers of any width for integer columns, and also for decimal
+        columns if the values fit; floats of any width for float columns; ``string`` or ``large_string``
+        for ``STRING``. Dictionary and view types are decoded, and a ``null`` column fits any column.
 
         Args:
             partition: One of the partitions returned by :meth:`partitions`.
