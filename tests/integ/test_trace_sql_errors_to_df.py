@@ -503,7 +503,7 @@ def test_in_subquery_upstream_error(session, simplifier, cte, ast):
         # Keep schema inference for the IN operand valid with either simplifier setting.
         subquery = data.select(col("a").alias("c"))
         result = culprit.filter(col("a").in_(subquery))
-        with session.query_history() as history:
+        with session.query_history(include_error=True) as history:
             with pytest.raises(SnowparkSQLException) as ex:
                 result.collect()
         assert _mapped_lines(ex) == [line]
