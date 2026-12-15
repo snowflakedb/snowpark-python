@@ -104,19 +104,17 @@ def resolve_and_update_snowflake_plan(
     node.queries = new_snowflake_plan.queries
     if context._enable_trace_sql_errors_to_dataframe:
         # Re-resolution gives the new plan a fresh UUID, but its queries are
-        # installed on the existing node. Rebind only the new plan's own lines;
-        # child UUIDs must still identify the same descendants.
-        node.queries = list(node.queries)
-        node.queries[-1] = copy.copy(node.queries[-1])
-        node.queries[-1].query_line_intervals = [
-            replace(
-                interval,
-                uuid=node.uuid
+        # installed on the existing node. Rebind only the new plan's own lines,
+        # including those of queries before the last; child UUIDs must still
+        # identify the same descendants.
+        node.queries = [copy.copy(query) for query in node.queries]
+        for query in node.queries:
+            query.query_line_intervals = [
+                replace(interval, uuid=node.uuid)
                 if interval.uuid == new_snowflake_plan.uuid
-                else interval.uuid,
-            )
-            for interval in node.queries[-1].query_line_intervals
-        ]
+                else interval
+                for interval in query.query_line_intervals
+            ]
     node.post_actions = new_snowflake_plan.post_actions
     node.expr_to_alias = new_snowflake_plan.expr_to_alias
     node.is_ddl_on_temp_object = new_snowflake_plan.is_ddl_on_temp_object

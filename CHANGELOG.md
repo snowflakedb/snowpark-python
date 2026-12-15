@@ -29,6 +29,7 @@
 - Fixed DataFrame tracing, enabled with `context.configure_development_features(enable_dataframe_trace_on_error=True)` (Experimental), reporting internal Modin locations instead of user code as the source of DataFrames converted from Snowpark pandas.
 - Fixed SQL error tracing, enabled with `context.configure_development_features(enable_trace_sql_errors_to_dataframe=True)` (Experimental), reporting no Python source location for errors in DataFrame operations before a `Column.in_(DataFrame)` filter, and leaving internal comments in the SQL of aggregation, distinct and pivot queries built on such a filter.
 - Fixed SQL error tracing, enabled with `context.configure_development_features(enable_trace_sql_errors_to_dataframe=True)` (Experimental), altering whitespace or comment-like text in submitted SQL, leaving internal comments in SQL after tracing was disabled, attributing errors in single-line subqueries to the enclosing operation, and omitting the source location for missing objects whose names contain an apostrophe.
+- Fixed SQL error tracing, enabled with `context.configure_development_features(enable_trace_sql_errors_to_dataframe=True)` (Experimental), reporting no Python source location, or the enclosing call instead of the failing DataFrame operation, for errors in the input of `limit` after `sort`, `rename`, `stat.sample_by`, set operations such as `union_all`, view creation, `Table.update`, `Table.delete`, `Table.merge` and `DataFrameWriter.copy_into_location`.
 
 ### Snowpark Local Testing Updates
 

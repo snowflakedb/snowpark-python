@@ -28,6 +28,7 @@ from snowflake.snowpark.functions import (
     sql_expr,
     sum,
     when,
+    when_matched,
 )
 from snowflake.snowpark.types import IntegerType
 from snowflake.snowpark.window import Window
@@ -75,6 +76,123 @@ def setup(request, session, monkeypatch):
         assert not is_ast_enabled(), "the debug features must not turn the AST on"
     finally:
         set_ast_state(AstFlagSource.TEST, original)
+
+
+@pytest.mark.parametrize("cte", [False, True])
+@pytest.mark.parametrize("simplifier", [False, True])
+@pytest.mark.parametrize("emit_ast", [False, True])
+@pytest.mark.parametrize("tracing", [False, True])
+@pytest.mark.parametrize(
+    "operation",
+    [
+        "limit_sort",
+        "rename",
+        "sample_by",
+        "union_all",
+        "view",
+        "merge",
+        "update",
+        "delete",
+        "copy_location",
+    ],
+)
+def test_builder_child_error_at_execution(
+    session, multiline, cte, simplifier, operation, emit_ast, tracing
+):
+    original_ast = is_ast_enabled()
+    original_tracing = context._enable_trace_sql_errors_to_dataframe
+    original_cte = session._cte_optimization_enabled
+    original_simplifier = session.sql_simplifier_enabled
+    original_reduce = session.reduce_describe_query_enabled
+    original_sample = session.conf.get("use_simplified_query_generation")
+    table = Utils.random_name_for_temp_object(TempObjectType.TABLE)
+    stage = Utils.random_name_for_temp_object(TempObjectType.STAGE)
+    view = Utils.random_name_for_temp_object(TempObjectType.VIEW)
+    try:
+        set_ast_state(AstFlagSource.TEST, emit_ast)
+        context.configure_development_features(
+            enable_trace_sql_errors_to_dataframe=tracing
+        )
+        session._cte_optimization_enabled = cte
+        session.sql_simplifier_enabled = simplifier
+        session.reduce_describe_query_enabled = True
+        session.conf.set("use_simplified_query_generation", True)
+        session.sql(f"CREATE TEMPORARY TABLE {table} (ID INT, V INT)").collect()
+        session.sql(f"CREATE TEMPORARY STAGE {stage}").collect()
+        target = session.table(table)
+        df = session.create_dataframe([[1, 2]], schema=["src_key", "z"])
+        # Cache valid metadata so column lookup cannot fail before the tested command.
+        _ = df.schema
+        _ = target.schema
+        bad = df.filter(array_construct(col("z")) + lit(5) > 0)
+        culprit = Utils.get_current_line_number_sys() - 1
+        if operation == "limit_sort":
+            result = bad.sort("src_key").limit(5)
+        elif operation == "rename":
+            result = bad.rename({"src_key": "renamed"})
+        elif operation == "sample_by":
+            result = bad.sample_by("src_key", {1: 1.0})
+        elif operation == "union_all":
+            result = bad.union_all(df)
+        with session.query_history(
+            include_describe=True, include_error=True
+        ) as history:
+            with pytest.raises(SnowparkSQLException) as ex:
+                if operation == "view":
+                    bad.create_or_replace_temp_view(view)
+                elif operation == "merge":
+                    target.merge(
+                        bad,
+                        target["id"] == bad["src_key"],
+                        [when_matched().update({"v": bad["z"]})],
+                    )
+                elif operation == "update":
+                    target.update(
+                        {"v": bad["z"]}, target["id"] == bad["src_key"], source=bad
+                    )
+                elif operation == "delete":
+                    target.delete(target["id"] == bad["src_key"], source=bad)
+                elif operation == "copy_location":
+                    bad.write.copy_into_location(
+                        "@" + stage,
+                        file_format_type="CSV",
+                        validation_mode="RETURN_ROWS",
+                    )
+                else:
+                    result.collect()
+        submitted = [
+            record for record in history.queries if record.query_id == ex.value.sfqid
+        ]
+        assert len(submitted) == 1
+        assert not submitted[0].is_describe
+        assert submitted[0].sql_text == ex.value.query
+        statement = ex.value.query.lstrip().upper()
+        if operation in ("merge", "update", "delete"):
+            assert statement.startswith(operation.upper())
+        elif operation == "view":
+            assert "CREATE" in statement and "VIEW" in statement
+        elif operation == "copy_location":
+            assert statement.startswith("COPY")
+        elif operation == "union_all":
+            assert "UNION ALL" in statement
+        assert _mapped_lines(ex) == ([culprit] if tracing else []), (
+            ex.value.debug_context,
+            ex.value.query,
+        )
+        assert is_ast_enabled() == emit_ast
+        assert not re.search(r"\n-- [0-9a-f-]{36}\n", ex.value.query)
+    finally:
+        context.configure_development_features(
+            enable_trace_sql_errors_to_dataframe=original_tracing
+        )
+        set_ast_state(AstFlagSource.TEST, original_ast)
+        session.sql(f"DROP VIEW IF EXISTS {view}").collect()
+        session.sql(f"DROP TABLE IF EXISTS {table}").collect()
+        session.sql(f"DROP STAGE IF EXISTS {stage}").collect()
+        session._cte_optimization_enabled = original_cte
+        session.sql_simplifier_enabled = original_simplifier
+        session.reduce_describe_query_enabled = original_reduce
+        session.conf.set("use_simplified_query_generation", original_sample)
 
 
 @pytest.mark.parametrize("simplifier", [False, True])
