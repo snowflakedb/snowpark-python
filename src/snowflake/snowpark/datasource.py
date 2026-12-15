@@ -36,7 +36,7 @@ Options whose names start with ``snowpark.`` configure ingestion and are not pas
   Read them in ``read()`` with ``_snowflake.get_generic_secret_string(alias)``.
 - ``snowpark.max_workers``: Number of threads or processes used in local ingestion. Defaults to the number of CPUs.
 - ``snowpark.fetch_with_process``: Whether to use processes instead of threads in local ingestion. Defaults to ``False``.
-- ``snowpark.batch_size``: Maximum number of rows staged per Parquet file in local ingestion. Defaults to 100000.
+- ``snowpark.fetch_size``: Maximum number of rows staged per Parquet file in local ingestion. Defaults to 100000.
   It only batches rows yielded as tuples, ``Row`` objects or dicts; each Arrow ``RecordBatch`` or ``Table``
   yielded by ``read()`` is staged whole as one Parquet file.
 
