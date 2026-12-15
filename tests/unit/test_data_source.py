@@ -1161,6 +1161,7 @@ def test_jdbc_correction_ssl_flag_is_postgres_only(base):
 
 
 def test_local_ingestion_raises_when_upload_fails_while_fetch_threads_wait():
+    import io
     import queue
     import threading
     import time
@@ -1171,25 +1172,36 @@ def test_local_ingestion_raises_when_upload_fails_while_fetch_threads_wait():
     from snowflake.snowpark._internal.data_source import utils
     from snowflake.snowpark.exceptions import SnowparkDataframeReaderException
 
+    read_calls = []
+
     class Reader:
         def read(self, partition):
+            read_calls.append(partition)
             # More chunks than the parquet queue holds, so the fetch threads block on it.
             for _ in range(50):
                 yield [(1,)]
 
-        def data_source_data_to_pandas_df(self, data):
-            return pd.DataFrame(data, columns=["A"])
+        def data_to_parquet_bytesio(self, data):
+            return io.BytesIO(pd.DataFrame(data, columns=["A"]).to_parquet())
 
     def failing_upload(**kwargs):
         time.sleep(1)
         raise RuntimeError("upload failed")
 
     created_queues = []
+    full_events = []
 
     class RecordingQueue(queue.Queue):
         def __init__(self, *args, **kwargs) -> None:
             super().__init__(*args, **kwargs)
             created_queues.append(self)
+
+        def put(self, item, block=True, timeout=None):
+            try:
+                super().put(item, block, timeout)
+            except queue.Full:
+                full_events.append(item)
+                raise
 
     recording_queue_module = types.SimpleNamespace(
         Queue=RecordingQueue, Empty=queue.Empty, Full=queue.Full
@@ -1202,7 +1214,7 @@ def test_local_ingestion_raises_when_upload_fails_while_fetch_threads_wait():
     def ingest():
         try:
             utils.local_ingestion(
-                Mock(), partitioner, ["q0", "q1"], 2, "stage", "table", {}, {}
+                Mock(), partitioner.reader, ["q0", "q1"], 2, "stage", "table", {}, {}
             )
         except SnowparkDataframeReaderException as e:
             errors.append(e)
@@ -1225,6 +1237,9 @@ def test_local_ingestion_raises_when_upload_fails_while_fetch_threads_wait():
 
     assert not hung, "local_ingestion did not return after the upload failed"
     assert len(errors) == 1 and "upload failed" in str(errors[0])
+    # the fetch threads really ran and blocked on the full queue until the upload failure stopped them
+    assert len(read_calls) == 2
+    assert full_events
 
 
 @pytest.mark.parametrize(
