@@ -10,6 +10,7 @@
   - `try_to_file`
   - `fl_filter_pages`
 - `to_file` now accepts an optional second argument `relative_path` for the `(stage_name, relative_path)` form, and a `dict` literal for the metadata-object form.
+- Added Python custom data sources (private preview), following PySpark's Python Data Source API. Implement `snowflake.snowpark.datasource.DataSource` and `DataSourceReader`, register the data source with `Session.datasource.register()`, and read it with `session.read.format(...).load()`. `read()` runs on the client, and the data is loaded into a temporary table. Reads inside Snowflake are not supported yet, and custom data sources are not supported in local testing.
 
 #### Improvements
 
@@ -17,6 +18,7 @@
 
 #### Bug Fixes
 
+- Fixed a memory leak where sessions closed with `Session.close()` could not be garbage-collected because their interpreter-exit hook was never removed.
 - Fixed SQL error tracing, enabled with `context.configure_development_features(enable_trace_sql_errors_to_dataframe=True)` (Experimental), reporting earlier DataFrame operations as the source of a schema-inference error in a projection instead of only the operation that created it.
 - Fixed missing Python source locations for SQL errors raised during `DataFrame.flatten()` schema inference when tracing is enabled with `context.configure_development_features(enable_trace_sql_errors_to_dataframe=True)` (Experimental).
 - Fixed a bug where `enable_trace_sql_errors_to_dataframe` in `context.configure_development_features` (Experimental) reported no Python source position when large query breakdown split a query. The source is omitted when the SQL of an operation is not rendered at the lines it was generated with, as can happen with single-line queries.
@@ -26,7 +28,20 @@
 - Fixed a bug where SQL error tracing, enabled with `snowflake.snowpark.context.configure_development_features(enable_trace_sql_errors_to_dataframe=True)` (Experimental), changed shared plan provenance during final-query and pre-query lookups, causing later lookups to inherit another parent's source locations.
 - Fixed SQL error tracing, enabled with `context.configure_development_features(enable_trace_sql_errors_to_dataframe=True)` (Experimental), attributing a missing-object error to the final DataFrame operation instead of the `Session.table` call that referenced the missing object.
 - Fixed DataFrame tracing, enabled with `context.configure_development_features(enable_dataframe_trace_on_error=True)` (Experimental), reporting internal Modin locations instead of user code as the source of DataFrames converted from Snowpark pandas.
-- Fixed a memory leak where sessions closed with `Session.close()` could not be garbage-collected because their interpreter-exit hook was never removed.
+- Fixed SQL error tracing, enabled with `context.configure_development_features(enable_trace_sql_errors_to_dataframe=True)` (Experimental), reporting no Python source location for errors in DataFrame operations before a `Column.in_(DataFrame)` filter, and leaving internal comments in the SQL of aggregation, distinct and pivot queries built on such a filter.
+- Fixed SQL error tracing, enabled with `context.configure_development_features(enable_trace_sql_errors_to_dataframe=True)` (Experimental), altering whitespace or comment-like text in submitted SQL, leaving internal comments in SQL after tracing was disabled, attributing errors in single-line subqueries to the enclosing operation, and omitting the source location for missing objects whose names contain an apostrophe.
+
+### Snowpark Local Testing Updates
+
+#### Bug Fixes
+
+- Fixed a bug where `datediff` counted whole elapsed units instead of date or time part boundaries.
+
+### Snowpark Local Testing Updates
+
+#### Bug Fixes
+
+- Fixed a bug where `DecimalType` values lost precision because they were converted through `float`.
 
 ## 1.60.0 (2026-12-09)
 

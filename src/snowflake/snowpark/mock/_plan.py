@@ -164,6 +164,7 @@ from snowflake.snowpark.mock._snowflake_data_type import (
     get_coerce_result_type,
 )
 from snowflake.snowpark.mock._util import (
+    cast_decimal_column_to_float,
     convert_wildcard_to_regex,
     custom_comparator,
     fix_drift_between_column_sf_type_and_dtype,
@@ -173,6 +174,7 @@ from snowflake.snowpark.types import (
     BooleanType,
     ByteType,
     DateType,
+    DecFloatType,
     DecimalType,
     DoubleType,
     FloatType,
@@ -2397,6 +2399,13 @@ def calculate_expression(
             right = fix_drift_between_column_sf_type_and_dtype(
                 calculate_expression(exp.right, input_data, analyzer, expr_to_alias)
             )
+            # Snowflake computes NUMBER with FLOAT, and POWER, in floating point
+            if isinstance(exp, Pow) or any(
+                isinstance(c.sf_type.datatype, (FloatType, DoubleType, DecFloatType))
+                for c in (left, right)
+            ):
+                left = cast_decimal_column_to_float(left)
+                right = cast_decimal_column_to_float(right)
         else:
             # INTERVAL is syntactic sugar for DATEADD.
             right = exp.right
