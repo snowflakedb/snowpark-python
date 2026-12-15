@@ -146,26 +146,84 @@ def test_run_query_exceptions(mock_server_connection, caplog):
 
 
 @pytest.mark.parametrize(
-    "missing_packages, expected_message",
+    "missing_packages, error, to_iter, expected_message",
     [
-        ({"pyarrow"}, "Required packages are not installed: pyarrow\\."),
-        (set(), "Optional dependency: 'pandas' is not installed"),
+        (
+            {"pyarrow"},
+            ProgrammingError(
+                msg="Optional dependency: 'pandas' is not installed",
+                errno=ER_NO_PYARROW,
+            ),
+            False,
+            "Required packages are not installed: pyarrow\\.",
+        ),
+        (
+            {"pandas"},
+            ProgrammingError(
+                msg="Optional dependency: 'pandas' is not installed",
+                errno=ER_NO_PYARROW,
+            ),
+            False,
+            "Required packages are not installed: pandas\\.",
+        ),
+        (
+            {"pandas", "pyarrow"},
+            ProgrammingError(
+                msg="Optional dependency: 'pandas' is not installed",
+                errno=ER_NO_PYARROW,
+            ),
+            False,
+            "Required packages are not installed: pandas, pyarrow\\.",
+        ),
+        (
+            {"pyarrow"},
+            ProgrammingError(
+                msg="Optional dependency: 'pandas' is not installed",
+                errno=ER_NO_PYARROW,
+            ),
+            True,
+            "Required packages are not installed: pyarrow\\.",
+        ),
+        (
+            set(),
+            ProgrammingError(
+                msg="Optional dependency: 'pandas' is not installed",
+                errno=ER_NO_PYARROW,
+            ),
+            False,
+            "Optional dependency: 'pandas' is not installed",
+        ),
+        (
+            {"pyarrow"},
+            ProgrammingError(msg="SQL compilation error"),
+            False,
+            "SQL compilation error",
+        ),
+    ],
+    ids=[
+        "pyarrow_missing",
+        "pandas_missing",
+        "both_missing",
+        "pyarrow_missing_batches",
+        "both_installed",
+        "unrelated_error",
     ],
 )
 def test_fetch_pandas_missing_dependency_error_names_missing_packages(
-    mock_server_connection, missing_packages, expected_message
+    mock_server_connection, missing_packages, error, to_iter, expected_message
 ):
     find_spec = importlib.util.find_spec
     cursor = MagicMock(_query_result_format="arrow")
-    cursor.fetch_pandas_all.side_effect = ProgrammingError(
-        msg="Optional dependency: 'pandas' is not installed", errno=ER_NO_PYARROW
-    )
+    cursor.fetch_pandas_all.side_effect = error
+    cursor.connection.cursor.return_value.fetch_pandas_batches.side_effect = error
     with mock.patch(
         "importlib.util.find_spec",
         side_effect=lambda name: None if name in missing_packages else find_spec(name),
     ):
         with pytest.raises(SnowparkFetchDataException, match=expected_message):
-            mock_server_connection._to_data_or_iter(cursor, to_pandas=True)
+            mock_server_connection._to_data_or_iter(
+                cursor, to_pandas=True, to_iter=to_iter
+            )
 
 
 def test_get_result_set_exception(mock_server_connection):
