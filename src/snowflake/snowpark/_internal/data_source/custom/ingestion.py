@@ -1,6 +1,8 @@
 #
 # Copyright (c) 2012-2025 Snowflake Computing Inc. All rights reserved.
 #
+import datetime
+import decimal
 import functools
 import logging
 import os
@@ -81,6 +83,8 @@ DATA_SOURCE_CUSTOM_SQL_COMMENT = (
 )
 _PARTITION_IDX_COLUMN = "SNOWPARK_DATA_SOURCE_PARTITION_IDX"
 _PARTITION_COLUMN = "SNOWPARK_DATA_SOURCE_PARTITION"
+_PARTITIONS_ALIAS = "SNOWPARK_DATA_SOURCE_PARTITIONS"
+_UDTF_ALIAS = "SNOWPARK_DATA_SOURCE_ROWS"
 _SNOWPARK_PACKAGE = "snowflake-snowpark-python"
 
 # Modules pickled by value in server-side ingestion, so that the UDTF does not depend on
@@ -91,6 +95,21 @@ _pickle_by_value_lock = threading.Lock()
 # bounds of the search for local modules in the state of the reader and partitions
 _MAX_STATE_DEPTH = 20
 _MAX_STATE_VALUES = 100_000
+# values without attributes or items that can refer to a module
+_PRIMITIVE_TYPES = (
+    str,
+    bytes,
+    bytearray,
+    int,
+    float,
+    complex,
+    bool,
+    type(None),
+    decimal.Decimal,
+    datetime.date,
+    datetime.time,
+    datetime.timedelta,
+)
 
 
 def _installed_package_paths() -> List[str]:
@@ -159,14 +178,22 @@ def _local_modules_of(
             pending.append(module)
 
     visited = set()
+    bound_hit = False
 
     def visit(value: Any, depth: int, is_root: bool = False) -> None:
+        nonlocal bound_hit
         # a local module can also be used only by a value that the reader holds
-        if (
-            depth > _MAX_STATE_DEPTH
-            or id(value) in visited
-            or len(visited) > _MAX_STATE_VALUES
+        if isinstance(value, _PRIMITIVE_TYPES) and type(value).__module__ in (
+            "builtins",
+            "datetime",
+            "decimal",
+            "_decimal",
         ):
+            return
+        if depth > _MAX_STATE_DEPTH or id(value) in visited:
+            return
+        if len(visited) > _MAX_STATE_VALUES:
+            bound_hit = True
             return
         visited.add(id(value))
         if isinstance(value, types.ModuleType):
@@ -174,9 +201,12 @@ def _local_modules_of(
         elif isinstance(value, (types.FunctionType, type)):
             add(sys.modules.get(value.__module__))
         elif isinstance(value, (list, tuple, set, frozenset)):
+            # an instance of a subclass, like a NamedTuple, is defined in another module
+            add(sys.modules.get(type(value).__module__))
             for item in list(value):
                 visit(item, depth + 1)
         elif isinstance(value, dict):
+            add(sys.modules.get(type(value).__module__))
             for key, item in list(value.items()):
                 visit(key, depth + 1)
                 visit(item, depth + 1)
@@ -198,6 +228,13 @@ def _local_modules_of(
         for cls in type(obj).__mro__:
             add(sys.modules.get(cls.__module__))
         visit(obj, 0, is_root=True)
+    if bound_hit:
+        logger.warning(
+            "The state of %s is too large to search all of it for local modules, so local "
+            "modules that only its later values use may be missed and not available in the UDTF. "
+            "Upload them with the 'snowpark.imports' option.",
+            type(objects[0]).__name__ if objects else "the reader",
+        )
     # the functions and classes of a module are pickled by reference to the modules defining them
     while pending:
         for value in list(vars(pending.pop()).values()):
@@ -664,11 +701,14 @@ def _udtf_ingestion(
             _emit_ast=False,
         )
 
-    columns = ", ".join(field.name for field in schema.fields)
+    # qualified, because a column of the schema can be named like a column of the partitions table
+    columns = ", ".join(f"{_UDTF_ALIAS}.{field.name}" for field in schema.fields)
     query = (
-        f"SELECT {columns} FROM {partitions_table}, "
-        f"TABLE({udtf_name}({_PARTITION_IDX_COLUMN}, {_PARTITION_COLUMN}) "
-        f"OVER (PARTITION BY {_PARTITION_IDX_COLUMN})) {DATA_SOURCE_CUSTOM_SQL_COMMENT}"
+        f"SELECT {columns} FROM {partitions_table} AS {_PARTITIONS_ALIAS}, "
+        f"TABLE({udtf_name}({_PARTITIONS_ALIAS}.{_PARTITION_IDX_COLUMN}, "
+        f"{_PARTITIONS_ALIAS}.{_PARTITION_COLUMN}) "
+        f"OVER (PARTITION BY {_PARTITIONS_ALIAS}.{_PARTITION_IDX_COLUMN})) AS {_UDTF_ALIAS} "
+        f"{DATA_SOURCE_CUSTOM_SQL_COMMENT}"
     )
     df = cast_udtf_output_columns(
         session.sql(query, _emit_ast=_emit_ast), schema, _emit_ast

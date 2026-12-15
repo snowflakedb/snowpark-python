@@ -913,6 +913,30 @@ def _check_arrow_source_type(
         raise ValueError(f"Arrow type {arrow_type} can't be converted to {datatype}")
 
 
+def _arrow_timestamp_to_pylist(column: "pyarrow.ChunkedArray") -> List[Any]:
+    """Like ``to_pylist()``, but keeps the nanoseconds of ``timestamp[ns]`` columns as the
+    ISO strings of pandas timestamps do, without needing pandas, which UDTFs often don't have."""
+    import pyarrow as pa
+
+    if column.type.unit != "ns":
+        return column.to_pylist()
+    tz = column.type.tz
+    nanos = column.cast(pa.int64()).to_pylist()
+    # floor division, so that the sub-microsecond part is never negative
+    micros = pa.array(
+        [None if n is None else n // 1000 for n in nanos], type=pa.int64()
+    ).cast(pa.timestamp("us", tz=tz))
+    result = []
+    for dt, n in zip(micros.to_pylist(), nanos):
+        if n is None or n % 1000 == 0:
+            result.append(dt)
+        else:
+            # datetime has no nanoseconds: format the value, then add the 3 digits
+            iso = dt.isoformat(timespec="microseconds")
+            result.append(iso[:26] + f"{n % 1000:03d}" + iso[26:])
+    return result
+
+
 def arrow_to_staged_table(
     data: Any, matcher: FieldMatcher, partition_idx: int
 ) -> "pyarrow.Table":
@@ -952,7 +976,7 @@ def arrow_to_staged_table(
                 column = pa.array(
                     [
                         None if v is None else _to_timestamp_string(v)
-                        for v in column.to_pylist()
+                        for v in _arrow_timestamp_to_pylist(column)
                     ],
                     type=pa.string(),
                 )

@@ -2519,3 +2519,161 @@ def test_udtf_handler_reads_the_default_partition_and_checks_the_result_of_read(
     handler = _build_udtf_handler(cloudpickle.dumps(NoneReader()), SCHEMA)()
     with pytest.raises(RuntimeError, match="must return an iterator.*partition 2"):
         list(handler.process(2, cloudpickle.dumps(None)))
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        ("pandas>=1.5,<2.0", ["pandas>=1.5,<2.0"]),
+        ("requests[socks,security]", ["requests[socks,security]"]),
+        ("a>=1,<2, b[x,y]==3", ["a>=1,<2", "b[x,y]==3"]),
+        ("requests, pyarrow", ["requests", "pyarrow"]),
+        ("a,b,", ["a", "b"]),
+        ("a,,b", ["a", "b"]),
+        ("a>=1,<2 , b ,", ["a>=1,<2", "b"]),
+        (",", []),
+        ('["a>=1,<2", "b"]', ["a>=1,<2", "b"]),
+        (["a>=1,<2", "b"], ["a>=1,<2", "b"]),
+    ],
+)
+def test_split_options_packages(value, expected):
+    assert split_options({"snowpark.packages": value})[1].packages == expected
+
+
+def test_split_options_imports_accept_pairs():
+    pair = ("/tmp/x.py", "a.x")
+    assert split_options({"snowpark.imports": ["/tmp/y.py", pair]})[1].imports == [
+        "/tmp/y.py",
+        pair,
+    ]
+    assert split_options({"snowpark.imports": '["/tmp/y.py", ["/tmp/x.py", "a.x"]]'})[
+        1
+    ].imports == ["/tmp/y.py", pair]
+    assert split_options({"snowpark.imports": "/tmp/a.py, /tmp/b.py"})[1].imports == [
+        "/tmp/a.py",
+        "/tmp/b.py",
+    ]
+    with pytest.raises(TypeError, match="pairs"):
+        split_options({"snowpark.imports": [("a", "b", "c")]})
+    with pytest.raises(TypeError, match="pairs"):
+        split_options({"snowpark.imports": [("a", 1)]})
+
+
+@pytest.mark.parametrize(
+    "value, error",
+    [
+        (["EAI_A", "EAI_B"], TypeError),
+        (True, TypeError),
+        (1, TypeError),
+        ("", ValueError),
+        ("  ", ValueError),
+    ],
+)
+def test_split_options_external_access_integration_invalid(value, error):
+    with pytest.raises(error, match="external_access_integration"):
+        split_options({"snowpark.external_access_integration": value})
+
+
+@requires_pyarrow
+@pytest.mark.parametrize("tz", [None, "UTC", "Asia/Shanghai"])
+def test_arrow_timestamp_ns_without_pandas(tz):
+    schema = StructType([StructField("TS", TimestampType(TimestampTimeZone.NTZ))])
+    values = [1_600_000_000_123_456_789, None, 0, -1, 1_600_000_000_123_456_000]
+    table = pa.table({"TS": pa.array(values, pa.timestamp("ns", tz=tz))})
+    with mock.patch.dict("sys.modules", {"pandas": None}):
+        staged = conversion.arrow_to_staged_table(table, FieldMatcher(schema), 0)
+    suffix = {None: "", "UTC": "+00:00", "Asia/Shanghai": "+08:00"}[tz]
+    hour = "20" if tz == "Asia/Shanghai" else "12"
+    expected = [
+        f"2020-09-13T{hour}:26:40.123456789{suffix}",
+        None,
+        ("1970-01-01T08:00:00" if tz == "Asia/Shanghai" else "1970-01-01T00:00:00")
+        + suffix,
+        ("1970-01-01T07:59:59" if tz == "Asia/Shanghai" else "1969-12-31T23:59:59")
+        + f".999999999{suffix}",
+        f"2020-09-13T{hour}:26:40.123456{suffix}",
+    ]
+    assert staged.column("TS").to_pylist() == expected
+
+
+class _StateReader(DataSourceReader):
+    def read(self, partition):
+        yield (1,)
+
+
+def test_local_modules_of_subclasses_of_containers(tmp_path):
+    import sys
+
+    (tmp_path / "cds_nt_conf.py").write_text(
+        "from typing import NamedTuple\nclass Conf(NamedTuple):\n    a: int\n"
+    )
+    sys.path.insert(0, str(tmp_path))
+    try:
+        import cds_nt_conf
+
+        reader = _StateReader()
+        reader.conf = cds_nt_conf.Conf(1)
+        modules = _local_modules_of([reader])
+        assert "cds_nt_conf" in [m.__name__ for m in modules]
+    finally:
+        sys.path.remove(str(tmp_path))
+        sys.modules.pop("cds_nt_conf", None)
+
+
+def test_local_modules_of_state_bound(tmp_path, caplog):
+    import logging
+    import sys
+
+    from snowflake.snowpark._internal.data_source.custom import ingestion
+
+    (tmp_path / "cds_bound_mod.py").write_text("class Late:\n    pass\n")
+    sys.path.insert(0, str(tmp_path))
+    try:
+        import cds_bound_mod
+
+        reader = _StateReader()
+        # primitive values don't count towards the bound
+        reader.paths = [f"file_{i}" for i in range(ingestion._MAX_STATE_VALUES + 10)]
+        reader.late = cds_bound_mod.Late()
+        assert "cds_bound_mod" in [m.__name__ for m in _local_modules_of([reader])]
+        # a state with more objects than the bound logs a warning
+        reader.objs = [[] for _ in range(ingestion._MAX_STATE_VALUES + 10)]
+        with caplog.at_level(logging.WARNING, logger=ingestion.logger.name):
+            _local_modules_of([reader])
+        assert "snowpark.imports" in caplog.text
+        assert "_StateReader" in caplog.text
+    finally:
+        sys.path.remove(str(tmp_path))
+        sys.modules.pop("cds_bound_mod", None)
+
+
+def test_udtf_ingestion_qualifies_columns():
+    from snowflake.snowpark._internal.data_source.custom import ingestion
+    from snowflake.snowpark._internal.data_source.custom.options import EngineOptions
+
+    session = mock.MagicMock()
+    schema = StructType(
+        [
+            StructField(ingestion._PARTITION_IDX_COLUMN, LongType()),
+            StructField(ingestion._PARTITION_COLUMN, BinaryType()),
+        ]
+    )
+    with mock.patch.object(
+        ingestion.BaseDriver, "keep_nullable_attributes"
+    ), mock.patch.object(ingestion, "cast_udtf_output_columns"):
+        ingestion._udtf_ingestion(
+            session,
+            _StateReader(),
+            [InputPartition(0)],
+            schema,
+            EngineOptions(external_access_integration="EAI"),
+            {},
+        )
+    query = session.sql.call_args[0][0]
+    select = query.split(" FROM ")[0]
+    assert select == (
+        f"SELECT {ingestion._UDTF_ALIAS}.{ingestion._PARTITION_IDX_COLUMN}, "
+        f"{ingestion._UDTF_ALIAS}.{ingestion._PARTITION_COLUMN}"
+    )
+    assert f"AS {ingestion._PARTITIONS_ALIAS}" in query
+    assert f"AS {ingestion._UDTF_ALIAS}" in query
