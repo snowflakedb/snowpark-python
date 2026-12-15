@@ -21,7 +21,9 @@ into a temporary table. ``read()`` runs in one of two places:
   :meth:`~snowflake.snowpark.DataFrameReader.load` is called.
 - **Server-side ingestion**: when the ``snowpark.external_access_integration`` option is set,
   ``read()`` runs inside Snowflake in a temporary UDTF, one UDTF partition per input partition.
-  Data is read lazily when an action is called on the returned DataFrame.
+  Data is read lazily when an action is called on the returned DataFrame, and each action reads
+  the data source again. To read it once, call :meth:`~snowflake.snowpark.DataFrame.cache_result`
+  on the returned DataFrame.
 
 Options whose names start with ``snowpark.`` configure ingestion and are not passed to the data source:
 
