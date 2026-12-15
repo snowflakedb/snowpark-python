@@ -197,6 +197,10 @@ class DataSourceReader(ABC):
     partition, on the client or in a Snowflake UDTF, so the reader must be picklable. On the
     client, :meth:`read` is called again for a partition if it fails before yielding any data.
     Open connections or clients inside :meth:`read` rather than in ``__init__``.
+
+    Partitions should be small descriptions of the data to read, such as file paths, page numbers
+    or key ranges, not the data itself. In server-side ingestion, the reader and all the partitions
+    are pickled into the UDTF.
     """
 
     def partitions(self) -> Sequence[InputPartition]:

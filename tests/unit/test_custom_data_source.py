@@ -496,6 +496,9 @@ def test_arrow_columns_are_matched_by_name_only():
         conversion.arrow_to_staged_table(pa.record_batch({"A": ["x"]}), quoted, 0)
 
 
+_NONE_PARTITIONS = cloudpickle.dumps([None] * 5)
+
+
 @requires_pyarrow
 def test_arrow_timestamp_keeps_offset():
     schema = StructType(
@@ -766,7 +769,7 @@ def test_udtf_handler_module_not_found_message():
         def __reduce__(self):
             return (__import__, ("not_installed_module_xyz",))
 
-    handler = _build_udtf_handler(pickle.dumps(Missing()), schema)
+    handler = _build_udtf_handler(pickle.dumps(Missing()), _NONE_PARTITIONS, schema)
     with pytest.raises(ModuleNotFoundError) as exc_info:
         handler()
     message = str(exc_info.value)
@@ -876,9 +879,9 @@ def test_decimal_converter_with_38_digits():
     schema = StructType([StructField("N", DecimalType(38, 0))])
     # the UDTF
     handler = _build_udtf_handler(
-        cloudpickle.dumps(_BatchReader([(10**35,)])), schema
+        cloudpickle.dumps(_BatchReader([(10**35,)])), _NONE_PARTITIONS, schema
     )
-    assert list(handler().process(0, cloudpickle.dumps(None))) == [(10**35,)]
+    assert list(handler().process(0)) == [(10**35,)]
 
 
 @requires_pyarrow
@@ -903,14 +906,16 @@ def test_udtf_value_parity():
         ]
     )
     handler = _build_udtf_handler(
-        cloudpickle.dumps(_BatchReader([(2.0, decimal.Decimal("1.005"))])), schema
+        cloudpickle.dumps(_BatchReader([(2.0, decimal.Decimal("1.005"))])),
+        _NONE_PARTITIONS,
+        schema,
     )
-    assert list(handler().process(0, cloudpickle.dumps(None))) == [
-        (2, decimal.Decimal("1.01"))
-    ]
-    bad = _build_udtf_handler(cloudpickle.dumps(_BatchReader([(1.7, None)])), schema)
+    assert list(handler().process(0)) == [(2, decimal.Decimal("1.01"))]
+    bad = _build_udtf_handler(
+        cloudpickle.dumps(_BatchReader([(1.7, None)])), _NONE_PARTITIONS, schema
+    )
     with pytest.raises(RuntimeError, match="not an integer"):
-        list(bad().process(0, cloudpickle.dumps(None)))
+        list(bad().process(0))
 
 
 @pytest.mark.parametrize(
@@ -1103,9 +1108,11 @@ def test_udtf_ingestion_falls_back_to_pickling_modules_by_reference(tmp_path):
 
 def test_udtf_handler_rejects_nulls_in_not_null_columns():
     schema = StructType([StructField("I", LongType(), nullable=False)])
-    handler = _build_udtf_handler(cloudpickle.dumps(_BatchReader([(None,)])), schema)
+    handler = _build_udtf_handler(
+        cloudpickle.dumps(_BatchReader([(None,)])), _NONE_PARTITIONS, schema
+    )
     with pytest.raises(RuntimeError, match="column I .*NOT NULL column"):
-        list(handler().process(0, cloudpickle.dumps(None)))
+        list(handler().process(0))
 
 
 @requires_pyarrow
@@ -1282,9 +1289,11 @@ def test_boolean_columns_accept_only_booleans():
     ]
     with pytest.raises(SnowparkDataframeReaderException, match="column B"):
         conversion.rows_to_arrow_table([("true",)], matcher, 0)
-    handler = _build_udtf_handler(cloudpickle.dumps(_BatchReader([("true",)])), schema)
+    handler = _build_udtf_handler(
+        cloudpickle.dumps(_BatchReader([("true",)])), _NONE_PARTITIONS, schema
+    )
     with pytest.raises(RuntimeError, match="not a boolean"):
-        list(handler().process(0, cloudpickle.dumps(None)))
+        list(handler().process(0))
 
 
 @requires_pyarrow
@@ -2278,8 +2287,10 @@ def _staged_values(datatype, item, nullable=True):
 
 def _udtf_values(datatype, item, nullable=True):
     schema = StructType([StructField("A", datatype, nullable)])
-    handler = _build_udtf_handler(cloudpickle.dumps(_BatchReader([item])), schema)
-    return [row[0] for row in handler().process(0, cloudpickle.dumps(None))]
+    handler = _build_udtf_handler(
+        cloudpickle.dumps(_BatchReader([item])), _NONE_PARTITIONS, schema
+    )
+    return [row[0] for row in handler().process(0)]
 
 
 @requires_pyarrow
@@ -2476,8 +2487,10 @@ def test_udtf_matches_arrow_columns_and_dicts_like_staged_reads():
     schema = StructType([StructField("A", LongType()), StructField("B", LongType())])
 
     def run(item):
-        handler = _build_udtf_handler(cloudpickle.dumps(_BatchReader([item])), schema)
-        return list(handler().process(0, cloudpickle.dumps(None)))
+        handler = _build_udtf_handler(
+            cloudpickle.dumps(_BatchReader([item])), _NONE_PARTITIONS, schema
+        )
+        return list(handler().process(0))
 
     assert run(pa.record_batch({"a": [1], "B": [2]})) == [(1, 2)]
     assert run({"a": 1, "b": 2}) == [(1, 2)]
@@ -2495,11 +2508,11 @@ def test_udtf_matches_arrow_columns_and_dicts_like_staged_reads():
 
 @requires_pyarrow
 def test_udtf_handler_gives_each_partition_a_fresh_reader():
-    handler = _build_udtf_handler(cloudpickle.dumps(_StatefulReader()), SCHEMA)()
+    handler = _build_udtf_handler(
+        cloudpickle.dumps(_StatefulReader()), _NONE_PARTITIONS, SCHEMA
+    )()
     for partition_idx in range(3):
-        assert list(handler.process(partition_idx, cloudpickle.dumps(None))) == [
-            (1, "a")
-        ]
+        assert list(handler.process(partition_idx)) == [(1, "a")]
 
 
 @requires_pyarrow
@@ -2509,16 +2522,20 @@ def test_udtf_handler_reads_the_default_partition_and_checks_the_result_of_read(
             assert partition is None
             return [(1, "a")]
 
-    handler = _build_udtf_handler(cloudpickle.dumps(Reader()), SCHEMA)()
-    assert list(handler.process(0, cloudpickle.dumps(None))) == [(1, "a")]
+    handler = _build_udtf_handler(
+        cloudpickle.dumps(Reader()), _NONE_PARTITIONS, SCHEMA
+    )()
+    assert list(handler.process(0)) == [(1, "a")]
 
     class NoneReader(DataSourceReader):
         def read(self, partition):
             return None
 
-    handler = _build_udtf_handler(cloudpickle.dumps(NoneReader()), SCHEMA)()
+    handler = _build_udtf_handler(
+        cloudpickle.dumps(NoneReader()), _NONE_PARTITIONS, SCHEMA
+    )()
     with pytest.raises(RuntimeError, match="must return an iterator.*partition 2"):
-        list(handler.process(2, cloudpickle.dumps(None)))
+        list(handler.process(2))
 
 
 @pytest.mark.parametrize(
@@ -2655,7 +2672,6 @@ def test_udtf_ingestion_qualifies_columns():
     schema = StructType(
         [
             StructField(ingestion._PARTITION_IDX_COLUMN, LongType()),
-            StructField(ingestion._PARTITION_COLUMN, BinaryType()),
         ]
     )
     with mock.patch.object(
@@ -2672,8 +2688,117 @@ def test_udtf_ingestion_qualifies_columns():
     query = session.sql.call_args[0][0]
     select = query.split(" FROM ")[0]
     assert select == (
-        f"SELECT {ingestion._UDTF_ALIAS}.{ingestion._PARTITION_IDX_COLUMN}, "
-        f"{ingestion._UDTF_ALIAS}.{ingestion._PARTITION_COLUMN}"
+        f"SELECT {ingestion._UDTF_ALIAS}.{ingestion._PARTITION_IDX_COLUMN}"
     )
+    # only the indices of the partitions are in the table
+    df_args = session.create_dataframe.call_args
+    assert df_args[0][0] == [[0]]
+    assert [f.name for f in df_args[1]["schema"].fields] == [
+        ingestion._PARTITION_IDX_COLUMN
+    ]
     assert f"AS {ingestion._PARTITIONS_ALIAS}" in query
     assert f"AS {ingestion._UDTF_ALIAS}" in query
+
+
+def test_partitions_are_pickled_once_together(tmp_path):
+    import sys
+
+    from snowflake.snowpark._internal.data_source.custom.ingestion import (
+        _dumps_reader_and_partitions,
+    )
+
+    (tmp_path / "cds_once_mod.py").write_text(
+        "import dataclasses\n"
+        "@dataclasses.dataclass\n"
+        "class Part:\n"
+        "    path: str\n"
+        "    def describe(self):\n"
+        "        return 'a long method body that makes the class definition big ' * 20\n"
+    )
+    sys.path.insert(0, str(tmp_path))
+    try:
+        import cds_once_mod
+
+        def size(n):
+            partitions = [InputPartition(cds_once_mod.Part(f"f{i}")) for i in range(n)]
+            modules = _local_modules_of([_StateReader()] + partitions)
+            with _pickle_by_value(modules):
+                reader, pickled = _dumps_reader_and_partitions(
+                    _StateReader(), partitions
+                )
+            assert len(cloudpickle.loads(pickled)) == n
+            return len(pickled)
+
+        # the definition of the class is pickled once, not once per partition
+        assert size(200) - size(1) < 200 * 100
+    finally:
+        sys.path.remove(str(tmp_path))
+        sys.modules.pop("cds_once_mod", None)
+
+
+def test_unpicklable_partition_error_names_the_partition():
+    from snowflake.snowpark._internal.data_source.custom.ingestion import (
+        _dumps_reader_and_partitions,
+    )
+
+    partitions = [InputPartition(1), InputPartition(threading.Lock())]
+    with pytest.raises(TypeError, match="InputPartition at index 1"):
+        _dumps_reader_and_partitions(_StateReader(), partitions)
+
+
+def test_pickled_state_size_limit():
+    from snowflake.snowpark._internal.data_source.custom import ingestion
+
+    partitions = [InputPartition("x" * 1000)]
+    with mock.patch.object(ingestion, "_MAX_PICKLED_STATE_BYTES", 500):
+        with pytest.raises(
+            SnowparkDataframeReaderException, match="should describe the data to read"
+        ):
+            ingestion._dumps_reader_and_partitions(_StateReader(), partitions)
+    ingestion._dumps_reader_and_partitions(_StateReader(), partitions)
+
+
+def test_udtf_handler_unpickles_the_partitions_once():
+    from snowflake.snowpark._internal.data_source.custom import ingestion
+
+    class Reader(DataSourceReader):
+        def read(self, partition):
+            yield (partition.value, "a")
+
+    schema = StructType([StructField("I", LongType()), StructField("S", StringType())])
+    pickled_partitions = cloudpickle.dumps([InputPartition(i) for i in range(4)])
+    handler_cls = _build_udtf_handler(
+        cloudpickle.dumps(Reader()), pickled_partitions, schema
+    )
+    real_loads = cloudpickle.loads
+    with mock.patch.object(
+        ingestion.cloudpickle, "loads", side_effect=real_loads
+    ) as loads:
+        for idx in range(4):
+            assert list(handler_cls().process(idx)) == [(idx, "a")]
+    partition_loads = [c for c in loads.call_args_list if c[0][0] == pickled_partitions]
+    assert len(partition_loads) == 1
+    # another UDTF in the same process doesn't share the partitions
+    other = _build_udtf_handler(
+        cloudpickle.dumps(Reader()),
+        cloudpickle.dumps([InputPartition(10)]),
+        schema,
+    )
+    assert list(other().process(0)) == [(10, "a")]
+
+
+def test_udtf_handler_gives_each_read_a_fresh_partition():
+    class Reader(DataSourceReader):
+        def read(self, partition):
+            partition.value += 1
+            yield (partition.value, "a")
+
+    schema = StructType([StructField("I", LongType()), StructField("S", StringType())])
+    handler_cls = _build_udtf_handler(
+        cloudpickle.dumps(Reader()), cloudpickle.dumps([InputPartition(0)]), schema
+    )
+    handler = handler_cls()
+    assert list(handler.process(0)) == [(1, "a")]
+    assert list(handler.process(0)) == [(1, "a")]
+    # a retry in another handler instance of the same process
+    assert list(handler_cls().process(0)) == [(1, "a")]

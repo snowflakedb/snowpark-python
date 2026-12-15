@@ -1,6 +1,7 @@
 #
 # Copyright (c) 2012-2025 Snowflake Computing Inc. All rights reserved.
 #
+import copy
 import datetime
 import decimal
 import functools
@@ -67,7 +68,7 @@ from snowflake.snowpark._internal.utils import (
 )
 from snowflake.snowpark.datasource import DataSourceLike, InputPartition
 from snowflake.snowpark.exceptions import SnowparkDataframeReaderException
-from snowflake.snowpark.types import BinaryType, LongType, StructField, StructType
+from snowflake.snowpark.types import LongType, StructField, StructType
 
 if TYPE_CHECKING:
     import pyarrow
@@ -82,7 +83,6 @@ DATA_SOURCE_CUSTOM_SQL_COMMENT = (
     f"/* Python:snowflake.snowpark.{DATA_SOURCE_CUSTOM_SIGNATURE} */"
 )
 _PARTITION_IDX_COLUMN = "SNOWPARK_DATA_SOURCE_PARTITION_IDX"
-_PARTITION_COLUMN = "SNOWPARK_DATA_SOURCE_PARTITION"
 _PARTITIONS_ALIAS = "SNOWPARK_DATA_SOURCE_PARTITIONS"
 _UDTF_ALIAS = "SNOWPARK_DATA_SOURCE_ROWS"
 _SNOWPARK_PACKAGE = "snowflake-snowpark-python"
@@ -95,6 +95,9 @@ _pickle_by_value_lock = threading.Lock()
 # bounds of the search for local modules in the state of the reader and partitions
 _MAX_STATE_DEPTH = 20
 _MAX_STATE_VALUES = 100_000
+# Limit of the pickled reader and partitions in server-side reads. The pickles are embedded as
+# hex in the code of the UDTF, which is staged and loaded by the Python interpreter of Snowflake.
+_MAX_PICKLED_STATE_BYTES = 16 * 1024 * 1024
 # values without attributes or items that can refer to a module
 _PRIMITIVE_TYPES = (
     str,
@@ -564,41 +567,48 @@ def _local_ingestion(
     return parse_semi_structured_columns(df, schema, _emit_ast)
 
 
-def _build_udtf_handler(pickled_reader: bytes, schema: StructType) -> type:
+def _build_udtf_handler(
+    pickled_reader: bytes, pickled_partitions: bytes, schema: StructType
+) -> type:
     # The handler only references cloudpickle and the modules in _PICKLE_BY_VALUE_MODULES,
     # so that it can be unpickled with any Snowpark version in Snowflake.
     matcher = FieldMatcher(schema)
     converters = udtf_row_converters(schema)
+    # the partitions are unpickled once per process. The cache belongs to this handler class, so
+    # that other UDTFs in the same process don't share it.
+    cache = {}
+
+    def load(pickled: bytes) -> Any:
+        try:
+            return cloudpickle.loads(pickled)
+        except ModuleNotFoundError as exc:
+            # installed packages are pickled by reference, so they must be available in the UDTF
+            raise ModuleNotFoundError(
+                f"{exc}. The custom data source reader uses the package '{exc.name}', which is "
+                "not available in the UDTF. If it is an installed package, add it to the "
+                "'snowpark.packages' option (with 'snowpark.artifact_repository' for packages "
+                "from PyPI). If it is a local module, upload it with the 'snowpark.imports' "
+                "option.",
+                name=exc.name,
+            ) from exc
 
     class CustomDataSourceIngestion:
         def __init__(self) -> None:
-            # unpickled here to fail early, and used for the first partition
-            self._reader = self._load_reader()
+            # unpickled here to fail early, and the reader is used for the first partition
+            self._reader = load(pickled_reader)
+            if "partitions" not in cache:
+                cache["partitions"] = load(pickled_partitions)
 
-        @staticmethod
-        def _load_reader():
-            try:
-                return cloudpickle.loads(pickled_reader)
-            except ModuleNotFoundError as exc:
-                # installed packages are pickled by reference, so they must be available in the UDTF
-                raise ModuleNotFoundError(
-                    f"{exc}. The custom data source reader uses the package '{exc.name}', which is "
-                    "not available in the UDTF. If it is an installed package, add it to the "
-                    "'snowpark.packages' option (with 'snowpark.artifact_repository' for packages "
-                    "from PyPI). If it is a local module, upload it with the 'snowpark.imports' "
-                    "option.",
-                    name=exc.name,
-                ) from exc
-
-        def process(self, partition_idx: int, partition: bytes):
+        def process(self, partition_idx: int):
             # like in PySpark, each partition gets a fresh reader
-            reader = self._reader if self._reader is not None else self._load_reader()
+            reader = self._reader if self._reader is not None else load(pickled_reader)
             self._reader = None
             try:
+                # a copy, so that changes that read() makes to the partition don't leak into a
+                # retry of the partition in the same process
+                partition = copy.deepcopy(cache["partitions"][partition_idx])
                 yield from udtf_rows(
-                    iterate_read_result(
-                        reader.read(cloudpickle.loads(partition)), partition_idx
-                    ),
+                    iterate_read_result(reader.read(partition), partition_idx),
                     matcher,
                     converters,
                     partition_idx,
@@ -623,14 +633,29 @@ def _resolve_udtf_packages(packages: Optional[List[str]]) -> List[str]:
 
 def _dumps_reader_and_partitions(
     reader: Any, partitions: List[Any]
-) -> Tuple[bytes, List[List[Any]]]:
-    return (
-        _dumps(reader, "DataSourceReader"),
-        [
-            [idx, _dumps(partition, "InputPartition")]
-            for idx, partition in enumerate(partitions)
-        ],
-    )
+) -> Tuple[bytes, bytes]:
+    """Pickles the reader, and all the partitions together, so that the definitions of their
+    classes are in the pickle once and not once per partition."""
+    pickled_reader = _dumps(reader, "DataSourceReader")
+    try:
+        pickled_partitions = cloudpickle.dumps(
+            list(partitions), protocol=pickle.HIGHEST_PROTOCOL
+        )
+    except Exception:
+        # pickle them one by one to name the partition that fails
+        for idx, partition in enumerate(partitions):
+            _dumps(partition, f"InputPartition at index {idx}")
+        # every partition is picklable alone, but not together
+        pickled_partitions = _dumps(list(partitions), "InputPartitions")
+    size = len(pickled_reader) + len(pickled_partitions)
+    if size > _MAX_PICKLED_STATE_BYTES:
+        raise SnowparkDataframeReaderException(
+            f"The pickled reader and partitions of the custom data source are {size} bytes, more "
+            f"than the limit of {_MAX_PICKLED_STATE_BYTES} bytes of server-side reads. A partition "
+            "should describe the data to read, such as file paths, page numbers or key ranges, "
+            "rather than contain it. Read the data in DataSourceReader.read()."
+        )
+    return pickled_reader, pickled_partitions
 
 
 def _udtf_ingestion(
@@ -647,7 +672,7 @@ def _udtf_ingestion(
     )
     try:
         with _pickle_by_value(local_modules):
-            pickled_reader, partition_rows = _dumps_reader_and_partitions(
+            pickled_reader, pickled_partitions = _dumps_reader_and_partitions(
                 reader, partitions
             )
     except TypeError:
@@ -663,17 +688,16 @@ def _udtf_ingestion(
         )
         local_modules = []
         with _pickle_by_value(local_modules):
-            pickled_reader, partition_rows = _dumps_reader_and_partitions(
+            pickled_reader, pickled_partitions = _dumps_reader_and_partitions(
                 reader, partitions
             )
 
     partitions_table = random_name_for_temp_object(TempObjectType.TABLE)
     session.create_dataframe(
-        partition_rows,
+        [[idx] for idx in range(len(partitions))],
         schema=StructType(
             [
                 StructField(_PARTITION_IDX_COLUMN, LongType(), False),
-                StructField(_PARTITION_COLUMN, BinaryType(), False),
             ]
         ),
         _emit_ast=False,
@@ -687,9 +711,9 @@ def _udtf_ingestion(
     udtf_name = random_name_for_temp_object(TempObjectType.TABLE_FUNCTION)
     with _pickle_by_value(local_modules):
         session.udtf.register(
-            _build_udtf_handler(pickled_reader, schema),
+            _build_udtf_handler(pickled_reader, pickled_partitions, schema),
             output_schema=udtf_output_schema(schema),
-            input_types=[LongType(), BinaryType()],
+            input_types=[LongType()],
             name=udtf_name,
             is_permanent=False,
             packages=_resolve_udtf_packages(engine_options.packages),
@@ -705,8 +729,7 @@ def _udtf_ingestion(
     columns = ", ".join(f"{_UDTF_ALIAS}.{field.name}" for field in schema.fields)
     query = (
         f"SELECT {columns} FROM {partitions_table} AS {_PARTITIONS_ALIAS}, "
-        f"TABLE({udtf_name}({_PARTITIONS_ALIAS}.{_PARTITION_IDX_COLUMN}, "
-        f"{_PARTITIONS_ALIAS}.{_PARTITION_COLUMN}) "
+        f"TABLE({udtf_name}({_PARTITIONS_ALIAS}.{_PARTITION_IDX_COLUMN}) "
         f"OVER (PARTITION BY {_PARTITIONS_ALIAS}.{_PARTITION_IDX_COLUMN})) AS {_UDTF_ALIAS} "
         f"{DATA_SOURCE_CUSTOM_SQL_COMMENT}"
     )
