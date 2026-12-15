@@ -27,6 +27,12 @@
 - Fixed SQL error tracing, enabled with `context.configure_development_features(enable_trace_sql_errors_to_dataframe=True)` (Experimental), attributing a missing-object error to the final DataFrame operation instead of the `Session.table` call that referenced the missing object.
 - Fixed DataFrame tracing, enabled with `context.configure_development_features(enable_dataframe_trace_on_error=True)` (Experimental), reporting internal Modin locations instead of user code as the source of DataFrames converted from Snowpark pandas.
 
+### Snowpark Local Testing Updates
+
+#### Bug Fixes
+
+- Fixed a bug where `datediff` counted whole elapsed units instead of date or time part boundaries.
+
 ## 1.60.0 (2026-12-09)
 
 ### Snowpark Python API Updates
