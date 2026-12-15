@@ -2672,6 +2672,8 @@ def test_udtf_ingestion_qualifies_columns():
     schema = StructType(
         [
             StructField(ingestion._PARTITION_IDX_COLUMN, LongType()),
+            StructField("order", LongType()),
+            StructField('"a b"', StringType()),
         ]
     )
     with mock.patch.object(
@@ -2687,8 +2689,10 @@ def test_udtf_ingestion_qualifies_columns():
         )
     query = session.sql.call_args[0][0]
     select = query.split(" FROM ")[0]
+    # quoted, so that the keyword ORDER is a valid column name
     assert select == (
-        f"SELECT {ingestion._UDTF_ALIAS}.{ingestion._PARTITION_IDX_COLUMN}"
+        f'SELECT {ingestion._UDTF_ALIAS}."{ingestion._PARTITION_IDX_COLUMN}", '
+        f'{ingestion._UDTF_ALIAS}."ORDER", {ingestion._UDTF_ALIAS}."a b"'
     )
     # only the indices of the partitions are in the table
     df_args = session.create_dataframe.call_args

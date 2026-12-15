@@ -64,6 +64,7 @@ from snowflake.snowpark._internal.data_source.utils import (
 from snowflake.snowpark._internal.telemetry import set_api_call_source
 from snowflake.snowpark._internal.utils import (
     TempObjectType,
+    quote_name,
     random_name_for_temp_object,
 )
 from snowflake.snowpark.datasource import DataSourceLike, InputPartition
@@ -726,7 +727,10 @@ def _udtf_ingestion(
         )
 
     # qualified, because a column of the schema can be named like a column of the partitions table
-    columns = ", ".join(f"{_UDTF_ALIAS}.{field.name}" for field in schema.fields)
+    # quoted, so that columns named like keywords, such as ORDER, are valid
+    columns = ", ".join(
+        f"{_UDTF_ALIAS}.{quote_name(field.name)}" for field in schema.fields
+    )
     query = (
         f"SELECT {columns} FROM {partitions_table} AS {_PARTITIONS_ALIAS}, "
         f"TABLE({udtf_name}({_PARTITIONS_ALIAS}.{_PARTITION_IDX_COLUMN}) "
