@@ -57,6 +57,7 @@ from snowflake.snowpark._internal.utils import (
     is_single_quoted,
     module_to_requirement,
     normalize_remote_file_or_dir,
+    quote_name,
     random_name_for_temp_object,
     random_number,
     unwrap_stage_location_single_quote,
@@ -1528,7 +1529,7 @@ def create_python_udf_or_sp(
         and not return_type.structured
         and registration_type in {RegistrationType.UDTF, RegistrationType.SPROC}
     ):
-        return_sql = f'RETURNS TABLE ({",".join(f"{field.name} {convert_sp_to_sf_type(field.datatype)}" for field in return_type.fields)})'
+        return_sql = f'RETURNS TABLE ({",".join(f"{quote_name(field.name)} {convert_sp_to_sf_type(field.datatype)}" for field in return_type.fields)})'
     elif installed_pandas and isinstance(return_type, PandasDataFrameType):
         return_sql = f'RETURNS TABLE ({",".join(f"{name} {convert_sp_to_sf_type(datatype)}" for name, datatype in zip(return_type.col_names, return_type.col_types))})'
     else:
@@ -1687,7 +1688,7 @@ def generate_anonymous_python_sp_sql(
 ) -> str:
     runtime_version = runtime_version or get_python_runtime_version()
     if isinstance(return_type, StructType):
-        return_sql = f'RETURNS TABLE ({",".join(f"{field.name} {convert_sp_to_sf_type(field.datatype)}" for field in return_type.fields)})'
+        return_sql = f'RETURNS TABLE ({",".join(f"{quote_name(field.name)} {convert_sp_to_sf_type(field.datatype)}" for field in return_type.fields)})'
     else:
         return_sql = f"RETURNS {convert_sp_to_sf_type(return_type)}"
     input_sql_types = [convert_sp_to_sf_type(arg.datatype) for arg in input_args]

@@ -14,7 +14,10 @@ import pytest
 from snowflake.connector import ProgrammingError
 from snowflake.snowpark import Session
 import snowflake.snowpark.session as session_module
-from snowflake.snowpark._internal.udf_utils import resolve_imports_and_packages
+from snowflake.snowpark._internal.udf_utils import (
+    generate_anonymous_python_sp_sql,
+    resolve_imports_and_packages,
+)
 from snowflake.snowpark._internal.utils import (
     TempObjectType,
     set_ast_state,
@@ -23,6 +26,7 @@ from snowflake.snowpark._internal.utils import (
 )
 from snowflake.snowpark.exceptions import SnowparkSQLException
 from snowflake.snowpark.functions import udtf
+from snowflake.snowpark.types import LongType, StringType, StructField, StructType
 from snowflake.snowpark.udtf import UDTFRegistration
 
 from collections.abc import Iterable
@@ -106,7 +110,7 @@ def test_do_register_udtf_sandbox(session_sandbox, cleanup_registration_patch):
     assert extension_function_properties.object_name != ""
     assert len(extension_function_properties.input_args) == 1
     assert len(extension_function_properties.input_sql_types) == 1
-    assert extension_function_properties.return_sql == "RETURNS TABLE (NUM BIGINT)"
+    assert extension_function_properties.return_sql == 'RETURNS TABLE ("NUM" BIGINT)'
     assert extension_function_properties.runtime_version == get_python_runtime_version()
     assert extension_function_properties.all_imports == ""
     assert extension_function_properties.all_packages == ""
@@ -120,6 +124,59 @@ def test_do_register_udtf_sandbox(session_sandbox, cleanup_registration_patch):
         "schema": "some_schema",
         "application_roles": ["app_viewer"],
     }
+
+
+@mock.patch(
+    "snowflake.snowpark.session._is_execution_environment_sandboxed_for_client",
+    return_value=True,
+)
+def test_do_register_udtf_quotes_output_column_names(session_sandbox):
+    callback_side_effect_list = []
+
+    def mock_callback(extension_function_properties):
+        callback_side_effect_list.append(extension_function_properties)
+        return False
+
+    with mock.patch(
+        "snowflake.snowpark.context._should_continue_registration",
+        new=mock_callback,
+    ):
+
+        @udtf(
+            output_schema=StructType(
+                [
+                    StructField("order", LongType()),
+                    StructField("a b", StringType()),
+                    StructField('"Name"', StringType()),
+                ]
+            ),
+            _emit_ast=False,
+        )
+        class UDTFTester:
+            def process(self, n: int) -> Iterable[Tuple[int, str, str]]:
+                yield (n, "a", "b")
+
+    assert (
+        callback_side_effect_list[0].return_sql
+        == 'RETURNS TABLE ("ORDER" BIGINT,"a b" STRING,"Name" STRING)'
+    )
+
+
+def test_generate_anonymous_python_sp_sql_quotes_output_column_names():
+    sql = generate_anonymous_python_sp_sql(
+        func=lambda session: None,
+        return_type=StructType(
+            [StructField("order", LongType()), StructField("a b", StringType())]
+        ),
+        input_args=[],
+        handler="compute",
+        object_name="sp",
+        all_imports="",
+        all_packages="",
+        raw_imports=None,
+        inline_python_code="def compute(session):\n    pass",
+    )
+    assert 'RETURNS TABLE ("ORDER" BIGINT,"a b" STRING)' in sql
 
 
 # SNOW-4174500: session-imported stage paths must be re-staged, not forwarded verbatim.
