@@ -125,6 +125,7 @@ from snowflake.snowpark._internal.compiler.cte_utils import (
     find_duplicate_subtrees,
     merge_referenced_ctes,
 )
+from snowflake.snowpark.exceptions import SnowparkDataframeException
 from snowflake.snowpark._internal.error_message import SnowparkClientExceptionMessages
 from snowflake.snowpark._internal.utils import (
     INFER_SCHEMA_FORMAT_TYPES,
@@ -934,6 +935,18 @@ class SnowflakePlan(LogicalPlan):
                 child.add_df_trace_node(node)
 
 
+def _raise_if_for_update(*plans: "SnowflakePlan") -> None:
+    """FOR UPDATE must be the last clause, so a plan that ends with it can't be wrapped in another query."""
+    if any(
+        getattr(plan.source_plan, "for_update_", None) is not None for plan in plans
+    ):
+        raise SnowparkDataframeException(
+            "A DataFrame with for_update() cannot be used as input of another operation "
+            "(for example a join, set operation, aggregation or table creation): FOR UPDATE "
+            "must be the last clause of the query. Apply for_update() last."
+        )
+
+
 class SnowflakePlanBuilder:
     def __init__(
         self,
@@ -957,6 +970,7 @@ class SnowflakePlanBuilder:
         schema_query: Optional[str] = None,
         is_ddl_on_temp_object: bool = False,
     ) -> SnowflakePlan:
+        _raise_if_for_update(child)
         select_child = self.add_result_scan_if_not_select(child)
         queries = select_child.queries[:-1] + [
             Query(
@@ -996,6 +1010,7 @@ class SnowflakePlanBuilder:
         right: SnowflakePlan,
         source_plan: Optional[LogicalPlan],
     ) -> SnowflakePlan:
+        _raise_if_for_update(left, right)
         select_left = self.add_result_scan_if_not_select(left)
         select_right = self.add_result_scan_if_not_select(right)
         if self._skip_schema_query:
@@ -1435,6 +1450,7 @@ class SnowflakePlanBuilder:
             table_exists: whether the table already exists in the database.
                 Only used for APPEND and TRUNCATE mode.
         """
+        _raise_if_for_update(child)
         is_generated = creation_source in (
             TableCreationSource.CACHE_RESULT,
             TableCreationSource.LARGE_QUERY_BREAKDOWN,

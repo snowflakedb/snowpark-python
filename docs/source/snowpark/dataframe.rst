@@ -54,6 +54,7 @@ DataFrame
     DataFrame.fillna
     DataFrame.filter
     DataFrame.first
+    DataFrame.for_update
     DataFrame.flatten
     DataFrame.groupBy
     DataFrame.group_by

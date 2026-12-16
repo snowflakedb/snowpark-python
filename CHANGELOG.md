@@ -9,6 +9,7 @@
 - Added support for the following functions in `functions.py`:
   - `try_to_file`
   - `fl_filter_pages`
+- Added `DataFrame.for_update()` to append `FOR UPDATE [NOWAIT | WAIT <seconds>]` and lock the selected rows of a hybrid table within a transaction.
 - `to_file` now accepts an optional second argument `relative_path` for the `(stage_name, relative_path)` form, and a `dict` literal for the metadata-object form.
 - Added Python custom data sources (private preview), following PySpark's Python Data Source API. Implement `snowflake.snowpark.datasource.DataSource` and `DataSourceReader`, register the data source with `Session.datasource.register()`, and read it with `session.read.format(...).load()`. `read()` runs on the client, and the data is loaded into a temporary table. Reads inside Snowflake are not supported yet, and custom data sources are not supported in local testing.
 

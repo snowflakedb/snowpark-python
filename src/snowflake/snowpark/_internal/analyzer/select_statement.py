@@ -42,6 +42,7 @@ from snowflake.snowpark._internal.compiler.cte_utils import (
     merge_referenced_ctes,
 )
 from snowflake.snowpark._internal.error_message import SnowparkClientExceptionMessages
+from snowflake.snowpark.exceptions import SnowparkDataframeException
 from snowflake.snowpark.types import DataType
 
 if TYPE_CHECKING:
@@ -929,6 +930,7 @@ class SelectStatement(Selectable):
         distinct: bool = False,
         exclude_cols: Optional[Set[str]] = None,
         ilike_cols: Optional[str] = None,
+        for_update: Optional[str] = None,
     ) -> None:
         super().__init__(analyzer)
         self.projection: Optional[List[Expression]] = projection
@@ -937,6 +939,8 @@ class SelectStatement(Selectable):
         self.order_by: Optional[List[Expression]] = order_by
         self.limit_: Optional[int] = limit_
         self.offset = offset
+        # The trailing FOR UPDATE clause (e.g. "FOR UPDATE NOWAIT") that locks the selected rows.
+        self.for_update_: Optional[str] = for_update
         self.pre_actions = self.from_.pre_actions
         self.post_actions = self.from_.post_actions
         self._sql_query = None
@@ -1021,6 +1025,7 @@ class SelectStatement(Selectable):
             distinct=self.distinct_,
             exclude_cols=self.exclude_cols,
             ilike_cols=self.ilike_cols,
+            for_update=self.for_update_,
         )
         # The following values will change if they're None in the newly copied one so reset their values here
         # to avoid problems.
@@ -1068,6 +1073,7 @@ class SelectStatement(Selectable):
             distinct=self.distinct_,
             exclude_cols=self.exclude_cols,
             ilike_cols=self.ilike_cols,
+            for_update=self.for_update_,
         )
 
         _deepcopy_selectable_fields(from_selectable=self, to_selectable=copied)
@@ -1183,7 +1189,10 @@ class SelectStatement(Selectable):
     @property
     def has_clause(self) -> bool:
         return (
-            self.has_clause_using_columns or self.limit_ is not None or self.distinct_
+            self.has_clause_using_columns
+            or self.limit_ is not None
+            or self.distinct_
+            or self.for_update_ is not None
         )
 
     @property
@@ -1281,6 +1290,11 @@ class SelectStatement(Selectable):
             if self.offset
             else snowflake.snowpark._internal.utils.EMPTY_STRING
         )
+        for_update_clause = (
+            f"{analyzer_utils.NEW_LINE}{self.for_update_}"
+            if self.for_update_
+            else snowflake.snowpark._internal.utils.EMPTY_STRING
+        )
         distinct_clause = (
             analyzer_utils.DISTINCT
             if self.distinct_
@@ -1294,6 +1308,7 @@ class SelectStatement(Selectable):
             f"{order_by_clause}"
             f"{limit_clause}"
             f"{offset_clause}"
+            f"{for_update_clause}"
         )
 
     def add_df_trace_node(self, node: "TraceNode") -> None:
@@ -1457,6 +1472,7 @@ class SelectStatement(Selectable):
         convert it to subqueryable and create a new SelectStatement with from_ being the new subqueryable。
         An example is "show tables", which will be converted to a pre-action "show tables" and "select from result_scan(query_id_of_show_tables)".
         """
+        self._raise_if_for_update("be used in a subquery")
         from_subqueryable = self.from_.to_subqueryable()
         if self.from_ is not from_subqueryable:
             new = copy(self)
@@ -1545,6 +1561,7 @@ class SelectStatement(Selectable):
         return self._projection_complexities
 
     def select(self, cols: List[Expression]) -> "SelectStatement":
+        self._raise_if_for_update("have `select` applied after it")
         """Build a new query. This SelectStatement will be the subquery of the new query.
         Possibly flatten the new query and the subquery (self) to form a new flattened query.
         """
@@ -1850,6 +1867,7 @@ class SelectStatement(Selectable):
         return new
 
     def filter(self, col: Expression) -> "SelectStatement":
+        self._raise_if_for_update("have `filter` applied after it")
         self._session._retrieve_aggregation_function_list()
         can_be_flattened = (
             (not self.flatten_disabled)
@@ -1915,6 +1933,7 @@ class SelectStatement(Selectable):
         return new
 
     def sort(self, cols: List[Expression]) -> "SelectStatement":
+        self._raise_if_for_update("have `sort` applied after it")
         can_be_flattened = (
             (not self.flatten_disabled)
             # Disallow flattening when the current SelectStatement has a
@@ -1962,6 +1981,7 @@ class SelectStatement(Selectable):
         return new
 
     def distinct(self) -> "SelectStatement":
+        self._raise_if_for_update("have `distinct` applied after it")
         can_be_flattened = (
             (not self.flatten_disabled)
             # .distinct().limit() and .limit().distinct() can cause big performance
@@ -2007,6 +2027,7 @@ class SelectStatement(Selectable):
         """List of quoted column names to be dropped from the current select
         statement.
         """
+        self._raise_if_for_update("have `drop` applied after it")
         # .select().drop(); cannot be flattened; exclude syntax is select * exclude ...
         # .order_by().drop() can be flattened
         # .filter().drop() can be flattened
@@ -2081,6 +2102,7 @@ class SelectStatement(Selectable):
         ],
         operator: str,
     ) -> "SelectStatement":
+        self._raise_if_for_update("be used in a set operation")
         if (
             isinstance(self.from_, SetStatement)
             and not self.has_clause
@@ -2133,7 +2155,40 @@ class SelectStatement(Selectable):
         new.column_states = set_statement.column_states
         return new
 
+    def for_update(self, clause: str) -> "SelectStatement":
+        """Append a ``FOR UPDATE`` clause. It is only valid on a single table scan with
+        filters, projections, ORDER BY and LIMIT, and must be the last clause."""
+        self._raise_if_for_update("be locked again")
+        self._session._retrieve_aggregation_function_list()
+        if (
+            not isinstance(self.from_, SelectableEntity)
+            or self.distinct_
+            or has_aggregation_function_exp(self.projection)
+            or has_data_generator_or_window_function_exp(self.projection)
+        ):
+            raise SnowparkDataframeException(
+                "for_update() is only supported on a DataFrame that selects from a single "
+                "table, optionally with filter, select, sort and limit. It is not supported "
+                "with joins, set operations, subqueries, DISTINCT, aggregation, window "
+                "functions or sequences, and requires the SQL simplifier to be enabled.",
+            )
+        new = copy(self)
+        new.for_update_ = clause
+        new.column_states = self.column_states
+        new._merge_projection_complexity_with_subquery = False
+        if self._session.reduce_describe_query_enabled:
+            new.attributes = self.attributes
+        return new
+
+    def _raise_if_for_update(self, action: str) -> None:
+        if self.for_update_ is not None:
+            raise SnowparkDataframeException(
+                f"A DataFrame with for_update() cannot {action}: FOR UPDATE must be the "
+                "last clause of the query. Apply for_update() last.",
+            )
+
     def limit(self, n: int, *, offset: int = 0) -> "SelectStatement":
+        self._raise_if_for_update("have `limit` applied after it")
         if (
             offset and self.limit_
         ):  # The new offset would impact the previous layer limit if flattened so no flatten.
