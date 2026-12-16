@@ -18,6 +18,7 @@
 
 #### Bug Fixes
 
+- Fixed `DataFrame.copy_into_table` dropping or misrouting options. Reader options set with `session.read.option(...)` are now merged key by key with the `copy_options` kwargs and `format_type_options` (previously the reader options were silently ignored when any kwarg was given), with the kwargs taking precedence on conflicts and option keys matched case-insensitively. `LOAD_MODE`, `INFER_NESTED_TYPES` and `CLUSTER_AT_INGEST_TIME` set on the reader are now passed as copy options instead of file format options, and the `INCLUDE_METADATA` checks no longer depend on the case of the option keys.
 - Fixed a bug that reported a missing `pandas` package when `pyarrow` was the package that was not installed.
 - Fixed a memory leak where sessions closed with `Session.close()` could not be garbage-collected because their interpreter-exit hook was never removed.
 - Fixed SQL error tracing, enabled with `context.configure_development_features(enable_trace_sql_errors_to_dataframe=True)` (Experimental), reporting earlier DataFrame operations as the source of a schema-inference error in a projection instead of only the operation that created it.
