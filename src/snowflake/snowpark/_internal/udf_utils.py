@@ -466,6 +466,10 @@ def get_opt_arg_defaults(
             # extract from process method
             if hasattr(func, TABLE_FUNCTION_PROCESS_METHOD):
                 target_func = getattr(func, TABLE_FUNCTION_PROCESS_METHOD)
+        if object_type == TempObjectType.AGGREGATE_FUNCTION:
+            # extract from accumulate method
+            if hasattr(func, AGGREGATE_FUNCTION_ACCULUMATE_METHOD):
+                target_func = getattr(func, AGGREGATE_FUNCTION_ACCULUMATE_METHOD)
         if object_type in (TempObjectType.PROCEDURE, TempObjectType.FUNCTION):
             # sproc and udf
             target_func = func
@@ -485,6 +489,10 @@ def get_opt_arg_defaults(
         if object_type == TempObjectType.TABLE_FUNCTION:
             default_values_str = retrieve_func_defaults_from_source(
                 filename, TABLE_FUNCTION_PROCESS_METHOD, func_name
+            )
+        elif object_type == TempObjectType.AGGREGATE_FUNCTION:
+            default_values_str = retrieve_func_defaults_from_source(
+                filename, AGGREGATE_FUNCTION_ACCULUMATE_METHOD, func_name
             )
         elif object_type in (TempObjectType.FUNCTION, TempObjectType.PROCEDURE):
             default_values_str = retrieve_func_defaults_from_source(filename, func_name)

@@ -2943,3 +2943,39 @@ def test_nested_udtf_import_rewritten_to_session_stage_fix_vs_bug(
             session.conf.set("restage_stored_procedure_imports", True)
     finally:
         session._import_paths.pop(abs_stage_path, None)
+
+
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="Secure stored procedures are a SQL only feature",
+)
+def test_secure_stored_procedure(session):
+    @sproc(
+        secure=True,
+        copy_grants=True,
+        replace=True,
+        name=Utils.random_name_for_temp_object(TempObjectType.PROCEDURE),
+    )
+    def echo(_: Session, num: int) -> int:
+        return num
+
+    assert echo(1) == 1
+    ddl = session.sql(f"select get_ddl('PROCEDURE', '{echo.name}(number)')").collect()[
+        0
+    ][0]
+    assert "SECURE" in ddl.upper()
+
+
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="Anonymous stored procedure is not supported in local testing",
+)
+def test_secure_anonymous_stored_procedure_negative(session):
+    with pytest.raises(ValueError, match="secure is not supported for anonymous"):
+        session.sproc.register(
+            lambda session_, x: x,
+            return_type=IntegerType(),
+            input_types=[IntegerType()],
+            anonymous=True,
+            secure=True,
+        )

@@ -63,6 +63,8 @@ class MockUDAFRegistration(UDAFRegistration):
         skip_upload_on_content_match: bool = False,
         is_permanent: bool = False,
         immutable: bool = False,
+        strict: bool = False,
+        secure: bool = False,
         _emit_ast: bool = True,
         **kwargs
     ) -> UserDefinedAggregateFunction:
@@ -130,7 +132,11 @@ class MockUDAFRegistration(UDAFRegistration):
                 is_permanent=is_permanent,
                 session=self._session,
                 _registered_object_name=object_name,
-                **kwargs,
+                **{
+                    **({"strict": True} if strict else {}),
+                    **({"secure": True} if secure else {}),
+                    **kwargs,
+                },
             )
 
         udaf = MockUserDefinedAggregateFunction(
