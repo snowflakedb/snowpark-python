@@ -240,11 +240,13 @@ def configure_development_features(
         observations, not performance bounds or server-execution timings. Measure your own
         plans with tracing off and on under the same AST and optimizer settings.
 
-        Coordinate parsing currently considers only the first diagnostic immediately after
-        the leading compilation header. Preceding message lines and recovery to later
-        entries/blocks are unsupported: in-bounds coordinates alone do not prove which
-        statement or SQL UDF body they describe. SQL-UDF-body origin remains a limitation;
-        tracing cannot guarantee accurate caller attribution for such errors.
+        In the tested LF/CRLF-separated diagnostic entries and blocks, coordinate parsing
+        considers only the first diagnostic immediately after the leading compilation
+        header, without recovery to later entries or blocks. This is not a general
+        first-header guarantee: a malformed header can be skipped for a later valid
+        header on the same line. Preceding message lines remain unsupported. In-bounds
+        coordinates alone do not prove which statement or SQL UDF body they describe;
+        tracing cannot guarantee accurate caller attribution for SQL-UDF-body errors.
     """
     _logger.warning(
         "configure_development_features() is experimental since 1.33.0. Do not use it in production.",

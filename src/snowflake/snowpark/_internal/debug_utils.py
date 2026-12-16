@@ -1145,12 +1145,14 @@ def get_python_source_from_sql_error(
     and columns using the trace nodes associated with the plan. We return a message with
     the affected Python lines if found, otherwise an empty string.
 
-    Only the first coordinate diagnostic immediately following the leading compilation
-    header is considered. Do not search arbitrary preceding text or skip an invalid
-    first entry: later entries/headers have no per-entry statement or body identity in
-    this interface. Matching SQL and in-bounds coordinates do not themselves establish
-    caller versus SQL-UDF-body origin (SNOW-4672568). Generalized block selection remains
-    unsupported until that origin can be established; this is not an origin validator.
+    In the tested LF/CRLF-separated diagnostic entries and blocks, only the first
+    coordinate diagnostic immediately following the leading compilation header is
+    considered; invalid first entries do not recover to later entries or blocks.
+    This is not a general first-header guarantee: the regex can backtrack past a
+    malformed header to a later valid header on the same line. Matching SQL and
+    in-bounds coordinates do not themselves establish caller versus SQL-UDF-body
+    origin (SNOW-4672568). Generalized block selection remains unsupported until
+    that origin can be established; this is not an origin validator.
 
     Args:
         plan: The top level SnowflakePlan object that contains the SQL compilation error.
