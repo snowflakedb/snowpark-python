@@ -18,14 +18,15 @@ on:
 
 # While PR_GATE_SKIP_ENABLED is unset, a newer push cancels the older run of the same ref (original
 # behavior). Once it is 'true', every run gets its own group and PR Gate Precheck cancels only the
-# runs a push with code supersedes, so a skippable-only push never cancels the run it points at.
+# runs a push with code supersedes, so a push without code never cancels the runs it points at.
 concurrency:
   group: ${{ vars.PR_GATE_SKIP_ENABLED == 'true' && format('{0}-{1}', github.ref, github.run_id) || github.ref }}
   cancel-in-progress: ${{ vars.PR_GATE_SKIP_ENABLED != 'true' }}
 
 jobs:
-  # Decides whether the other gates run for this push. Skipping is off until
-  # the repo variable PR_GATE_SKIP_ENABLED is set to 'true'.
+  # Decides which gates run for this push (see the levels in pr_gate.sh): run_docs, run_doctest
+  # and run_code. Skipping is off, so every gate runs, until the repo variable
+  # PR_GATE_SKIP_ENABLED is set to 'true'.
   pr_gate_precheck:
     name: PR Gate Precheck
     runs-on: ubuntu-latest
@@ -34,9 +35,13 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
-      skip_other_gates: ${{ steps.precheck.outputs.skip_other_gates }}
+      run_docs: ${{ steps.precheck.outputs.run_docs }}
+      run_doctest: ${{ steps.precheck.outputs.run_doctest }}
+      run_code: ${{ steps.precheck.outputs.run_code }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          filter: blob:none
       - id: precheck
         run: .github/scripts/pr_gate.sh precheck
         env:
@@ -52,10 +57,10 @@ jobs:
           BASE_REF: ${{ github.event.pull_request.base.ref }}
 
   lint:
-    # Every other job descends from lint, type_checking, combine-coverage or doc,
-    # so guarding these skips the whole workflow when skip_other_gates is true.
+    # Runs for every push, so a skippable file cannot break linting on main. Every other job
+    # descends from lint or type_checking; PR Gate treats a job skipped after a failed lint or
+    # wheel build as failed.
     needs: pr_gate_precheck
-    if: ${{ needs.pr_gate_precheck.outputs.skip_other_gates != 'true' }}
     name: Check linting
     runs-on: ubuntu-latest
     steps:
@@ -82,7 +87,7 @@ jobs:
 
   type_checking:
     needs: pr_gate_precheck
-    if: ${{ needs.pr_gate_precheck.outputs.skip_other_gates != 'true' }}
+    if: ${{ needs.pr_gate_precheck.outputs.run_doctest == 'true' }}
     name: Type Checking
     runs-on: ubuntu-latest
     steps:
@@ -108,7 +113,8 @@ jobs:
         run: python -m tox -e pyright
 
   build:
-    needs: lint
+    needs: [pr_gate_precheck, lint]
+    if: ${{ needs.pr_gate_precheck.outputs.run_doctest == 'true' }}
     name: Build Wheel File
     runs-on: ubuntu-latest
     steps:
@@ -139,7 +145,8 @@ jobs:
 
   test:
     name: Test py-${{ matrix.os }}-${{ matrix.python-version }}-${{ matrix.cloud-provider }}
-    needs: build
+    needs: [pr_gate_precheck, build]
+    if: ${{ needs.pr_gate_precheck.outputs.run_code == 'true' }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -163,10 +170,6 @@ jobs:
           - python-version: "3.13"
             cloud-provider: aws
             os: ubuntu-latest-64-cores
-          # run py 3.12 doctests on azure/macos
-          - python-version: "3.12"
-            cloud-provider: azure
-            os: macos-latest
           # run py 3.13 tests on gcp on windows
           - python-version: "3.13"
             cloud-provider: gcp
@@ -225,21 +228,7 @@ jobs:
         run: uv pip install -U setuptools pip wheel --system
       - name: Install tox
         run: uv pip install tox --system
-      # we only run doctest on macos
-      - if: ${{ matrix.os == 'macos-latest' }}
-        name: Run doctests
-        run: python -m tox -e "py${PYTHON_VERSION}-doctest-notudf-ci"
-        env:
-          PYTHON_VERSION: ${{ matrix.python-version }}
-          cloud_provider: ${{ matrix.cloud-provider }}
-          PYTEST_ADDOPTS: --color=yes --tb=short
-          TOX_PARALLEL_NO_SPINNER: 1
-          # Specify SNOWFLAKE_IS_PYTHON_RUNTIME_TEST: 1 when adding >= python3.13 with no server-side support
-          # For example, see https://github.com/snowflakedb/snowpark-python/pull/681
-        shell: bash
-      # do not run other tests for macos
-      - if: ${{ matrix.os != 'macos-latest' }}
-        name: Run tests (excluding doctests)
+      - name: Run tests (excluding doctests)
         run: python -m tox -e "py${PYTHON_VERSION/\./}-notdoctest${EXTRA_TOX_FACTORS}-ci"
         env:
           PYTHON_VERSION: ${{ matrix.python-version }}
@@ -282,9 +271,90 @@ jobs:
             .tox/.coverage
             .tox/coverage.xml
 
+  test-doctest:
+    # Doctests run in their own job, so a push that only changes docstrings runs them without the
+    # other tests. It keeps the name of the macOS entry it was split from (a required check).
+    name: Test py-${{ matrix.os }}-${{ matrix.python-version }}-${{ matrix.cloud-provider }}
+    needs: [pr_gate_precheck, build]
+    if: ${{ needs.pr_gate_precheck.outputs.run_doctest == 'true' }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # run py 3.12 doctests on azure/macos
+          - python-version: "3.12"
+            cloud-provider: azure
+            os: macos-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          version: "latest"
+      - name: Display Python version
+        run: python -c "import sys; print(sys.version)"
+      - name: Decrypt parameters.py
+        shell: bash
+        run: .github/scripts/decrypt_parameters.sh
+        env:
+          PARAMETER_PASSWORD: ${{ secrets.PARAMETER_PASSWORD }}
+          CLOUD_PROVIDER: ${{ matrix.cloud-provider }}
+      - name: Install protoc
+        shell: bash
+        run: .github/scripts/install_protoc.sh
+      - name: Download wheel(s)
+        uses: actions/download-artifact@v4
+        with:
+          name: wheel
+          path: dist
+      - name: Show wheels downloaded
+        run: ls -lh dist
+        shell: bash
+      - name: Upgrade setuptools, pip and wheel
+        run: uv pip install -U setuptools pip wheel --system
+      - name: Install tox
+        run: uv pip install tox --system
+      - name: Run doctests
+        run: python -m tox -e "py${PYTHON_VERSION}-doctest-notudf-ci"
+        env:
+          PYTHON_VERSION: ${{ matrix.python-version }}
+          cloud_provider: ${{ matrix.cloud-provider }}
+          PYTEST_ADDOPTS: --color=yes --tb=short
+          TOX_PARALLEL_NO_SPINNER: 1
+          # Specify SNOWFLAKE_IS_PYTHON_RUNTIME_TEST: 1 when adding >= python3.13 with no server-side support
+          # For example, see https://github.com/snowflakedb/snowpark-python/pull/681
+        shell: bash
+      - name: Run data source tests
+        run: python -m tox -e datasource
+        env:
+          PYTHON_VERSION: ${{ matrix.python-version }}
+          cloud_provider: ${{ matrix.cloud-provider }}
+          PYTEST_ADDOPTS: --color=yes --tb=short
+          TOX_PARALLEL_NO_SPINNER: 1
+        shell: bash
+      - name: Combine coverages
+        run: python -m tox -e coverage --skip-missing-interpreters false
+        shell: bash
+        env:
+          SNOWFLAKE_IS_PYTHON_RUNTIME_TEST: 1
+      - uses: actions/upload-artifact@v4
+        with:
+          include-hidden-files: true
+          name: coverage_${{ matrix.os }}-${{ matrix.python-version }}-${{ matrix.cloud-provider }}
+          path: |
+            .tox/.coverage
+            .tox/coverage.xml
+
   test-local-testing:
     name: Test Local Testing Module py-${{ matrix.os }}-${{ matrix.python-version }}
-    needs: build
+    needs: [pr_gate_precheck, build]
+    if: ${{ needs.pr_gate_precheck.outputs.run_code == 'true' }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -355,7 +425,8 @@ jobs:
   test-local-testing-pandas3:
     # Separate job, so the required check keeps its name.
     name: Test Local Testing Module pandas 3 py-${{ matrix.os }}-${{ matrix.python-version }}
-    needs: build
+    needs: [pr_gate_precheck, build]
+    if: ${{ needs.pr_gate_precheck.outputs.run_code == 'true' }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -425,7 +496,8 @@ jobs:
 
   test-ast-encoding:
     name: Test AST Encoding py-${{ matrix.os }}-${{ matrix.python-version }}-${{ matrix.cloud-provider }}
-    needs: build
+    needs: [pr_gate_precheck, build]
+    if: ${{ needs.pr_gate_precheck.outputs.run_code == 'true' }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -505,7 +577,8 @@ jobs:
 
   doctest-ast-phase0:
     name: Doctest AST (phase0) py-${{ matrix.os }}-${{ matrix.python-version }}
-    needs: build
+    needs: [pr_gate_precheck, build]
+    if: ${{ needs.pr_gate_precheck.outputs.run_doctest == 'true' }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -558,7 +631,8 @@ jobs:
 
   test-ast-phase0:
     name: Test AST enabled (phase0) py-${{ matrix.os }}-${{ matrix.python-version }}
-    needs: build
+    needs: [pr_gate_precheck, build]
+    if: ${{ needs.pr_gate_precheck.outputs.run_code == 'true' }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -625,7 +699,8 @@ jobs:
 
   test-snowpark-pandas:
     name: Test modin-${{ matrix.os }}-${{ matrix.python-version }}-${{ matrix.cloud-provider }}
-    needs: build
+    needs: [pr_gate_precheck, build]
+    if: ${{ needs.pr_gate_precheck.outputs.run_code == 'true' }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -638,10 +713,6 @@ jobs:
         # --just replace the version on an old one, and let the daily job handle full python
         # version/cloud/OS permutation coverage.
         include:
-          # The steps below are configured to run only doctests for macos-3.12-aws
-          - python-version: "3.10"
-            os: macos-latest
-            cloud-provider: aws
           - cloud-provider: gcp
             python-version: "3.11"
             os: windows-latest-64-cores
@@ -689,31 +760,7 @@ jobs:
         run: uv pip install -U setuptools pip wheel --system
       - name: Install tox
         run: uv pip install tox --system
-      - if: ${{ matrix.os == 'macos-latest' && matrix.cloud-provider == 'aws' }}
-        name: Check AutoSwitchBackend default value
-        # SNOW-2389912: Ensure hybrid is correctly enabled by default. We can't use pytest because
-        # our test suite sets the AutoSwitchBackend variable explicitly.
-        run: |
-          python -m tox -e "py${PYTHON_VERSION}-snowparkpandashybridcheck_sessionfirst-modin-ci" \
-          && python -m tox -e "py${PYTHON_VERSION}-snowparkpandashybridcheck_pluginfirst-modin-ci"
-        env:
-          PYTHON_VERSION: ${{ matrix.python-version }}
-          cloud_provider: ${{ matrix.cloud-provider }}
-        # only run doctest for macos on aws
-      - if: ${{ matrix.os == 'macos-latest' && matrix.cloud-provider == 'aws' }}
-        name: Run Snowpark pandas API doctests
-        run: python -m tox -e "py${PYTHON_VERSION}-doctest-snowparkpandasdoctest-modin-ci"
-        env:
-          PYTHON_VERSION: ${{ matrix.python-version }}
-          cloud_provider: ${{ matrix.cloud-provider }}
-          PYTEST_ADDOPTS: --color=yes --tb=short
-          TOX_PARALLEL_NO_SPINNER: 1
-          # Specify SNOWFLAKE_IS_PYTHON_RUNTIME_TEST: 1 when adding >= python3.11 with no server-side support
-          # For example, see https://github.com/snowflakedb/snowpark-python/pull/681
-        shell: bash
-        # do not run other tests for macos on aws
-      - if: ${{ !(matrix.os == 'macos-latest' && matrix.cloud-provider == 'aws') }}
-        name: Run Snowpark pandas API tests (excluding doctests)
+      - name: Run Snowpark pandas API tests (excluding doctests)
         # lowparallel caps xdist at 36: at -n logical, these tiny-input UDTF queries exhaust server-side UDF sandboxes.
         run: python -m tox -e "py${PYTHON_VERSION/\./}-snowparkpandasnotdoctest-modin-ci-lowparallel"
         env:
@@ -735,9 +782,90 @@ jobs:
             .tox/.coverage
             .tox/coverage.xml
 
+  test-snowpark-pandas-doctest:
+    # Snowpark pandas doctests run in their own job, like test-doctest. It keeps the name of the
+    # macOS entry it was split from.
+    name: Test modin-${{ matrix.os }}-${{ matrix.python-version }}-${{ matrix.cloud-provider }}
+    needs: [pr_gate_precheck, build]
+    if: ${{ needs.pr_gate_precheck.outputs.run_doctest == 'true' }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python-version: "3.10"
+            os: macos-latest
+            cloud-provider: aws
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          version: "latest"
+      - name: Display Python version
+        run: python -c "import sys; print(sys.version)"
+      - name: Decrypt parameters.py
+        shell: bash
+        run: .github/scripts/decrypt_parameters.sh
+        env:
+          PARAMETER_PASSWORD: ${{ secrets.PARAMETER_PASSWORD }}
+          CLOUD_PROVIDER: ${{ matrix.cloud-provider }}
+      - name: Install protoc
+        shell: bash
+        run: .github/scripts/install_protoc.sh
+      - name: Download wheel(s)
+        uses: actions/download-artifact@v4
+        with:
+          name: wheel
+          path: dist
+      - name: Show wheels downloaded
+        run: ls -lh dist
+        shell: bash
+      - name: Upgrade setuptools, pip and wheel
+        run: uv pip install -U setuptools pip wheel --system
+      - name: Install tox
+        run: uv pip install tox --system
+      - name: Check AutoSwitchBackend default value
+        # SNOW-2389912: Ensure hybrid is correctly enabled by default. We can't use pytest because
+        # our test suite sets the AutoSwitchBackend variable explicitly.
+        run: |
+          python -m tox -e "py${PYTHON_VERSION}-snowparkpandashybridcheck_sessionfirst-modin-ci" \
+          && python -m tox -e "py${PYTHON_VERSION}-snowparkpandashybridcheck_pluginfirst-modin-ci"
+        env:
+          PYTHON_VERSION: ${{ matrix.python-version }}
+          cloud_provider: ${{ matrix.cloud-provider }}
+      - name: Run Snowpark pandas API doctests
+        run: python -m tox -e "py${PYTHON_VERSION}-doctest-snowparkpandasdoctest-modin-ci"
+        env:
+          PYTHON_VERSION: ${{ matrix.python-version }}
+          cloud_provider: ${{ matrix.cloud-provider }}
+          PYTEST_ADDOPTS: --color=yes --tb=short
+          TOX_PARALLEL_NO_SPINNER: 1
+          # Specify SNOWFLAKE_IS_PYTHON_RUNTIME_TEST: 1 when adding >= python3.11 with no server-side support
+          # For example, see https://github.com/snowflakedb/snowpark-python/pull/681
+        shell: bash
+      - name: Combine coverages
+        run: python -m tox -e coverage --skip-missing-interpreters false
+        shell: bash
+        env:
+          SNOWFLAKE_IS_PYTHON_RUNTIME_TEST: 1
+      - uses: actions/upload-artifact@v4
+        with:
+          include-hidden-files: true
+          name: coverage_${{ matrix.os }}-${{ matrix.python-version }}-${{ matrix.cloud-provider }}-snowpark-pandas-testing
+          path: |
+            .tox/.coverage
+            .tox/coverage.xml
+
   test-modin-extra-without-pandas-extra:
     name: Test modin extra without pandas extra py-${{ matrix.os.download_name }}-${{ matrix.python-version }}-${{ matrix.cloud-provider }}.
-    needs: build
+    needs: [pr_gate_precheck, build]
+    if: ${{ needs.pr_gate_precheck.outputs.run_code == 'true' }}
     runs-on: ${{ matrix.os.image_name }}
     strategy:
       fail-fast: false
@@ -801,14 +929,16 @@ jobs:
             .tox/coverage.xml
 
   combine-coverage:
-    if: ${{ (success() || failure()) && needs.pr_gate_precheck.outputs.skip_other_gates != 'true' }}
+    if: ${{ (success() || failure()) && needs.pr_gate_precheck.outputs.run_code == 'true' }}
     name: Combine coverage
     needs:
       - pr_gate_precheck
       - test
+      - test-doctest
       - test-local-testing
       - test-local-testing-pandas3
       - test-snowpark-pandas
+      - test-snowpark-pandas-doctest
       - test-modin-extra-without-pandas-extra
       - test-ast-encoding
     runs-on: ubuntu-latest
@@ -876,7 +1006,8 @@ jobs:
           diff-cover .tox/coverage.xml --compare-branch=main --fail-under=95
 
   doc:
-    needs: lint
+    needs: [pr_gate_precheck, lint]
+    if: ${{ needs.pr_gate_precheck.outputs.run_docs == 'true' }}
     name: Build Doc
     runs-on: ubuntu-latest
     steps:
@@ -906,8 +1037,8 @@ jobs:
           name: docs
           path: .tox/docs_out
 
-  # Records the status of every gate and reports the state of the latest
-  # commit that is not skippable-only. Not a required check yet.
+  # Reports the state of every required gate, each from the newest run that executed it among
+  # the commits with the same code as the head. Not a required check yet.
   pr_gate:
     name: PR Gate
     if: ${{ !cancelled() && github.event_name == 'pull_request' }}
@@ -917,12 +1048,14 @@ jobs:
       - type_checking
       - build
       - test
+      - test-doctest
       - test-local-testing
       - test-local-testing-pandas3
       - test-ast-encoding
       - doctest-ast-phase0
       - test-ast-phase0
       - test-snowpark-pandas
+      - test-snowpark-pandas-doctest
       - test-modin-extra-without-pandas-extra
       - doc
     runs-on: ubuntu-latest
@@ -935,6 +1068,8 @@ jobs:
       statuses: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          filter: blob:none
       - run: .github/scripts/pr_gate.sh report
         env:
           GH_TOKEN: ${{ github.token }}

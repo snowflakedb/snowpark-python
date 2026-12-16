@@ -1,22 +1,33 @@
 #!/usr/bin/env bash
 # Logic for the "PR Gate Precheck" and "PR Gate" jobs in precommit.yml.
 #
-#   pr_gate.sh precheck   decide whether the latest push only touches skippable files; when it is not
-#                         (and skipping is enabled) cancel the runs it supersedes
-#   pr_gate.sh report     report the state of the required gates of the newest executed run whose
-#                         code equals the PR head's code (ignoring skippable files)
+#   pr_gate.sh precheck   decide which gates the latest push needs; when it changes code (and
+#                         skipping is enabled) cancel the runs it supersedes
+#   pr_gate.sh report     report the state of every required gate, each taken from the newest run
+#                         that executed it, among the commits with the same code as the PR head
 #
-# "Code state": two commits have the same code state when the diff between them touches only
-# skippable files (added/modified). Both modes use this single definition.
+# Level of a change between two commits (.github/scripts/pr_gate_level.py), lowest to highest:
+#   none     only skippable files: runs only "Check linting"
+#   docs     also files under docs/: adds "Build Doc"
+#   doctest  also docstring, comment or formatting changes to src/ Python files: adds type
+#            checking, the wheel build and the doctest jobs
+#   code     anything else: runs everything
+# Two commits have the same code state when the change between them is below "code".
 #
 # Skippable files: .github/pr_gate_skip_files.txt on the PR's base branch (so a PR cannot widen its
 # own list), one repo-relative FILE path per line, compared as exact paths: a directory never
 # matches. The list file itself is never skippable. No base branch, no list file or an API error:
-# the list is empty, so nothing is skippable and the gate always runs.
+# the list is empty, so nothing is skippable.
+#
+# Reusing results: a gate skipped in a run because the push did not need it is taken from an
+# older run. That is safe because every push that needs a gate runs it, so the newest run that
+# executed it has seen its inputs. A gate skipped because a job it depends on failed ("Check
+# linting" or "Build Wheel File" not green) is a failure, and "Check linting" must always run.
 #
 # A run belongs to a PR when its title starts with "PR #<number>: " (run-name in precommit.yml);
 # a commit can be in several PRs, and only this PR's runs are reused or cancelled.
 #
+# Needs a git checkout of the repository (commits are fetched with --depth=1, blobs on demand).
 # Required env: GH_TOKEN, GITHUB_REPOSITORY, HEAD_SHA (PR head commit).
 # precheck env: EVENT_NAME, EVENT_ACTION, BEFORE, SKIP_ENABLED, GITHUB_RUN_ID, PR_NUMBER,
 #               HEAD_REF, HEAD_REPO, BASE_REF
@@ -32,6 +43,7 @@ summary="${GITHUB_STEP_SUMMARY:-/dev/null}"
 output="${GITHUB_OUTPUT:-/dev/null}"
 
 SKIP_FILE=".github/pr_gate_skip_files.txt"
+LEVEL_SCRIPT="$(dirname "${BASH_SOURCE[0]}")/pr_gate_level.py"
 
 # Writes the skippable paths, one per line, to the file $SKIP_LIST.
 load_skip_list() {
@@ -47,25 +59,23 @@ load_skip_list() {
   fi
 }
 
-# Prints "<compare status> <changed files> <files that are not a plain edit of a skippable file>".
-diff_summary() {
-  gh api "repos/$repo/compare/$1...$2" | jq -r --rawfile l "$SKIP_LIST" '
-    ($l | split("\n") | map(select(length > 0))) as $skip
-    | [.status, ((.files // []) | length),
-       ((.files // []) | map(select(
-          (.filename as $f | $skip | any(. == $f) | not)
-          or (.status != "added" and .status != "modified"))) | length)] | @tsv'
-}
-
-# 0: same code state as the head, 1: different, 2: API error.
-same_code_state() {
-  local out st nf nb
-  out=$(diff_summary "$1" "$head_sha") || return 2
-  IFS=$'\t' read -r st nf nb <<< "$out"
-  if [[ ( "$st" == "ahead" || "$st" == "identical" ) && "${nb:-1}" -eq 0 ]]; then
+# Prints the level of the change from commit $1 to commit $2; "code" on any failure.
+change_level() {
+  local key="$1..$2" lvl
+  if [[ -n "${LEVEL_CACHE:-}" ]] && lvl=$(grep -m1 "^$key " "$LEVEL_CACHE" | cut -d' ' -f2) \
+      && [[ -n "$lvl" ]]; then
+    echo "$lvl"
     return 0
   fi
-  return 1
+  if git fetch --no-tags --quiet --depth=1 --filter=blob:none origin "$1" "$2" > /dev/null 2>&1; then
+    lvl=$(python3 "$LEVEL_SCRIPT" "$SKIP_LIST" "$1" "$2" 2> /dev/null || true)
+  fi
+  case "${lvl:-}" in
+    none | docs | doctest) ;;
+    *) lvl=code ;;
+  esac
+  [[ -n "${LEVEL_CACHE:-}" ]] && echo "$key $lvl" >> "$LEVEL_CACHE"
+  echo "$lvl"
 }
 
 cancel_superseded() {
@@ -83,96 +93,166 @@ cancel_superseded() {
 }
 
 precheck() {
-  local skippable_only=false skip=false cancelled=false out st nf nb
+  local level=code run_level cancelled=false out st nf
   if [[ "${EVENT_NAME:-}" == "pull_request" && "${EVENT_ACTION:-}" == "synchronize" \
         && -n "${BEFORE:-}" && ! "${BEFORE}" =~ ^0+$ && "${GITHUB_RUN_ATTEMPT:-1}" == "1" ]]; then
-    # Only a fast-forward push that changes skippable files and nothing else is skippable-only.
-    # An empty push, a force-push, a re-run (same payload, must really test) or any API error is
-    # treated as code.
-    out=$(diff_summary "$BEFORE" "$head_sha" 2>/dev/null || true)
-    IFS=$'\t' read -r st nf nb <<< "$out"
-    if [[ "$st" == "ahead" && "${nf:-0}" -ge 1 && "${nb:-1}" -eq 0 ]]; then
-      skippable_only=true
+    # Only a fast-forward push that changes files can be below "code". An empty push, a
+    # force-push, a re-run (same payload, must really test) or any API error is treated as code.
+    out=$(gh api "repos/$repo/compare/$BEFORE...$head_sha" \
+      --jq '[.status, ((.files // []) | length)] | @tsv' 2>/dev/null || true)
+    IFS=$'\t' read -r st nf <<< "$out"
+    if [[ "$st" == "ahead" && "${nf:-0}" -ge 1 ]]; then
+      level=$(change_level "$BEFORE" "$head_sha")
     fi
   fi
-  if [[ "$skippable_only" == "true" && "${SKIP_ENABLED:-}" == "true" ]]; then
-    skip=true
-  fi
-  # A push with code supersedes every older run of this PR; a skippable-only push supersedes none.
-  if [[ "$skippable_only" == "false" && "${SKIP_ENABLED:-}" == "true" && "${EVENT_NAME:-}" == "pull_request" ]]; then
+  run_level="$level"
+  [[ "${SKIP_ENABLED:-}" == "true" ]] || run_level=code
+  # A push with code supersedes every older run of this PR; any other push supersedes none.
+  if [[ "$level" == "code" && "${SKIP_ENABLED:-}" == "true" && "${EVENT_NAME:-}" == "pull_request" ]]; then
     cancel_superseded
     cancelled=true
   fi
-  echo "skippable_only=$skippable_only skip_other_gates=$skip"
+  echo "level=$level run_level=$run_level"
   {
-    echo "skippable_only=$skippable_only"
-    echo "skip_other_gates=$skip"
+    echo "level=$level"
+    echo "run_docs=$([[ "$run_level" != "none" ]] && echo true || echo false)"
+    echo "run_doctest=$([[ "$run_level" == "doctest" || "$run_level" == "code" ]] && echo true || echo false)"
+    echo "run_code=$([[ "$run_level" == "code" ]] && echo true || echo false)"
   } >> "$output"
   {
     echo "### PR Gate Precheck"
-    echo "- latest push only touches skippable files: \`$skippable_only\`"
+    echo "- level of the latest push: \`$level\`"
     echo "- skippable files (from \`$SKIP_FILE\` on \`${BASE_REF:-<no base>}\`): $(paste -sd, "$SKIP_LIST" | sed 's/,/, /g')"
     echo "- skipping enabled (\`PR_GATE_SKIP_ENABLED\`): \`${SKIP_ENABLED:-unset}\`"
-    echo "- skip other gates: \`$skip\`"
+    echo "- gates run for level: \`$run_level\`"
     echo "- superseded runs cancelled by this job: \`$cancelled\`"
   } >> "$summary"
 }
 
-# Run id of this PR's executed precommit run for a commit. A run whose "Check linting" job was
-# skipped (skipped by the precheck) does not count. 0: found (id printed), 1: none, 2: API error.
-executed_run_for() {
-  local sha="$1" id lint
-  if [[ "$sha" == "$head_sha" ]]; then
-    id="${GITHUB_RUN_ID:?}"
-  else
-    id=$(gh api --paginate "repos/$repo/actions/workflows/precommit.yml/runs?head_sha=$sha&event=pull_request&per_page=100" \
-      --jq ".workflow_runs[] | select(.display_title | startswith(\"PR #${PR_NUMBER:?}: \")) | [.created_at, .id] | @tsv" \
-      | sort | tail -n 1 | cut -f2) || return 2
-    [[ -n "$id" ]] || return 1
+# Prints the id of this PR's newest precommit run for a commit (empty when none).
+run_for() {
+  if [[ "$1" == "$head_sha" ]]; then
+    echo "${GITHUB_RUN_ID:?}"
+    return 0
   fi
-  lint=$(gh api --paginate "repos/$repo/actions/runs/$id/jobs?per_page=100" \
-    --jq '.jobs[] | select(.name == "Check linting") | .conclusion // "running"') || return 2
-  [[ -n "$lint" && "$lint" != "skipped" ]] || return 1
-  echo "$id"
+  gh api --paginate "repos/$repo/actions/workflows/precommit.yml/runs?head_sha=$1&event=pull_request&per_page=100" \
+    --jq ".workflow_runs[] | select(.display_title | startswith(\"PR #${PR_NUMBER:?}: \")) | [.created_at, .id] | @tsv" \
+    | sort | tail -n 1 | cut -f2
 }
 
-# Walks first-parent from the PR head. Every commit with the same code state as the head is a
-# candidate; the first one with an executed run wins. Fills RUN_ID (empty when none) and RUN_SHA.
-# Returns non-zero on any API failure or inconsistent data so the gate fails instead of passing.
-resolve_run() {
-  local commits sha parent id rc
-  RUN_ID=""
-  RUN_SHA=""
+# Prints "<state>\t<url>" for gate $1 at commit $2 from the files written by resolve_at, or
+# nothing when that commit cannot vouch for the gate. state: pass|fail(...)|pending.
+gate_at() {
+  local name="$1" status conclusion url line
+  line=$(awk -F'\t' -v n="$name" '$1 == n' "$JOBS" | head -n 1)
+  if [[ -n "$line" ]]; then
+    IFS=$'\t' read -r _ status conclusion url <<< "$line"
+    if [[ "$status" != "completed" ]]; then printf 'pending\t%s\n' "$url"
+    elif [[ "$conclusion" == "success" ]]; then printf 'pass\t%s\n' "$url"
+    elif [[ "$conclusion" != "skipped" ]]; then printf 'fail(%s)\t%s\n' "$conclusion" "$url"
+    elif [[ "$name" == "Check linting" || "$DEPS" == "failed" ]]; then printf 'fail(skipped)\t%s\n' "$url"
+    elif [[ "$DEPS" == "pending" ]]; then printf 'pending\t%s\n' "$url"
+    fi
+    return 0
+  fi
+  # Not a job of the run: a check-run (skipped ones cannot vouch) or a commit status of the commit.
+  line=$(awk -F'\t' -v n="$name" '$1 == n && $3 != "skipped"' "$CHECKS" | head -n 1)
+  if [[ -n "$line" ]]; then
+    IFS=$'\t' read -r _ status conclusion url <<< "$line"
+    if [[ "$status" != "completed" ]]; then printf 'pending\t%s\n' "$url"
+    elif [[ "$conclusion" == "success" || "$conclusion" == "neutral" ]]; then printf 'pass\t%s\n' "$url"
+    else printf 'fail(%s)\t%s\n' "$conclusion" "$url"; fi
+    return 0
+  fi
+  line=$(awk -F'\t' -v n="$name" '$1 == n' "$STATUSES" | head -n 1)
+  if [[ -n "$line" ]]; then
+    IFS=$'\t' read -r _ status url <<< "$line"
+    case "$status" in
+      success) printf 'pass\t%s\n' "$url" ;;
+      pending) printf 'pending\t%s\n' "$url" ;;
+      *) printf 'fail(%s)\t%s\n' "$status" "$url" ;;
+    esac
+    return 0
+  fi
+  # A skipped matrix job is reported under its unexpanded name, so a missing job is a skipped one.
+  if [[ -n "$RUN" && "$DEPS" == "failed" ]]; then printf 'fail(skipped)\t-\n'
+  elif [[ -n "$RUN" && "$DEPS" == "pending" ]]; then printf 'pending\t-\n'
+  fi
+}
+
+# Resolves the unresolved gates (file $UNRESOLVED) at commit $1: appends
+# "name\tstate\turl\tcommit" to $GATES and removes them from $UNRESOLVED.
+resolve_at() {
+  local sha="$1" name res lint build still
+  RUN=$(run_for "$sha") || return 1
+  : > "$JOBS"
+  if [[ -n "$RUN" ]]; then
+    gh api --paginate "repos/$repo/actions/runs/$RUN/jobs?per_page=100" \
+      --jq '.jobs[] | [.name, .status, (.conclusion // "-"), (.html_url // "-")] | @tsv' > "$JOBS" || return 1
+  fi
+  gh api --paginate "repos/$repo/commits/$sha/check-runs?per_page=100" \
+    --jq '.check_runs[] | [.name, .status, (.conclusion // "-"), (.html_url // "-")] | @tsv' > "$CHECKS" || return 1
+  gh api "repos/$repo/commits/$sha/status" \
+    --jq '.statuses[] | [.context, .state, (.target_url // "-")] | @tsv' > "$STATUSES" || return 1
+  # Whether the jobs every other job depends on let the run skip a gate only because the push
+  # did not need it: ok, failed or pending.
+  lint=$(awk -F'\t' '$1 == "Check linting" { print $2 "/" $3; exit }' "$JOBS")
+  build=$(awk -F'\t' '$1 == "Build Wheel File" { print $2 "/" $3; exit }' "$JOBS")
+  if [[ "$lint" == "completed/success" && ( "$build" == "completed/success" || "$build" == "completed/skipped" ) ]]; then
+    DEPS=ok
+  elif [[ "$lint" == completed/* && "$lint" != "completed/success" ]] || [[ "$build" == completed/* && "$build" != "completed/success" && "$build" != "completed/skipped" ]] || [[ -z "$lint" ]]; then
+    DEPS=failed
+  else
+    DEPS=pending
+  fi
+  still=$(mktemp)
+  while read -r name; do
+    [[ -n "$name" ]] || continue
+    res=$(gate_at "$name")
+    if [[ -n "$res" ]]; then
+      printf '%s\t%s\t%s\n' "$name" "$res" "$sha" >> "$GATES"
+    else
+      echo "$name" >> "$still"
+    fi
+  done < "$UNRESOLVED"
+  mv "$still" "$UNRESOLVED"
+}
+
+# Walks first-parent from the PR head over the commits with the same code state, resolving each
+# required gate at the newest commit whose run vouches for it. Gates still unresolved are
+# "missing". Fails on any API failure or inconsistent data so the gate fails instead of passing.
+resolve_gates() {
+  local commits sha parent
   commits=$(gh api --paginate "repos/$repo/pulls/${PR_NUMBER:?}/commits?per_page=100" --jq '.[].sha') || return 1
   [[ -n "$commits" ]] || return 1
   # The PR head must be the newest commit in the list, otherwise the list is stale or wrong.
   [[ "$(printf '%s\n' "$commits" | tail -n 1)" == "$head_sha" ]] || return 1
+  # Passed and failed gates are final; only pending and missing ones are resolved again.
+  awk -F'\t' '$2 != "pending" && $2 != "missing"' "$GATES" > "$UNRESOLVED.final" || true
+  mv "$UNRESOLVED.final" "$GATES"
+  grep -vxF -f <(cut -f1 "$GATES") "$REQ" > "$UNRESOLVED" || true
   sha="$head_sha"
-  while true; do
-    if [[ "$sha" != "$head_sha" ]]; then
-      if same_code_state "$sha"; then
-        :
-      else
-        rc=$?
-        [[ "$rc" -eq 2 ]] && return 1
-        return 0 # different code state: no older commit can vouch for the head
-      fi
+  while [[ -s "$UNRESOLVED" ]]; do
+    if [[ "$sha" != "$head_sha" && "$(change_level "$sha" "$head_sha")" == "code" ]]; then
+      break # different code state: no older commit can vouch for the head
     fi
-    if id=$(executed_run_for "$sha"); then
-      RUN_ID="$id"
-      RUN_SHA="$sha"
-      return 0
-    else
-      rc=$?
-      [[ "$rc" -eq 2 ]] && return 1
+    resolve_at "$sha" || return 1
+    [[ -s "$UNRESOLVED" ]] || break
+    parent=$(grep -m1 "^$sha " "$PARENTS" | cut -d' ' -f2 || true)
+    if [[ -z "$parent" ]]; then
+      parent=$(gh api "repos/$repo/commits/$sha" --jq '.parents[0].sha // ""') || return 1
+      echo "$sha $parent" >> "$PARENTS"
     fi
-    parent=$(gh api "repos/$repo/commits/$sha" --jq '.parents[0].sha // ""') || return 1
     # Left the PR: nothing older belongs to it.
     if [[ -z "$parent" ]] || ! grep -qx "$parent" <<< "$commits"; then
-      return 0
+      break
     fi
     sha="$parent"
   done
+  while read -r name; do
+    if [[ -n "$name" ]]; then printf '%s\tmissing\t-\t-\n' "$name" >> "$GATES"; fi
+  done < "$UNRESOLVED"
+  return 0
 }
 
 # True when the whole PR only adds/modifies skippable files (nothing to gate).
@@ -199,51 +279,6 @@ required_checks() {
     | grep -vxF -e "PR Gate" -e "PR Gate Precheck" || true
 }
 
-# Writes TSV lines "name<TAB>state<TAB>url" for every check of RUN_SHA's run, plus a "missing"
-# line for every required check that was not reported. state: pass|fail(...)|pending|missing.
-collect() {
-  local gates="$1" req="$2" jobs checks statuses name status conclusion url state
-  jobs=$(gh api --paginate "repos/$repo/actions/runs/$RUN_ID/jobs?per_page=100" \
-    --jq '.jobs[] | [.name, .status, (.conclusion // ""), .html_url] | @tsv') || return 1
-  [[ -n "$jobs" ]] || return 1
-  checks=$(gh api --paginate "repos/$repo/commits/$RUN_SHA/check-runs?per_page=100" \
-    --jq '.check_runs[] | [.name, .status, (.conclusion // ""), (.html_url // "")] | @tsv') || return 1
-  statuses=$(gh api "repos/$repo/commits/$RUN_SHA/status" \
-    --jq '.statuses[] | [.context, .state, (.target_url // "")] | @tsv') || return 1
-
-  : > "$gates"
-  # Jobs of the chosen run win over same-named check-runs; both win over commit statuses.
-  while IFS=$'\t' read -r name status conclusion url; do
-    [[ "$name" == "PR Gate" || "$name" == "PR Gate Precheck" ]] && continue
-    if [[ "$status" != "completed" ]]; then state=pending
-    elif [[ "$conclusion" == "success" ]]; then state=pass
-    else state="fail($conclusion)"; fi
-    printf '%s\t%s\t%s\n' "$name" "$state" "$url" >> "$gates"
-  done <<< "$jobs"
-  while IFS=$'\t' read -r name status conclusion url; do
-    [[ -n "$name" ]] || continue
-    cut -f1 "$gates" | grep -qxF -- "$name" && continue
-    if [[ "$status" != "completed" ]]; then state=pending
-    elif [[ "$conclusion" == "success" || "$conclusion" == "neutral" ]]; then state=pass
-    else state="fail($conclusion)"; fi
-    printf '%s\t%s\t%s\n' "$name" "$state" "$url" >> "$gates"
-  done <<< "$checks"
-  while IFS=$'\t' read -r name status url; do
-    [[ -n "$name" ]] || continue
-    cut -f1 "$gates" | grep -qxF -- "$name" && continue
-    case "$status" in
-      success) state=pass ;;
-      pending) state=pending ;;
-      *) state="fail($status)" ;;
-    esac
-    printf '%s\t%s\t%s\n' "$name" "$state" "$url" >> "$gates"
-  done <<< "$statuses"
-  while read -r name; do
-    cut -f1 "$gates" | grep -qxF -- "$name" && continue
-    printf '%s\tmissing\t\n' "$name" >> "$gates"
-  done < "$req"
-}
-
 fail_report() {
   echo "::error::PR Gate: $1"
   {
@@ -254,69 +289,56 @@ fail_report() {
 }
 
 report() {
-  local gates req timeout_min deadline pending failed name state url blocking
+  local timeout_min deadline pending failed name state url sha
   timeout_min="${PR_GATE_TIMEOUT_MIN:-90}"
-  gates=$(mktemp)
-  req=$(mktemp)
+  GATES=$(mktemp)
+  REQ=$(mktemp)
+  UNRESOLVED=$(mktemp)
+  JOBS=$(mktemp)
+  CHECKS=$(mktemp)
+  STATUSES=$(mktemp)
+  LEVEL_CACHE=$(mktemp)
+  PARENTS=$(mktemp)
 
-  required_checks > "$req" || { fail_report "could not read the required checks (GitHub API failure)"; return 1; }
-  [[ -s "$req" ]] || { fail_report "the list of required checks is empty; set the PR_GATE_REQUIRED_CHECKS repo variable"; return 1; }
+  required_checks > "$REQ" || { fail_report "could not read the required checks (GitHub API failure)"; return 1; }
+  [[ -s "$REQ" ]] || { fail_report "the list of required checks is empty; set the PR_GATE_REQUIRED_CHECKS repo variable"; return 1; }
 
-  resolve_run || { fail_report "could not determine the tested commit (GitHub API failure or unexpected commit list)"; return 1; }
-
-  if [[ -z "$RUN_ID" ]]; then
-    if pr_only_skippable; then
+  deadline=$(( $(date +%s) + timeout_min * 60 ))
+  while true; do
+    resolve_gates || { fail_report "could not read gate state from the GitHub API or the commit list"; return 1; }
+    pending=$(awk -F'\t' '$2 == "pending" || $2 == "missing"' "$GATES" | wc -l)
+    if [[ "$pending" -gt 0 ]] && ! awk -F'\t' '$2 != "missing"' "$GATES" | grep -q . && pr_only_skippable; then
       {
         echo "### PR Gate"
         echo "This PR only changes skippable files ($SKIP_FILE), so there is no code to gate."
       } | tee -a "$summary"
-      echo "tested_sha=" >> "$output"
       return 0
     fi
-    fail_report "no executed run covers the current code (every candidate run is missing or was skipped); re-run the workflow"
-    return 1
-  fi
-  echo "tested_sha=$RUN_SHA run_id=$RUN_ID"
-  echo "tested_sha=$RUN_SHA" >> "$output"
-
-  deadline=$(( $(date +%s) + timeout_min * 60 ))
-  while true; do
-    collect "$gates" "$req" || { fail_report "could not read gate state from the GitHub API"; return 1; }
-    pending=0
-    while IFS=$'\t' read -r name state url; do
-      grep -qxF -- "$name" "$req" || continue
-      if [[ "$state" == "pending" || "$state" == "missing" ]]; then
-        pending=$((pending + 1))
-      fi
-    done < "$gates"
     if [[ "$pending" -eq 0 || "$(date +%s)" -ge "$deadline" ]]; then
       break
     fi
-    echo "$pending required gate(s) still pending at $RUN_SHA, waiting..."
+    echo "$pending required gate(s) still pending, waiting..."
     sleep 60
   done
 
   failed=0
   {
     echo "### PR Gate"
-    echo "Reporting the newest executed run with the same code as the head: \`$RUN_SHA\` (run $RUN_ID)"
-    [[ "$RUN_SHA" == "$head_sha" ]] || echo "(head \`$head_sha\` has the same code, ignoring skippable files)"
+    echo "Each required gate is taken from the newest run that executed it, among the commits with the same code as the head \`$head_sha\`."
     echo
-    echo "| Gate | Required | State | Link |"
+    echo "| Gate | State | Tested commit | Link |"
     echo "|---|---|---|---|"
   } >> "$summary"
-  while IFS=$'\t' read -r name state url; do
-    blocking=no
-    if grep -qxF -- "$name" "$req"; then
-      blocking=yes
-      [[ "$state" == "pass" ]] || failed=$((failed + 1))
-    fi
-    echo "| $name | $blocking | $state | ${url:+[link]($url)} |" >> "$summary"
-  done < "$gates"
+  while IFS=$'\t' read -r name state url sha; do
+    [[ "$state" == "pass" ]] || failed=$((failed + 1))
+    [[ "$sha" == "-" ]] && sha=""
+    [[ "$url" == "-" ]] && url=""
+    echo "| $name | $state | ${sha:+\`${sha:0:10}\`} | ${url:+[link]($url)} |" >> "$summary"
+  done < "$GATES"
 
-  rm -f "$gates" "$req"
+  rm -f "$GATES" "$REQ" "$UNRESOLVED" "$JOBS" "$CHECKS" "$STATUSES" "$LEVEL_CACHE" "$PARENTS"
   if [[ "$failed" -gt 0 ]]; then
-    echo "::error::PR Gate: $failed required gate(s) of $RUN_SHA are not green (see job summary)."
+    echo "::error::PR Gate: $failed required gate(s) are not green (see job summary)."
     echo "**Result: FAIL** ($failed required gate(s) not green)" >> "$summary"
     return 1
   fi
