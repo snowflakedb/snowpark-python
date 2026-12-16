@@ -80,6 +80,22 @@ def test_builder_fixture_restores_global_state(monkeypatch, enabled, emit_ast, r
         lambda child, **kw: sql.delete_statement("T", "A=1", child, **kw),
         lambda child, **kw: sql.merge_statement("T", child, "A=1", [], **kw),
         lambda child, **kw: sql.copy_into_location(child, "@STAGE", **kw),
+        lambda child, **kw: sql.create_or_replace_dynamic_table_statement(
+            "DT",
+            "WH",
+            "1 minute",
+            None,
+            True,
+            False,
+            None,
+            None,
+            [],
+            False,
+            None,
+            None,
+            child,
+            **kw,
+        ),
     ],
     ids=[
         "limit_sort",
@@ -90,6 +106,7 @@ def test_builder_fixture_restores_global_state(monkeypatch, enabled, emit_ast, r
         "delete",
         "merge",
         "copy_location",
+        "dynamic_table",
     ],
 )
 @pytest.mark.parametrize("compiled", [False, True])
@@ -160,6 +177,75 @@ def test_child_trace_boundaries_preserve_sql(
             context_text = get_python_source_from_sql_error(top, message, executed)
             assert 'File "child.py", line 23' in context_text
             assert "parent.py" not in context_text
+
+
+@pytest.mark.parametrize("simplifier", [False, True])
+@pytest.mark.parametrize("cte", [False, True])
+@pytest.mark.parametrize("tracing", [False, True])
+@pytest.mark.parametrize("pre_query", [False, True])
+def test_dynamic_table_uses_executed_child_without_mutating_input(
+    mock_server_connection, simplifier, cte, tracing, pre_query
+):
+    from snowflake.snowpark import Session
+    from snowflake.snowpark._internal.analyzer.snowflake_plan import (
+        PlanQueryType,
+        Query,
+        SnowflakePlan,
+    )
+    from snowflake.snowpark._internal.analyzer.snowflake_plan_node import LogicalPlan
+    from snowflake.snowpark._internal.debug_utils import (
+        get_python_source_from_sql_error,
+    )
+    from tests.integ.df_trace_utils import mapped_source_locations, src
+
+    with Session(mock_server_connection) as session:
+        context.configure_development_features(
+            enable_trace_sql_errors_to_dataframe=tracing
+        )
+        session.sql_simplifier_enabled = simplifier
+        session._cte_optimization_enabled = cte
+        df = session.sql("SELECT BAD")
+        culprit = src('session.sql("SELECT BAD")').line
+        original_nodes = list(df._plan.df_trace_nodes or [])
+        original_source = df._plan.source_plan
+        original_query = df._plan.queries[-1]
+        original_intervals = list(original_query.query_line_intervals)
+        with patch.object(session._conn, "execute") as execute:
+            df.create_or_replace_dynamic_table("DT", warehouse="WH", lag="1 minute")
+        plan = execute.call_args.args[0]
+        child = plan.children_plan_nodes[0]
+        assert df._plan.source_plan is original_source
+        assert df._plan.queries[-1] is original_query
+        assert original_query.query_line_intervals == original_intervals
+        assert (df._plan.df_trace_nodes or []) == original_nodes
+        if tracing:
+            assert child is not df._plan
+            assert child.uuid != df._plan.uuid
+            assert child.uuid in {
+                interval.uuid for interval in plan.queries[-1].query_line_intervals
+            }
+        query = plan.queries[-1]
+        if not tracing:
+            assert not query.query_line_intervals
+            assert not plan.df_trace_nodes
+            return
+        top = plan
+        if pre_query:
+            source = LogicalPlan()
+            source.children = [plan]
+            top = SnowflakePlan(
+                [query, Query("SELECT 1")],
+                "SELECT 1",
+                source_plan=source,
+                session=session,
+            )
+            top._last_execution_queries = {PlanQueryType.QUERIES: top.queries}
+        offset = query.sql.index("BAD")
+        line = query.sql.count("\n", 0, offset) + 1
+        position = offset - query.sql.rfind("\n", 0, offset) - 1
+        message = f"SQL compilation error: error line {line} at position {position} invalid identifier 'BAD'"
+        mapped = get_python_source_from_sql_error(top, message, query.sql)
+        assert mapped_source_locations(mapped) == [(__file__, culprit, culprit)]
 
 
 @pytest.mark.parametrize("operator", ["UNION", "UNION ALL", "INTERSECT", "EXCEPT"])

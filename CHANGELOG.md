@@ -18,6 +18,7 @@
 
 #### Bug Fixes
 
+- Fixed missing SQL error source locations for upstream DataFrame operations during dynamic table creation when SQL error tracing is enabled.
 - Fixed a bug that reported a missing `pandas` package when `pyarrow` was the package that was not installed.
 - Fixed a memory leak where sessions closed with `Session.close()` could not be garbage-collected because their interpreter-exit hook was never removed.
 - Fixed SQL error tracing, enabled with `context.configure_development_features(enable_trace_sql_errors_to_dataframe=True)` (Experimental), reporting earlier DataFrame operations as the source of a schema-inference error in a projection instead of only the operation that created it.
