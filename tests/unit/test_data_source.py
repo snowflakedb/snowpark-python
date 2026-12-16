@@ -1522,7 +1522,8 @@ def test_jdbc_partition_counts_match_dbapi(num_partitions):
     expected = DataSourcePartitioner.generate_partitions(
         "SELECT * FROM T", schema, ["ID < 5"], "ID", 0, 10, num_partitions
     )
-    assert partitions == expected
+    # JDBC quotes the partition column with the source database's syntax.
+    assert [p.replace('"ID"', "ID") for p in partitions] == expected
     if num_partitions <= 1:
         assert partitions == ["SELECT * FROM T"]
 
