@@ -885,3 +885,25 @@ def test_merge_all_by_name_not_supported_in_local_testing(session):
             target["a"] == target["a"],
             [when_matched().update_all_by_name()],
         )
+
+
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="ast_enabled is not supported in local testing",
+)
+def test_merge_all_by_name_not_supported_with_ast(session):
+    session.create_dataframe([(1, 2)], schema=["a", "b"]).write.save_as_table(
+        table_name, mode="overwrite", table_type="temporary"
+    )
+    target = session.table(table_name)
+    original = session.ast_enabled
+    session.ast_enabled = True
+    try:
+        with pytest.raises(NotImplementedError, match="AST"):
+            target.merge(
+                target,
+                target["a"] == target["a"],
+                [when_not_matched().insert_all_by_name()],
+            )
+    finally:
+        session.ast_enabled = original
