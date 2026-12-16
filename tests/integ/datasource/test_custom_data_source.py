@@ -28,6 +28,7 @@ from snowflake.snowpark.types import (
     TimeType,
     VariantType,
 )
+from tests.utils import RUNNING_ON_GH, RUNNING_ON_JENKINS
 
 try:
     import pyarrow as pa
@@ -270,7 +271,13 @@ def _check_all_types(df):
 
 
 @pytest.fixture(scope="module")
-def external_access_integration(session):
+def external_access_integration(session, db_parameters):
+    # on CI, the session fixture creates an integration that the test role can use. The role can
+    # see other integrations that it can't use.
+    if "external_access_integration1" in db_parameters:
+        return db_parameters["external_access_integration1"]
+    if RUNNING_ON_GH or RUNNING_ON_JENKINS:
+        pytest.skip("External Access Integration is not supported on the deployment.")
     integrations = session.sql("show external access integrations").collect()
     if not integrations:
         pytest.skip("no external access integration is available")
