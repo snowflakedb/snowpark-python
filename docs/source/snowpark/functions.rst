@@ -41,6 +41,12 @@ Functions
     approx_percentile_accumulate
     approx_percentile_combine
     approx_percentile_estimate
+    approx_top_k
+    approx_top_k_accumulate
+    approx_top_k_combine
+    approx_top_k_estimate
+    approximate_jaccard_index
+    approximate_similarity
     array_agg
     array_append
     array_cat
@@ -183,6 +189,10 @@ Functions
     current_user
     current_version
     current_warehouse
+    datasketches_hll
+    datasketches_hll_accumulate
+    datasketches_hll_combine
+    datasketches_hll_estimate
     date_format
     date_from_parts
     date_part
@@ -255,6 +265,11 @@ Functions
     hex_decode_binary
     hex_decode_string
     hex_encode
+    hll_accumulate
+    hll_combine
+    hll_estimate
+    hll_export
+    hll_import
     hour
     h3_cell_to_boundary
     h3_cell_to_parent
@@ -364,6 +379,8 @@ Functions
     md5_number_upper64
     min
     min_by
+    minhash
+    minhash_combine
     minute
     mod
     mode
