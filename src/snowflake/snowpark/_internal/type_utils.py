@@ -424,38 +424,30 @@ PYTHON_TO_SNOW_TYPE_MAPPINGS = {
 }
 
 
-class _PythonToSnowTypeMappings(dict):
-    """The mapping of Python types to Snowpark types.
+_numpy_type_mappings_added = False
+_pandas_type_mappings_added = False
 
-    The pandas and numpy entries are added on first lookup after those modules are
-    imported, so that importing this module does not import pandas.
-    A value whose type is one of these can only exist once the module has been imported.
+
+def _add_lazy_type_mappings() -> bool:
+    """Adds the numpy and pandas entries to ``PYTHON_TO_SNOW_TYPE_MAPPINGS`` once those
+    modules are imported, so that importing this module does not import pandas.
+
+    A value whose type is one of these can only exist once the module has been imported, so
+    callers only need to call this after a lookup misses, and retry if it returns True.
     """
-
-    _numpy_added = False
-    _pandas_added = False
-
-    def _add_lazy_entries(self) -> None:
-        if not installed_pandas:
-            return
-        if not self._numpy_added and "numpy" in sys.modules:
-            self.update({sys.modules["numpy"].float64: DecimalType})
-            self._numpy_added = True
-        if not self._pandas_added and "pandas" in sys.modules:
-            self.update({type(sys.modules["pandas"].NaT): TimestampType})
-            self._pandas_added = True
-
-    def get(self, key, default=None):
-        self._add_lazy_entries()
-        return super().get(key, default)
-
-    def __contains__(self, key) -> bool:
-        self._add_lazy_entries()
-        return super().__contains__(key)
-
-    def __getitem__(self, key):
-        self._add_lazy_entries()
-        return super().__getitem__(key)
+    global _numpy_type_mappings_added, _pandas_type_mappings_added
+    if not installed_pandas or (
+        _numpy_type_mappings_added and _pandas_type_mappings_added
+    ):
+        return False
+    added = False
+    if not _numpy_type_mappings_added and "numpy" in sys.modules:
+        PYTHON_TO_SNOW_TYPE_MAPPINGS[sys.modules["numpy"].float64] = DecimalType
+        _numpy_type_mappings_added = added = True
+    if not _pandas_type_mappings_added and "pandas" in sys.modules:
+        PYTHON_TO_SNOW_TYPE_MAPPINGS[type(sys.modules["pandas"].NaT)] = TimestampType
+        _pandas_type_mappings_added = added = True
+    return added
 
 
 class _PandasNaTMeta(type):
@@ -468,12 +460,9 @@ class _PandasNaT(metaclass=_PandasNaTMeta):
     """Stands in for ``type(pandas.NaT)`` in ``isinstance`` checks without importing pandas."""
 
 
-PYTHON_TO_SNOW_TYPE_MAPPINGS = _PythonToSnowTypeMappings(PYTHON_TO_SNOW_TYPE_MAPPINGS)
-
-
 # TODO: these tuples of types can be used with isinstance, but not as a type-hints
 VALID_PYTHON_TYPES_FOR_LITERAL_VALUE = (
-    *dict.keys(PYTHON_TO_SNOW_TYPE_MAPPINGS),
+    *PYTHON_TO_SNOW_TYPE_MAPPINGS.keys(),
     *((_PandasNaT,) if installed_pandas else ()),
     list,
     tuple,
@@ -558,6 +547,8 @@ def infer_type(obj: Any) -> DataType:
         return NullType()
 
     datatype = PYTHON_TO_SNOW_TYPE_MAPPINGS.get(type(obj))
+    if datatype is None and _add_lazy_type_mappings():
+        datatype = PYTHON_TO_SNOW_TYPE_MAPPINGS.get(type(obj))
     if datatype is DecimalType:
         # the precision and scale of `obj` may be different from row to row.
         return DecimalType(38, 18)
@@ -900,7 +891,9 @@ def python_type_to_snow_type(
         return DecimalType(38, 18), False
     elif tp is datetime.timedelta:
         return DayTimeIntervalType(), False
-    elif tp in PYTHON_TO_SNOW_TYPE_MAPPINGS:
+    elif tp in PYTHON_TO_SNOW_TYPE_MAPPINGS or (
+        _add_lazy_type_mappings() and tp in PYTHON_TO_SNOW_TYPE_MAPPINGS
+    ):
         return PYTHON_TO_SNOW_TYPE_MAPPINGS[tp](), False
 
     tp_origin = get_origin(tp)
