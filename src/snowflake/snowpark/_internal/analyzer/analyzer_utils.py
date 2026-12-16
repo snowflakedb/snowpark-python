@@ -2096,6 +2096,49 @@ def merge_statement(
     )
 
 
+def multi_table_insert_statement(
+    overwrite: bool,
+    first: bool,
+    branches: List[
+        Tuple[Optional[str], List[Tuple[str, Optional[List[str]], Optional[List[str]]]]]
+    ],
+    else_targets: List[Tuple[str, Optional[List[str]], Optional[List[str]]]],
+    query: str,
+) -> str:
+    def into_clauses(
+        targets: List[Tuple[str, Optional[List[str]], Optional[List[str]]]]
+    ) -> str:
+        return EMPTY_STRING.join(
+            INTO
+            + table_name
+            + (
+                LEFT_PARENTHESIS + COMMA.join(columns) + RIGHT_PARENTHESIS
+                if columns
+                else EMPTY_STRING
+            )
+            + (
+                VALUES + LEFT_PARENTHESIS + COMMA.join(values) + RIGHT_PARENTHESIS
+                if values
+                else EMPTY_STRING
+            )
+            for table_name, columns, values in targets
+        )
+
+    return (
+        INSERT
+        + (OVERWRITE if overwrite else EMPTY_STRING)
+        + ("FIRST " if first else "ALL ")
+        + EMPTY_STRING.join(
+            ((WHEN + condition + THEN) if condition else EMPTY_STRING)
+            + into_clauses(targets)
+            for condition, targets in branches
+        )
+        + ((ELSE + into_clauses(else_targets)) if else_targets else EMPTY_STRING)
+        + NEW_LINE
+        + query
+    )
+
+
 def drop_table_if_exists_statement(table_name: str) -> str:
     return DROP + TABLE + IF + EXISTS + table_name
 

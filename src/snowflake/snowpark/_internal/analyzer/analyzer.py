@@ -110,6 +110,7 @@ from snowflake.snowpark._internal.analyzer.snowflake_plan_node import (
     LogicalPlan,
     Range,
     ReadFileNode,
+    MultiTableInsert,
     SnowflakeCreateTable,
     SnowflakeTable,
     SnowflakeValues,
@@ -1221,6 +1222,40 @@ class Analyzer:
 
         if isinstance(logical_plan, SnowflakeTable):
             return self.plan_builder.table(logical_plan.name, logical_plan)
+
+        if isinstance(logical_plan, MultiTableInsert):
+
+            def analyze_targets(targets):
+                return [
+                    (
+                        t.table_name,
+                        [quote_name(c) for c in t.columns] if t.columns else None,
+                        [
+                            self.analyze(v, df_aliased_col_name_to_real_col_name)
+                            for v in t.values
+                        ]
+                        if t.values
+                        else None,
+                    )
+                    for t in targets
+                ]
+
+            return self.plan_builder.multi_table_insert(
+                resolved_children[logical_plan.child],
+                logical_plan.overwrite,
+                logical_plan.first,
+                [
+                    (
+                        self.analyze(cond, df_aliased_col_name_to_real_col_name)
+                        if cond is not None
+                        else None,
+                        analyze_targets(targets),
+                    )
+                    for cond, targets in logical_plan.branches
+                ],
+                analyze_targets(logical_plan.else_targets),
+                logical_plan,
+            )
 
         if isinstance(logical_plan, SnowflakeCreateTable):
             resolved_child = resolved_children[logical_plan.children[0]]
