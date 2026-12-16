@@ -15,6 +15,7 @@
   - `strtok_split_to_table`
 - `to_file` now accepts an optional second argument `relative_path` for the `(stage_name, relative_path)` form, and a `dict` literal for the metadata-object form.
 - Added Python custom data sources (private preview), following PySpark's Python Data Source API. Implement `snowflake.snowpark.datasource.DataSource` and `DataSourceReader`, register the data source with `Session.datasource.register()`, and read it with `session.read.format(...).load()`. `read()` runs on the client by default, or inside Snowflake in a UDTF when the `snowpark.external_access_integration` option is set. Custom data sources are not supported in local testing.
+- `Session.call`, `Session.call_nowait` and `StoredProcedure.__call__` now accept keyword arguments, which are sent as named arguments (`CALL proc(a => 1, c => 3)`). This lets you skip optional arguments that have default values. Positional and named arguments cannot be mixed, and named arguments are not supported in local testing mode.
 
 #### Improvements
 

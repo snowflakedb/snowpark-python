@@ -99,6 +99,7 @@ class StoredProcedure:
         self,
         args: List[Any],
         session: Optional["snowflake.snowpark.session.Session"] = None,
+        named_args: Optional[Dict[str, Any]] = None,
     ):
         if args and isinstance(args[0], snowflake.snowpark.session.Session):
             if session:
@@ -111,7 +112,17 @@ class StoredProcedure:
         else:
             session = session or snowflake.snowpark.session._get_active_session()
 
-        if len(self._input_types) < len(args):
+        if named_args:
+            if args:
+                raise ValueError(
+                    "Positional and named arguments cannot be mixed when calling a stored procedure."
+                )
+            if len(self._input_types) < len(named_args):
+                raise ValueError(
+                    f"Incorrect number of arguments passed to the stored procedure. "
+                    f"Expected: <={len(self._input_types)}, Found: {len(named_args)}"
+                )
+        elif len(self._input_types) < len(args):
             raise ValueError(
                 f"Incorrect number of arguments passed to the stored procedure. "
                 f"Expected: <={len(self._input_types)}, Found: {len(args)}"
@@ -127,8 +138,9 @@ class StoredProcedure:
         statement_params: Optional[Dict[str, str]] = None,
         block: bool = True,
         _emit_ast: bool = True,
+        **kwargs: Any,
     ) -> Any:
-        args, session = self._validate_call(args, session)
+        args, session = self._validate_call(args, session, kwargs)
 
         session._conn._telemetry_client.send_function_usage_telemetry(
             "StoredProcedure.__call__", TelemetryField.FUNC_CAT_USAGE.value
@@ -143,10 +155,14 @@ class StoredProcedure:
                 self._ast_id is not None
             ), "Need to assign an ID to the stored procedure."
             sproc_expr = proto.Expr()
-            build_sproc_apply(sproc_expr, self._ast_id, statement_params, *args)
+            build_sproc_apply(
+                sproc_expr, self._ast_id, statement_params, *args, **kwargs
+            )
 
         if self._anonymous_sp_sql:
-            call_sql = generate_call_python_sp_sql(session, self.name, *args)
+            call_sql = generate_call_python_sp_sql(
+                session, self.name, *args, named_args=kwargs
+            )
             query = f"{self._anonymous_sp_sql}{call_sql}"
 
             res = session._execute_sproc_internal(
@@ -165,8 +181,9 @@ class StoredProcedure:
                 *args,
                 is_return_table=self._is_return_table,
                 statement_params=statement_params,
-                _emit_ast=self._is_return_table,
+                _emit_ast=self._is_return_table and not kwargs,
                 block=block,
+                named_args=kwargs,
             )
 
         if self._is_return_table:

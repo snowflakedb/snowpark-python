@@ -726,6 +726,36 @@ def test_generate_call_python_sp_sql():
     )
 
 
+def test_generate_call_python_sp_sql_named_args():
+    fake_session = MagicMock(Session)
+    assert (
+        generate_call_python_sp_sql(
+            fake_session, "my_sp", named_args={"a": 1, "c": "x", '"My Arg"': 2}
+        )
+        == "CALL my_sp(a => 1 :: INT, c => 'x', \"My Arg\" => 2 :: INT)"
+    )
+    # keyword names like "session" or "sproc_name" are plain argument names
+    assert (
+        generate_call_python_sp_sql(
+            fake_session, "my_sp", named_args={"session": 1, "sproc_name": 2}
+        )
+        == "CALL my_sp(session => 1 :: INT, sproc_name => 2 :: INT)"
+    )
+    # no named args keeps the positional form
+    assert (
+        generate_call_python_sp_sql(fake_session, "my_sp", 1, 2)
+        == "CALL my_sp(1 :: INT, 2 :: INT)"
+    )
+
+    with pytest.raises(ValueError, match="cannot be mixed"):
+        generate_call_python_sp_sql(fake_session, "my_sp", 1, named_args={"a": 1})
+    with pytest.raises(ValueError, match="Duplicate"):
+        generate_call_python_sp_sql(fake_session, "my_sp", named_args={"a": 1, "A": 2})
+    for bad in ["a b", "a => 1); drop table t; --", "1a", "", '"a"b"', "a-b"]:
+        with pytest.raises(ValueError, match="Invalid stored procedure argument name"):
+            generate_call_python_sp_sql(fake_session, "my_sp", named_args={bad: 1})
+
+
 @pytest.mark.parametrize(
     "timezone, expected",
     [
