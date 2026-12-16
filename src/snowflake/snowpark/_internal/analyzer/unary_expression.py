@@ -71,6 +71,16 @@ class UnaryMinus(UnaryExpression):
     operator_first = True
 
 
+class Prior(UnaryExpression):
+    sql_operator = "PRIOR"
+    operator_first = True
+
+
+class ConnectByRoot(UnaryExpression):
+    sql_operator = "CONNECT_BY_ROOT"
+    operator_first = True
+
+
 class IsNull(UnaryExpression):
     sql_operator = "IS NULL"
     operator_first = False

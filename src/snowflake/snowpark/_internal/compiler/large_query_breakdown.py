@@ -37,6 +37,7 @@ from snowflake.snowpark._internal.analyzer.snowflake_plan_node import (
 from snowflake.snowpark._internal.analyzer.unary_plan_node import (
     Aggregate,
     CreateDynamicTableCommand,
+    ConnectBy,
     CreateViewCommand,
     Distinct,
     Pivot,
@@ -514,9 +515,10 @@ class LargeQueryBreakdown:
 
         If the node contains a SnowflakePlan, we check its source plan recursively.
         """
-        # Pivot/Unpivot, Sort, and GroupBy+Aggregate are pipeline breakers.
+        # Pivot/Unpivot, ConnectBy, Sort, and GroupBy+Aggregate are pipeline breakers.
         if isinstance(
-            node, (Pivot, Unpivot, Sort, Aggregate, WithQueryBlock, Distinct)
+            node,
+            (Pivot, Unpivot, ConnectBy, Sort, Aggregate, WithQueryBlock, Distinct),
         ):
             return True
 

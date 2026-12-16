@@ -30,6 +30,7 @@ DataFrame
     DataFrame.collect_nowait
     DataFrame.copy_into_table
     DataFrame.corr
+    DataFrame.connect_by
     DataFrame.count
     DataFrame.cov
     DataFrame.create_or_replace_dynamic_table

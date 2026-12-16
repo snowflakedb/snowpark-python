@@ -185,8 +185,13 @@ from snowflake.snowpark._internal.analyzer.expression import (
     MultipleExpression,
     Star,
     NamedFunctionExpression,
+    UnresolvedAttribute,
 )
-from snowflake.snowpark._internal.analyzer.unary_expression import Alias
+from snowflake.snowpark._internal.analyzer.unary_expression import (
+    Alias,
+    ConnectByRoot,
+    Prior,
+)
 from snowflake.snowpark._internal.analyzer.window_expression import (
     FirstValue,
     Lag,
@@ -15296,3 +15301,105 @@ def ai_redact(
         )
 
     return _call_function(sql_func_name, *call_args, _ast=ast, _emit_ast=_emit_ast)
+
+
+@publicapi
+def prior(e: ColumnOrName) -> Column:
+    """Refers to the value of a column in the parent row in the ``condition`` of
+    :meth:`DataFrame.connect_by`.
+
+    Example::
+
+        >>> df = session.create_dataframe([[1, None], [2, 1], [3, 2]], schema=["id", "parent_id"])
+        >>> df.connect_by(
+        ...     prior(col("id")) == col("parent_id"),
+        ...     start_with=col("id") == 1,
+        ... ).sort("id").show()
+        ----------------------
+        |"ID"  |"PARENT_ID"  |
+        ----------------------
+        |1     |NULL         |
+        |2     |1            |
+        |3     |2            |
+        ----------------------
+        <BLANKLINE>
+    """
+    c = _to_col_if_str(e, "prior")
+    return Column(Prior(c._expression), _emit_ast=False)
+
+
+@publicapi
+def connect_by_root(e: ColumnOrName) -> Column:
+    """Returns the value of a column in the root row of the hierarchy, for the rows
+    returned by :meth:`DataFrame.connect_by`.
+
+    Example::
+
+        >>> df = session.create_dataframe([[1, None], [2, 1], [3, 2]], schema=["id", "parent_id"])
+        >>> df.connect_by(
+        ...     prior(col("id")) == col("parent_id"),
+        ...     start_with=col("id") == 1,
+        ...     extra_columns={"root_id": connect_by_root(col("id"))},
+        ... ).sort("id").show()
+        ----------------------------------
+        |"ID"  |"PARENT_ID"  |"ROOT_ID"  |
+        ----------------------------------
+        |1     |NULL         |1          |
+        |2     |1            |1          |
+        |3     |2            |1          |
+        ----------------------------------
+        <BLANKLINE>
+    """
+    c = _to_col_if_str(e, "connect_by_root")
+    return Column(ConnectByRoot(c._expression), _emit_ast=False)
+
+
+@publicapi
+def level() -> Column:
+    """Returns the depth of the row in the hierarchy (1 for a root row), for the rows
+    returned by :meth:`DataFrame.connect_by`.
+
+    Example::
+
+        >>> df = session.create_dataframe([[1, None], [2, 1], [3, 2]], schema=["id", "parent_id"])
+        >>> df.connect_by(
+        ...     prior(col("id")) == col("parent_id"),
+        ...     start_with=col("id") == 1,
+        ...     extra_columns={"lvl": level()},
+        ... ).sort("id").show()
+        ------------------------------
+        |"ID"  |"PARENT_ID"  |"LVL"  |
+        ------------------------------
+        |1     |NULL         |1      |
+        |2     |1            |2      |
+        |3     |2            |3      |
+        ------------------------------
+        <BLANKLINE>
+    """
+    return Column(UnresolvedAttribute("LEVEL", is_sql_text=True), _emit_ast=False)
+
+
+@publicapi
+def sys_connect_by_path(e: ColumnOrName, separator: str) -> Column:
+    """Returns the path of values of a column from the root row to the current row, each
+    value preceded by ``separator``, for the rows returned by :meth:`DataFrame.connect_by`.
+
+    Example::
+
+        >>> df = session.create_dataframe([[1, None], [2, 1], [3, 2]], schema=["id", "parent_id"])
+        >>> df.connect_by(
+        ...     prior(col("id")) == col("parent_id"),
+        ...     start_with=col("id") == 1,
+        ...     extra_columns={"path": sys_connect_by_path(col("id"), "/")},
+        ... ).sort("id").show()
+        -------------------------------
+        |"ID"  |"PARENT_ID"  |"PATH"  |
+        -------------------------------
+        |1     |NULL         |/1      |
+        |2     |1            |/1/2    |
+        |3     |2            |/1/2/3  |
+        -------------------------------
+        <BLANKLINE>
+    """
+    c = _to_col_if_str(e, "sys_connect_by_path")
+    return builtin("SYS_CONNECT_BY_PATH", _emit_ast=False)(c, lit(separator))

@@ -2,7 +2,7 @@
 # Copyright (c) 2012-2025 Snowflake Computing Inc. All rights reserved.
 #
 
-from typing import Any, Dict, Iterable, List, Optional, Union
+from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
 from snowflake.snowpark._internal.analyzer.expression import (
     Expression,
@@ -229,6 +229,35 @@ class Unpivot(UnaryNode):
         return sum_node_complexities(
             {PlanNodeCategory.UNPIVOT: 1, PlanNodeCategory.COLUMN: 3},
             *(expr.cumulative_node_complexity for expr in self.column_list),
+        )
+
+
+class ConnectBy(UnaryNode):
+    def __init__(
+        self,
+        start_with: Optional[Expression],
+        condition: Expression,
+        extra_columns: List[Tuple[str, Expression]],
+        child: LogicalPlan,
+    ) -> None:
+        super().__init__(child)
+        self.start_with = start_with
+        self.condition = condition
+        # (quoted alias, expression), selected in addition to all the columns of the child
+        self.extra_columns = extra_columns
+
+    @property
+    def individual_node_complexity(self) -> Dict[PlanNodeCategory, int]:
+        # SELECT *, <extra columns> FROM (child) START WITH .. CONNECT BY ..
+        return sum_node_complexities(
+            {PlanNodeCategory.COLUMN: 1},
+            *(e.cumulative_node_complexity for _, e in self.extra_columns),
+            self.condition.cumulative_node_complexity,
+            *(
+                [self.start_with.cumulative_node_complexity]
+                if self.start_with is not None
+                else []
+            ),
         )
 
 

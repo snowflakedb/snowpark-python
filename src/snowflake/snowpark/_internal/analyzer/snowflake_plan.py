@@ -74,6 +74,7 @@ from snowflake.snowpark._internal.analyzer.analyzer_utils import (
     insert_into_statement,
     join_statement,
     join_table_function_statement,
+    connect_by_statement,
     lateral_statement,
     limit_statement,
     merge_statement,
@@ -1673,6 +1674,30 @@ class SnowflakePlanBuilder:
                 default_on_null,
                 x,
                 should_alias_column_with_agg,
+                child_uuid=(
+                    child.uuid
+                    if context._enable_trace_sql_errors_to_dataframe
+                    else None
+                ),
+            ),
+            child,
+            source_plan,
+        )
+
+    def connect_by(
+        self,
+        start_with: Optional[str],
+        condition: str,
+        extra_columns: List[str],
+        child: SnowflakePlan,
+        source_plan: Optional[LogicalPlan],
+    ) -> SnowflakePlan:
+        return self.build(
+            lambda x: connect_by_statement(
+                start_with,
+                condition,
+                extra_columns,
+                x,
                 child_uuid=(
                     child.uuid
                     if context._enable_trace_sql_errors_to_dataframe
