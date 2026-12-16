@@ -3361,6 +3361,74 @@ class DataFrame:
                 Limit(Literal(n), Literal(offset), self._plan), _ast_stmt=stmt
             )
 
+    @df_api_usage
+    @publicapi
+    def for_update(
+        self,
+        nowait: bool = False,
+        wait: Optional[int] = None,
+        _emit_ast: bool = True,
+    ) -> "DataFrame":
+        """Returns a new DataFrame whose query ends with a ``FOR UPDATE`` clause, which locks the
+        selected rows of a hybrid table until the end of the transaction. See
+        `FOR UPDATE <https://docs.snowflake.com/en/sql-reference/constructs/for-update>`_.
+
+        The query must run inside an explicit transaction (see :meth:`Session.begin_transaction`),
+        because ``FOR UPDATE`` is not allowed with AUTOCOMMIT. Since DataFrames are lazily
+        evaluated, the rows are locked when an action such as :meth:`collect` runs, not when this
+        method is called.
+
+        ``FOR UPDATE`` must be the last clause, so the returned DataFrame can only be
+        evaluated with actions such as :meth:`collect`, :meth:`to_pandas` or
+        :meth:`to_local_iterator`. Transformations and actions that wrap or extend the query
+        (for example :meth:`filter`, :meth:`join`, :meth:`show`, :meth:`first`, :meth:`count`
+        and :meth:`cache_result`) raise a
+        :class:`~snowflake.snowpark.exceptions.SnowparkDataframeException`. It is only supported on a DataFrame that selects from a single table
+        with optional filters, projections, sorting and limits; the same exception is raised for joins,
+        set operations, subqueries, DISTINCT, aggregation or window functions. Snowflake
+        supports ``FOR UPDATE`` on hybrid tables only; this is checked by Snowflake when
+        the query runs. The SQL simplifier must be enabled. AST generation is not supported.
+
+        Args:
+            nowait: If True, return an error immediately if a row is locked by another
+                transaction (``FOR UPDATE NOWAIT``).
+            wait: The maximum number of seconds to wait for a locked row
+                (``FOR UPDATE WAIT <seconds>``). By default, Snowflake uses the
+                ``LOCK_TIMEOUT`` parameter. Cannot be combined with ``nowait``.
+
+        Example::
+
+            >>> session.begin_transaction()  # doctest: +SKIP
+            >>> df = session.table("my_hybrid_table").filter(col("id") == 1)  # doctest: +SKIP
+            >>> rows = df.for_update(nowait=True).collect()  # doctest: +SKIP
+            >>> session.commit()  # doctest: +SKIP
+        """
+        if nowait and wait is not None:
+            raise ValueError("nowait and wait cannot be used together in for_update().")
+        if wait is not None and (
+            isinstance(wait, bool) or not isinstance(wait, int) or wait < 0
+        ):
+            raise ValueError(
+                "wait in for_update() must be a non-negative number of seconds."
+            )
+        if _emit_ast:
+            raise NotImplementedError(
+                "for_update() does not support AST generation yet."
+            )
+        if not self._select_statement:
+            raise SnowparkDataframeException(
+                "for_update() requires the SQL simplifier to be enabled and is only supported "
+                "on a DataFrame that selects from a single table."
+            )
+        clause = (
+            "FOR UPDATE NOWAIT"
+            if nowait
+            else "FOR UPDATE"
+            if wait is None
+            else f"FOR UPDATE WAIT {wait}"
+        )
+        return self._with_plan(self._select_statement.for_update(clause))
+
     @traces_inputs("other")
     @df_api_usage
     @publicapi
