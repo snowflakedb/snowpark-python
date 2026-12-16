@@ -21,6 +21,22 @@ pytestmark = [
     ),
 ]
 
+skip_if_ast = pytest.mark.skipif(
+    "config.getoption('enable_ast', default=False)",
+    reason="for_update() doesn't support AST yet",
+)
+
+
+def test_for_update_ast_not_supported(session):
+    # not skipped under --enable_ast
+    original = session.ast_enabled
+    try:
+        session.ast_enabled = True
+        with pytest.raises(NotImplementedError, match="AST"):
+            session.create_dataframe([1]).for_update()
+    finally:
+        session.ast_enabled = original
+
 
 @pytest.fixture(scope="module")
 def hybrid_table(session):
@@ -43,6 +59,7 @@ def transaction(session):
     session.rollback()
 
 
+@skip_if_ast
 def test_for_update_collect(session, hybrid_table, transaction):
     df = session.table(hybrid_table).filter(col("id") <= 2).sort("id")
     for kwargs in ({}, {"nowait": True}, {"wait": 2}):
@@ -56,11 +73,13 @@ def test_for_update_collect(session, hybrid_table, transaction):
     assert df.limit(1).for_update().to_pandas().shape == (1, 2)
 
 
+@skip_if_ast
 def test_for_update_requires_transaction(session, hybrid_table):
     with pytest.raises(SnowparkSQLException, match="implicit transaction"):
         session.table(hybrid_table).for_update().collect()
 
 
+@skip_if_ast
 def test_for_update_lock_contention(session, db_parameters, hybrid_table):
     locked = session.table(hybrid_table).filter(col("id") == 1)
     other = Session.builder.configs(db_parameters).create()
@@ -86,6 +105,7 @@ def test_for_update_lock_contention(session, db_parameters, hybrid_table):
         other.close()
 
 
+@skip_if_ast
 def test_for_update_unsupported_plans(session, hybrid_table):
     t = session.table(hybrid_table)
     with pytest.raises(SnowparkDataframeException):
