@@ -534,3 +534,26 @@ def test_to_file_try_to_file_fl_filter_pages_sql_generation():
         fl_filter_pages(1, "p")
     with pytest.raises(TypeError):
         fl_filter_pages("f", 1)
+
+
+def test_encryption_functions_sql_generation():
+    from snowflake.snowpark.functions import (
+        decrypt,
+        decrypt_raw,
+        encrypt,
+        encrypt_raw,
+        try_decrypt,
+        try_decrypt_raw,
+    )
+
+    for fn in (encrypt, decrypt, try_decrypt):
+        assert len(fn("a", "pw")._expression.children) == 2
+        assert len(fn("a", "pw", "aad")._expression.children) == 3
+        # a skipped optional argument is passed as NULL
+        assert len(fn("a", "pw", None, "AES-GCM")._expression.children) == 4
+        assert len(fn("a", "pw", encryption_method="AES-GCM")._expression.children) == 4
+    assert len(encrypt_raw("a", b"k")._expression.children) == 2
+    assert len(encrypt_raw("a", b"k", b"iv", None, "AES-GCM")._expression.children) == 5
+    for fn in (decrypt_raw, try_decrypt_raw):
+        assert len(fn("a", b"k", b"iv")._expression.children) == 3
+        assert len(fn("a", b"k", b"iv", aead_tag=b"t")._expression.children) == 6

@@ -2624,6 +2624,290 @@ def sha2(e: ColumnOrName, num_bits: int, _emit_ast: bool = True) -> Column:
     return _call_function("sha2", c, num_bits, _emit_ast=_emit_ast)
 
 
+def _encryption_function(
+    name: str,
+    value: ColumnOrName,
+    secret_args: List[Optional[ColumnOrLiteral]],
+    method: Optional[str],
+    _emit_ast: bool,
+    aead_tag: Optional[ColumnOrLiteral] = None,
+) -> Column:
+    # Optional arguments are positional in SQL, so a NULL placeholder is needed for a skipped one;
+    # trailing unset arguments are dropped.
+    args = [*secret_args, method, aead_tag]
+    while args and args[-1] is None:
+        args.pop()
+    cols = [_to_col_if_str(value, name)]
+    cols.extend(
+        lit(None, _emit_ast=False) if a is None else _to_col_if_lit(a, name)
+        for a in args
+    )
+    return _call_function(name, *cols, _emit_ast=_emit_ast)
+
+
+@publicapi
+def encrypt(
+    value: ColumnOrName,
+    passphrase: ColumnOrLiteral,
+    additional_authenticated_data: Optional[ColumnOrLiteral] = None,
+    encryption_method: Optional[str] = None,
+    _emit_ast: bool = True,
+) -> Column:
+    """
+    Encrypts a string or binary value with a passphrase, using AES encryption. Returns a BINARY value.
+    Use :func:`decrypt` (or :func:`try_decrypt`) with the same arguments to get the original value back.
+
+    .. warning::
+        Passphrases (and additional authenticated data) passed as Python literals become part of the generated SQL text. They are visible in
+        query history, in Snowpark debug logs and, when AST is enabled, in the AST sent with the request.
+        Do not hard-code real secrets: pass a :class:`Column` that refers to a secret held in a table or
+        a view the caller can read, and restrict access to the query history accordingly.
+
+    Args:
+        value: The value (a column or column name) to encrypt.
+        passphrase: The passphrase used to derive the encryption key. A ``str`` is treated as a literal value,
+            not a column name; pass a :class:`Column` to refer to a column.
+        additional_authenticated_data: Optional additional authenticated data (AAD), authenticated but not
+            encrypted. The same AAD must be given to decrypt. A ``str`` is treated as a literal value.
+        encryption_method: Optional encryption method, e.g. ``'AES-GCM'`` (the default) or ``'AES-CBC'``,
+            optionally followed by ``/pad:<padding>``. See the Snowflake documentation of ENCRYPT.
+
+    Example::
+
+        >>> df = session.create_dataframe([["secret"]], schema=["a"])
+        >>> df.select(to_varchar(decrypt(encrypt("a", "pw"), "pw"), "utf-8").alias("r")).collect()
+        [Row(R='secret')]
+        >>> df.select(to_varchar(decrypt(encrypt("a", "pw", "aad", "AES-GCM"), "pw", "aad", "AES-GCM"), "utf-8").alias("r")).collect()
+        [Row(R='secret')]
+    """
+    return _encryption_function(
+        "encrypt",
+        value,
+        [passphrase, additional_authenticated_data],
+        encryption_method,
+        _emit_ast,
+    )
+
+
+@publicapi
+def decrypt(
+    value: ColumnOrName,
+    passphrase: ColumnOrLiteral,
+    additional_authenticated_data: Optional[ColumnOrLiteral] = None,
+    encryption_method: Optional[str] = None,
+    _emit_ast: bool = True,
+) -> Column:
+    """
+    Decrypts a BINARY value produced by :func:`encrypt` using the same passphrase. Returns a BINARY value
+    (use :func:`to_varchar` with ``'utf-8'`` to get a string). Raises an error if the passphrase,
+    the additional authenticated data or the method does not match; use :func:`try_decrypt` to get NULL instead.
+
+    .. warning::
+        Passphrases (and additional authenticated data) passed as Python literals become part of the generated SQL text. They are visible in
+        query history, in Snowpark debug logs and, when AST is enabled, in the AST sent with the request.
+        Do not hard-code real secrets: pass a :class:`Column` that refers to a secret held in a table or
+        a view the caller can read, and restrict access to the query history accordingly.
+
+    Args:
+        value: The encrypted value (a column or column name).
+        passphrase: The passphrase used to encrypt. A ``str`` is treated as a literal value, not a column name;
+            pass a :class:`Column` to refer to a column.
+        additional_authenticated_data: The additional authenticated data given to :func:`encrypt`, if any.
+            A ``str`` is treated as a literal value.
+        encryption_method: The encryption method given to :func:`encrypt`, if any.
+
+    Example::
+
+        >>> df = session.create_dataframe([["secret"]], schema=["a"]).select(encrypt("a", "pw").alias("e"))
+        >>> df.select(to_varchar(decrypt("e", "pw"), "utf-8").alias("r")).collect()
+        [Row(R='secret')]
+    """
+    return _encryption_function(
+        "decrypt",
+        value,
+        [passphrase, additional_authenticated_data],
+        encryption_method,
+        _emit_ast,
+    )
+
+
+@publicapi
+def try_decrypt(
+    value: ColumnOrName,
+    passphrase: ColumnOrLiteral,
+    additional_authenticated_data: Optional[ColumnOrLiteral] = None,
+    encryption_method: Optional[str] = None,
+    _emit_ast: bool = True,
+) -> Column:
+    """
+    Like :func:`decrypt`, but returns NULL instead of raising an error when decryption fails
+    (for example, with a wrong passphrase).
+
+    .. warning::
+        Passphrases (and additional authenticated data) passed as Python literals become part of the generated SQL text. They are visible in
+        query history, in Snowpark debug logs and, when AST is enabled, in the AST sent with the request.
+        Do not hard-code real secrets: pass a :class:`Column` that refers to a secret held in a table or
+        a view the caller can read, and restrict access to the query history accordingly.
+
+    Args:
+        value: The encrypted value (a column or column name).
+        passphrase: The passphrase used to encrypt. A ``str`` is treated as a literal value, not a column name;
+            pass a :class:`Column` to refer to a column.
+        additional_authenticated_data: The additional authenticated data given to :func:`encrypt`, if any.
+            A ``str`` is treated as a literal value.
+        encryption_method: The encryption method given to :func:`encrypt`, if any.
+
+    Example::
+
+        >>> df = session.create_dataframe([["secret"]], schema=["a"]).select(encrypt("a", "pw").alias("e"))
+        >>> df.select(try_decrypt("e", "wrong").alias("bad"), to_varchar(try_decrypt("e", "pw"), "utf-8").alias("ok")).collect()
+        [Row(BAD=None, OK='secret')]
+    """
+    return _encryption_function(
+        "try_decrypt",
+        value,
+        [passphrase, additional_authenticated_data],
+        encryption_method,
+        _emit_ast,
+    )
+
+
+@publicapi
+def encrypt_raw(
+    value: ColumnOrName,
+    key: ColumnOrLiteral,
+    iv: Optional[ColumnOrLiteral] = None,
+    additional_authenticated_data: Optional[ColumnOrLiteral] = None,
+    encryption_method: Optional[str] = None,
+    _emit_ast: bool = True,
+) -> Column:
+    """
+    Encrypts a BINARY value with a raw key (and optional initialization vector), using AES encryption.
+    Returns an OBJECT with the fields ``ciphertext``, ``iv`` and ``tag`` (hex strings). Use :func:`decrypt_raw`
+    with the same key, the returned ``iv`` and the same AAD and method to get the original value back.
+
+    .. warning::
+        Keys and initialization vectors passed as Python literals become part of the generated SQL text. They are visible in
+        query history, in Snowpark debug logs and, when AST is enabled, in the AST sent with the request.
+        Do not hard-code real secrets: pass a :class:`Column` that refers to a secret held in a table or
+        a view the caller can read, and restrict access to the query history accordingly.
+
+    Args:
+        value: The BINARY value (a column or column name) to encrypt.
+        key: The BINARY key (16, 24 or 32 bytes). ``bytes`` and ``bytearray`` are treated as literal values, as is a ``str``;
+            pass a :class:`Column` to refer to a column.
+        iv: Optional BINARY initialization vector. If omitted (or NULL), a random one is generated and returned in the result.
+        additional_authenticated_data: Optional BINARY additional authenticated data (AAD).
+        encryption_method: Optional encryption method, e.g. ``'AES-GCM'`` (the default) or ``'AES-CBC'``.
+
+    Example::
+
+        >>> df = session.create_dataframe([[b"secret"]], schema=["a"])
+        >>> key = bytes(16)
+        >>> df.select(parse_json(encrypt_raw("a", key, bytes(12)))["ciphertext"].cast("string").alias("c")).collect()
+        [Row(C='70EDB9BC05C2')]
+    """
+    return _encryption_function(
+        "encrypt_raw",
+        value,
+        [key, iv, additional_authenticated_data],
+        encryption_method,
+        _emit_ast,
+    )
+
+
+@publicapi
+def decrypt_raw(
+    value: ColumnOrName,
+    key: ColumnOrLiteral,
+    iv: ColumnOrLiteral,
+    additional_authenticated_data: Optional[ColumnOrLiteral] = None,
+    encryption_method: Optional[str] = None,
+    aead_tag: Optional[ColumnOrLiteral] = None,
+    _emit_ast: bool = True,
+) -> Column:
+    """
+    Decrypts a BINARY value produced by :func:`encrypt_raw` using the same key and initialization vector.
+    Returns a BINARY value. Raises an error on failure; use :func:`try_decrypt_raw` to get NULL instead.
+
+    .. warning::
+        Keys and initialization vectors passed as Python literals become part of the generated SQL text. They are visible in
+        query history, in Snowpark debug logs and, when AST is enabled, in the AST sent with the request.
+        Do not hard-code real secrets: pass a :class:`Column` that refers to a secret held in a table or
+        a view the caller can read, and restrict access to the query history accordingly.
+
+    Args:
+        value: The encrypted BINARY value (the ``ciphertext`` field of the :func:`encrypt_raw` result).
+        key: The BINARY key used to encrypt.
+        iv: The BINARY initialization vector used to encrypt (the ``iv`` field of the :func:`encrypt_raw` result).
+        additional_authenticated_data: The BINARY AAD given to :func:`encrypt_raw`, if any.
+        encryption_method: The encryption method given to :func:`encrypt_raw`, if any.
+        aead_tag: The BINARY authentication tag (the ``tag`` field of the :func:`encrypt_raw` result).
+            Required for the authenticated (AEAD) methods such as ``'AES-GCM'``, the default.
+
+    Example::
+
+        >>> key, iv = bytes(16), bytes(12)
+        >>> df = session.create_dataframe([[b"secret"]], schema=["a"])
+        >>> e = parse_json(encrypt_raw("a", key, iv))
+        >>> df = df.select(to_binary(e["ciphertext"].cast("string"), "HEX").alias("c"), to_binary(e["tag"].cast("string"), "HEX").alias("t"))
+        >>> df.select(to_varchar(decrypt_raw("c", key, iv, None, None, col("t")), "utf-8").alias("r")).collect()
+        [Row(R='secret')]
+    """
+    return _encryption_function(
+        "decrypt_raw",
+        value,
+        [key, iv, additional_authenticated_data],
+        encryption_method,
+        _emit_ast,
+        aead_tag,
+    )
+
+
+@publicapi
+def try_decrypt_raw(
+    value: ColumnOrName,
+    key: ColumnOrLiteral,
+    iv: ColumnOrLiteral,
+    additional_authenticated_data: Optional[ColumnOrLiteral] = None,
+    encryption_method: Optional[str] = None,
+    aead_tag: Optional[ColumnOrLiteral] = None,
+    _emit_ast: bool = True,
+) -> Column:
+    """
+    Like :func:`decrypt_raw`, but returns NULL instead of raising an error when decryption fails.
+
+    .. warning::
+        Keys and initialization vectors passed as Python literals become part of the generated SQL text. They are visible in
+        query history, in Snowpark debug logs and, when AST is enabled, in the AST sent with the request.
+        Do not hard-code real secrets: pass a :class:`Column` that refers to a secret held in a table or
+        a view the caller can read, and restrict access to the query history accordingly.
+
+    Args:
+        value: The encrypted BINARY value.
+        key: The BINARY key used to encrypt.
+        iv: The BINARY initialization vector used to encrypt.
+        additional_authenticated_data: The BINARY AAD given to :func:`encrypt_raw`, if any.
+        encryption_method: The encryption method given to :func:`encrypt_raw`, if any.
+        aead_tag: The BINARY authentication tag (the ``tag`` field of the :func:`encrypt_raw` result).
+            Required for the authenticated (AEAD) methods such as ``'AES-GCM'``, the default.
+
+    Example::
+
+        >>> df = session.create_dataframe([[b"not encrypted"]], schema=["a"])
+        >>> df.select(try_decrypt_raw("a", bytes(16), bytes(12), aead_tag=bytes(16)).alias("r")).collect()
+        [Row(R=None)]
+    """
+    return _encryption_function(
+        "try_decrypt_raw",
+        value,
+        [key, iv, additional_authenticated_data],
+        encryption_method,
+        _emit_ast,
+        aead_tag,
+    )
+
+
 @publicapi
 def hash(*cols: ColumnOrName, _emit_ast: bool = True) -> Column:
     """
