@@ -36,10 +36,16 @@ V_MEASURES = {
     "end_p": last(symbol("UP")["price"]),
 }
 
-pytestmark = pytest.mark.skipif(
-    "config.getoption('local_testing_mode', default=False)",
-    reason="MATCH_RECOGNIZE is not supported in Local Testing",
-)
+pytestmark = [
+    pytest.mark.skipif(
+        "config.getoption('local_testing_mode', default=False)",
+        reason="MATCH_RECOGNIZE is not supported in Local Testing",
+    ),
+    pytest.mark.skipif(
+        "config.getoption('enable_ast', default=False)",
+        reason="DataFrame.match_recognize doesn't support AST yet",
+    ),
+]
 
 
 @pytest.fixture(scope="module")
