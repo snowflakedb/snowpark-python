@@ -1527,3 +1527,106 @@ def test_copy_into_table_include_metadata_csv(session, tmp_stage_name1):
             assert row["ROW_NUM_COL"] == i + 1
     finally:
         Utils.drop_table(session, table_name)
+
+
+def test_copy_into_table_merges_reader_and_kwarg_options(session, tmp_stage_name1):
+    test_file_on_stage = f"@{tmp_stage_name1}/{test_file_csv}"
+    table_name = Utils.random_name_for_temp_object(TempObjectType.TABLE)
+    Utils.create_table(session, table_name, "a int, b int, c double")
+    try:
+        # reader copy option ON_ERROR must survive a copy option kwarg; with it,
+        # the rows with a non-numeric "b" are skipped instead of failing the load.
+        # reader format option SKIP_HEADER must survive format_type_options.
+        df = (
+            session.read.schema(user_schema)
+            .option("on_error", "CONTINUE")
+            .option("SKIP_HEADER", 1)
+            .csv(test_file_on_stage)
+        )
+        df.copy_into_table(
+            table_name, format_type_options={"TRIM_SPACE": True}, FORCE=True
+        )
+        assert session.table(table_name).count() == 0
+
+        # SKIP_HEADER from the reader is kept next to the format_type_options kwarg
+        Utils.drop_table(session, table_name)
+        Utils.create_table(session, table_name, "a int, b string, c double")
+        df.copy_into_table(
+            table_name, format_type_options={"TRIM_SPACE": True}, FORCE=True
+        )
+        assert session.table(table_name).count() == 1
+    finally:
+        Utils.drop_table(session, table_name)
+
+
+def test_copy_into_table_kwargs_override_reader_options_case_insensitive(
+    session, tmp_stage_name1
+):
+    test_file_on_stage = f"@{tmp_stage_name1}/{test_file_csv}"
+    table_name = Utils.random_name_for_temp_object(TempObjectType.TABLE)
+    try:
+        df = (
+            session.read.schema(user_schema)
+            .option("SKIP_HEADER", 1)
+            .csv(test_file_on_stage)
+        )
+        df.copy_into_table(
+            table_name, format_type_options={"skip_header": 0}, force=True
+        )
+        assert session.table(table_name).count() == 2
+    finally:
+        Utils.drop_table(session, table_name)
+
+
+@pytest.mark.parametrize(
+    "option", ["LOAD_MODE", "INFER_NESTED_TYPES", "CLUSTER_AT_INGEST_TIME"]
+)
+def test_copy_into_table_reader_copy_options_not_in_file_format(
+    session, tmp_stage_name1, option
+):
+    from snowflake.snowpark._internal.utils import get_copy_into_table_options
+
+    format_options, copy_options = get_copy_into_table_options({option: "X"})
+    assert copy_options == {option: "X"}
+    assert format_options == {}
+
+
+def test_copy_into_table_reader_load_mode(session, tmp_stage_name1):
+    test_file_on_stage = f"@{tmp_stage_name1}/{test_file_csv}"
+    table_name = Utils.random_name_for_temp_object(TempObjectType.TABLE)
+    Utils.create_table(session, table_name, "a int, b string, c double")
+    try:
+        df = (
+            session.read.schema(user_schema)
+            .option("LOAD_MODE", "FULL_INGEST")
+            .csv(test_file_on_stage)
+        )
+        df.copy_into_table(table_name, force=True)
+        assert session.table(table_name).count() == 2
+    finally:
+        Utils.drop_table(session, table_name)
+
+
+def test_copy_into_table_include_metadata_kwarg_case_insensitive(
+    session, tmp_stage_name1
+):
+    test_file_on_stage = f"@{tmp_stage_name1}/{test_file_csv}"
+    table_name = Utils.random_name_for_temp_object(TempObjectType.TABLE)
+    df = session.read.schema(user_schema).csv(test_file_on_stage)
+    with pytest.raises(
+        ValueError,
+        match="INCLUDE_METADATA can only be used with the MATCH_BY_COLUMN_NAME copy option.",
+    ):
+        df.copy_into_table(
+            table_name, include_metadata={"filename_col": "METADATA$FILENAME"}
+        )
+    with pytest.raises(
+        ValueError,
+        match="ERROR_ON_COLUMN_COUNT_MISMATCH must be False when INCLUDE_METADATA is used with CSV files",
+    ):
+        df.copy_into_table(
+            table_name,
+            format_type_options={"error_on_column_count_mismatch": True},
+            include_metadata={"filename_col": "METADATA$FILENAME"},
+            match_by_column_name="CASE_INSENSITIVE",
+        )
