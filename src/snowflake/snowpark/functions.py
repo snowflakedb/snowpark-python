@@ -11860,6 +11860,109 @@ def bitmap_construct_agg(
 
 
 @publicapi
+def bitmap_count(bitmap: ColumnOrName, _emit_ast: bool = True) -> Column:
+    """
+    Returns the number of distinct values whose bits are set in the input bitmap.
+    The bitmap is typically produced by :func:`bitmap_construct_agg`, :func:`bitmap_or_agg`,
+    :func:`bitmap_and_agg`, :func:`bitmap_and` or :func:`bitmap_or`.
+
+    Example::
+
+        >>> df = session.create_dataframe([1, 2, 3, 3], schema=["a"])
+        >>> df.select(bitmap_construct_agg(bitmap_bit_position(col("a"))).alias("bitmap")).select(bitmap_count("bitmap").alias("cnt")).collect()
+        [Row(CNT=3)]
+    """
+    c = _to_col_if_str(bitmap, "bitmap_count")
+    return _call_function("bitmap_count", c, _emit_ast=_emit_ast)
+
+
+@publicapi
+def bitmap_and(
+    bitmap1: ColumnOrName, bitmap2: ColumnOrName, _emit_ast: bool = True
+) -> Column:
+    """
+    Returns the bitwise AND of two bitmaps, i.e. a bitmap containing the values set in both inputs.
+
+    Example::
+
+        >>> df = session.create_dataframe([[1, 2], [2, 3]], schema=["a", "b"])
+        >>> df = df.select(bitmap_construct_agg(bitmap_bit_position(col("a"))).alias("b1"), bitmap_construct_agg(bitmap_bit_position(col("b"))).alias("b2"))
+        >>> df.select(bitmap_count(bitmap_and("b1", "b2")).alias("cnt")).collect()
+        [Row(CNT=1)]
+    """
+    c1 = _to_col_if_str(bitmap1, "bitmap_and")
+    c2 = _to_col_if_str(bitmap2, "bitmap_and")
+    return _call_function("bitmap_and", c1, c2, _emit_ast=_emit_ast)
+
+
+@publicapi
+def bitmap_or(
+    bitmap1: ColumnOrName, bitmap2: ColumnOrName, _emit_ast: bool = True
+) -> Column:
+    """
+    Returns the bitwise OR of two bitmaps, i.e. a bitmap containing the values set in either input.
+
+    Example::
+
+        >>> df = session.create_dataframe([[1, 2], [2, 3]], schema=["a", "b"])
+        >>> df = df.select(bitmap_construct_agg(bitmap_bit_position(col("a"))).alias("b1"), bitmap_construct_agg(bitmap_bit_position(col("b"))).alias("b2"))
+        >>> df.select(bitmap_count(bitmap_or("b1", "b2")).alias("cnt")).collect()
+        [Row(CNT=3)]
+    """
+    c1 = _to_col_if_str(bitmap1, "bitmap_or")
+    c2 = _to_col_if_str(bitmap2, "bitmap_or")
+    return _call_function("bitmap_or", c1, c2, _emit_ast=_emit_ast)
+
+
+@publicapi
+def bitmap_and_agg(bitmap: ColumnOrName, _emit_ast: bool = True) -> Column:
+    """
+    Aggregate function that returns the bitwise AND of the input bitmaps.
+
+    Example::
+
+        >>> df = session.create_dataframe([1, 2, 3], schema=["a"])
+        >>> df = df.group_by(bitmap_bucket_number(col("a")).alias("id")).agg(bitmap_construct_agg(bitmap_bit_position(col("a"))).alias("bitmap"))
+        >>> df.select(bitmap_count(bitmap_and_agg("bitmap")).alias("cnt")).collect()
+        [Row(CNT=3)]
+    """
+    c = _to_col_if_str(bitmap, "bitmap_and_agg")
+    return _call_function("bitmap_and_agg", c, _emit_ast=_emit_ast)
+
+
+@publicapi
+def bitmap_or_agg(bitmap: ColumnOrName, _emit_ast: bool = True) -> Column:
+    """
+    Aggregate function that returns the bitwise OR of the input bitmaps.
+    It is typically used to combine bitmaps of the same bucket in a distinct-count rollup.
+
+    Example::
+
+        >>> df = session.create_dataframe([1, 2, 3, 3], schema=["a"])
+        >>> df = df.group_by(bitmap_bucket_number(col("a")).alias("id")).agg(bitmap_construct_agg(bitmap_bit_position(col("a"))).alias("bitmap"))
+        >>> df.select(bitmap_count(bitmap_or_agg("bitmap")).alias("cnt")).collect()
+        [Row(CNT=3)]
+    """
+    c = _to_col_if_str(bitmap, "bitmap_or_agg")
+    return _call_function("bitmap_or_agg", c, _emit_ast=_emit_ast)
+
+
+@publicapi
+def bitmap_to_array(bitmap: ColumnOrName, _emit_ast: bool = True) -> Column:
+    """
+    Returns an array of the bit positions set in the input bitmap.
+
+    Example::
+
+        >>> df = session.create_dataframe([1, 2, 3], schema=["a"])
+        >>> df.select(bitmap_construct_agg(bitmap_bit_position(col("a"))).alias("bitmap")).select(bitmap_to_array("bitmap").alias("arr")).collect()
+        [Row(ARR='[\\n  1,\\n  2,\\n  3\\n]')]
+    """
+    c = _to_col_if_str(bitmap, "bitmap_to_array")
+    return _call_function("bitmap_to_array", c, _emit_ast=_emit_ast)
+
+
+@publicapi
 def cbrt(e: ColumnOrName, _emit_ast: bool = True) -> Column:
     """
     Returns the cube root of value in a column.
