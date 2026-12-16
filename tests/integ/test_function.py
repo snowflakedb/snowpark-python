@@ -179,6 +179,8 @@ from snowflake.snowpark.functions import (
     try_to_timestamp_ntz,
     try_to_timestamp_tz,
     uniform,
+    to_uuid,
+    try_to_uuid,
     upper,
     vector_avg,
     vector_cosine_distance,
@@ -3238,3 +3240,27 @@ def test_fl_filter_pages_columns(session, file_stage):
     f = fl_filter_pages(to_file(col("path")), col("pages"))
     result = df.select(ai_parse_document(f, mode="OCR").alias("r")).collect()
     assert json.loads(result[0][0])["metadata"]["processedPageCount"] == 1
+
+
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="UUID functions are not supported in local testing",
+)
+def test_to_uuid_try_to_uuid(session):
+    valid = "6b8e2c1a-1b2c-4d3e-9f10-abcdef012345"
+    df = session.create_dataframe(
+        [[valid], [valid.upper()], ["not a uuid"], [None]], schema=["s"]
+    )
+    # connector reports UUID values as str
+    Utils.check_answer(
+        df.select(try_to_uuid("s")),
+        [Row(valid), Row(valid), Row(None), Row(None)],
+    )
+    Utils.check_answer(
+        df.where(col("s") != "not a uuid").select(to_uuid(col("s"))),
+        [Row(valid), Row(valid)],
+    )
+    with pytest.raises(SnowparkSQLException):
+        df.select(to_uuid("s")).collect()
+    pdf = df.select(try_to_uuid("s").alias("u")).to_pandas()
+    assert list(pdf["U"].dropna()) == [valid, valid]
