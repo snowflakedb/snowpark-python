@@ -6876,6 +6876,168 @@ def json_extract_path_text(
 
 
 @publicapi
+def to_ipaddress(e: ColumnOrName, _emit_ast: bool = True) -> Column:
+    """
+    Converts a string holding an IPv4 or IPv6 address to an IPADDRESS value, in its canonical
+    (RFC 5952) text form. Returns NULL for NULL input and raises an error if the input is not a valid
+    IP address; use :func:`try_to_ipaddress` to get NULL instead.
+
+    Note:
+        The Snowflake Python connector reports IPADDRESS values as strings, so the result of this
+        function is a ``str`` in :meth:`DataFrame.collect` and an ``object`` column in ``to_pandas``.
+
+    Example::
+
+        >>> df = session.create_dataframe(["192.0.2.1", "2001:0db8:0000:0000:0000:0000:0000:0001"], schema=["a"])
+        >>> df.select(to_ipaddress("a").alias("ip")).collect()
+        [Row(IP='192.0.2.1'), Row(IP='2001:db8::1')]
+    """
+    ast = build_function_expr("to_ipaddress", [e]) if _emit_ast else None
+    c = _to_col_if_str(e, "to_ipaddress")
+    return _call_function("to_ipaddress", c, _ast=ast, _emit_ast=_emit_ast)
+
+
+@publicapi
+def try_to_ipaddress(e: ColumnOrName, _emit_ast: bool = True) -> Column:
+    """
+    A special version of :func:`to_ipaddress` that returns NULL instead of raising an error if the
+    input is not a valid IPv4 or IPv6 address.
+
+    Example::
+
+        >>> df = session.create_dataframe(["192.0.2.1", "not an ip"], schema=["a"])
+        >>> df.select(try_to_ipaddress("a").alias("ip")).collect()
+        [Row(IP='192.0.2.1'), Row(IP=None)]
+    """
+    ast = build_function_expr("try_to_ipaddress", [e]) if _emit_ast else None
+    c = _to_col_if_str(e, "try_to_ipaddress")
+    return _call_function("try_to_ipaddress", c, _ast=ast, _emit_ast=_emit_ast)
+
+
+@publicapi
+def ipaddress_trunc(
+    e: ColumnOrName, prefix_length: Union[ColumnOrName, int], _emit_ast: bool = True
+) -> Column:
+    """
+    Truncates an IPADDRESS value to the given prefix length, zeroing the remaining bits, and returns
+    the network address in the same address family. The prefix length must be 0 to 32 for IPv4 and
+    0 to 128 for IPv6; a value out of range raises an error. Returns NULL if either argument is NULL.
+
+    Args:
+        e: A column (or column name) of IPADDRESS values, for example the result of :func:`to_ipaddress`.
+        prefix_length: The number of leading bits to keep. An ``int`` is used as a literal; a :class:`Column`
+            or a ``str`` column name can be passed to use a different prefix length for each row.
+
+    Example::
+
+        >>> df = session.create_dataframe([["192.168.129.255", 17], ["2001:db8:abcd:1234::1", 49]], schema=["a", "n"])
+        >>> df.select(ipaddress_trunc(to_ipaddress("a"), "n").alias("network")).collect()
+        [Row(NETWORK='192.168.128.0'), Row(NETWORK='2001:db8:abcd::')]
+        >>> df.select(ipaddress_trunc(to_ipaddress("a"), 16).alias("network")).collect()
+        [Row(NETWORK='192.168.0.0'), Row(NETWORK='2001::')]
+    """
+    ast = (
+        build_function_expr("ipaddress_trunc", [e, prefix_length])
+        if _emit_ast
+        else None
+    )
+    c = _to_col_if_str(e, "ipaddress_trunc")
+    n = (
+        lit(prefix_length, _emit_ast=False)
+        if isinstance(prefix_length, int)
+        else _to_col_if_str(prefix_length, "ipaddress_trunc")
+    )
+    return _call_function("ipaddress_trunc", c, n, _ast=ast, _emit_ast=_emit_ast)
+
+
+@publicapi
+def parse_ip(
+    e: ColumnOrName,
+    type: str,
+    permissive: Optional[Union[int, bool]] = None,
+    _emit_ast: bool = True,
+) -> Column:
+    """
+    Parses a string holding an IPv4 or IPv6 address, optionally with a subnet mask (``a.b.c.d/n``), and
+    returns an OBJECT with the fields of the address (``family``, ``ip_type``, ``host``, ``ip_fields``, the
+    integer or hex form of the address and, when a subnet mask is given, the range start/end and the prefix length).
+
+    Args:
+        e: A column (or column name) holding the IP address string.
+        type: ``"INET"`` or ``"CIDR"`` (case-insensitive).
+        permissive: If ``False`` or ``0`` (the default), a parse error makes the function fail. If ``True`` or ``1``,
+            a parse error returns an object whose only field is ``error``, holding the error message.
+
+    Example::
+
+        >>> df = session.create_dataframe(["192.168.1.1/24", "bad"], schema=["a"])
+        >>> rows = df.select(parse_ip("a", "inet", 1).alias("p")).collect()
+        >>> import json
+        >>> json.loads(rows[0][0])["ipv4_range_start"]
+        3232235776
+        >>> "error" in json.loads(rows[1][0])
+        True
+    """
+    args = [e, type] if permissive is None else [e, type, permissive]
+    ast = build_function_expr("parse_ip", args) if _emit_ast else None
+    c = _to_col_if_str(e, "parse_ip")
+    cols = [c, _to_col_if_lit(type, "parse_ip")]
+    if permissive is not None:
+        cols.append(
+            lit(int(permissive), _emit_ast=False)
+            if isinstance(permissive, (bool, int))
+            else _to_col_if_lit(permissive, "parse_ip")
+        )
+    return _call_function("parse_ip", *cols, _ast=ast, _emit_ast=_emit_ast)
+
+
+@publicapi
+def search_ip(
+    search_data: Union[ColumnOrName, List[ColumnOrName], Tuple[ColumnOrName, ...]],
+    search_string: str,
+    _emit_ast: bool = True,
+) -> Column:
+    """
+    Returns TRUE if the IP address in ``search_string`` (an IPv4 or IPv6 address, or a CIDR range) is found in
+    any of the ``search_data`` columns (VARCHAR, VARIANT, ARRAY or OBJECT), FALSE otherwise, and NULL if either
+    argument is NULL. Raises an error if ``search_string`` is not a valid IP address.
+
+    Args:
+        search_data: A column name or :class:`Column`, or a list / tuple of them, to search.
+        search_string: The IP address or CIDR range to search for. It has to be a string literal.
+
+    Example::
+
+        >>> df = session.create_dataframe([["192.0.2.146", "x"], ["198.51.100.1", "y"]], schema=["src", "dst"])
+        >>> df.select(search_ip("src", "192.0.2.146").alias("a"), search_ip(["src", "dst"], "198.51.100.0/24").alias("b")).collect()
+        [Row(A=True, B=False), Row(A=False, B=True)]
+    """
+    ast = (
+        build_function_expr("search_ip", [search_data, search_string])
+        if _emit_ast
+        else None
+    )
+    if isinstance(search_data, (list, tuple)):
+        cols = [_to_col_if_str(c, "search_ip") for c in search_data]
+        data = (
+            cols[0]
+            if len(cols) == 1
+            else Column(
+                MultipleExpression([c._expression for c in cols]), _emit_ast=False
+            )
+        )
+    else:
+        data = _to_col_if_str(search_data, "search_ip")
+    return _call_function(
+        "search_ip",
+        data,
+        lit(search_string, _emit_ast=False),
+        _ast=ast,
+        _emit_ast=_emit_ast,
+    )
+
+
+@publicapi
 def parse_json(e: ColumnOrName, _emit_ast: bool = True) -> Column:
     """Parse the value of the specified column as a JSON string and returns the
     resulting JSON document.
