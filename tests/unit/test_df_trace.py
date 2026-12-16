@@ -9,7 +9,7 @@ import os
 import threading
 from types import SimpleNamespace
 from pathlib import Path
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from unittest import mock
 
 import pytest
@@ -35,7 +35,7 @@ from snowflake.snowpark._internal.df_trace import (
     traces_inputs,
 )
 
-from tests.integ.conftest import DF_TRACE_SETTINGS, trace_settings
+from tests.integ.df_trace_utils import DF_TRACE_SETTINGS, trace_settings
 
 SRC_DIR = Path(snowflake.snowpark.__file__).parent
 
@@ -688,8 +688,15 @@ def test_trace_settings_cover_optimizer_matrix_and_separate_sql_layout():
 @pytest.mark.parametrize("settings", DF_TRACE_SETTINGS)
 @pytest.mark.parametrize("incoming", [False, True])
 @pytest.mark.parametrize("body_raises", [False, True])
+@pytest.mark.parametrize("body_enables_ast", [False, True])
 def test_trace_settings_restore_incoming_state(
-    session, monkeypatch, settings, incoming, body_raises, flatten_ast_state
+    session,
+    monkeypatch,
+    settings,
+    incoming,
+    body_raises,
+    body_enables_ast,
+    flatten_ast_state,
 ):
     from snowflake.snowpark._internal.debug_utils import (
         SNOWPARK_PYTHON_DATAFRAME_TRANSFORM_TRACE_LENGTH,
@@ -724,12 +731,28 @@ def test_trace_settings_restore_incoming_state(
             assert (
                 os.environ[SNOWPARK_PYTHON_DATAFRAME_TRANSFORM_TRACE_LENGTH] == "1000"
             )
-            if body_raises:
-                with pytest.raises(RuntimeError, match="injected fixture failure"):
-                    fixture.throw(RuntimeError("injected fixture failure"))
-            else:
-                with pytest.raises(StopIteration):
-                    next(fixture)
+            with (
+                pytest.raises(RuntimeError, match="injected test body failure")
+                if body_raises
+                else nullcontext()
+            ):
+                try:
+                    if body_enables_ast:
+                        set_ast_state(AstFlagSource.TEST, True)
+                    if body_raises:
+                        raise RuntimeError("injected test body failure")
+                finally:
+                    # Pytest resumes yield fixtures with next(), even after a body failure.
+                    expected = (
+                        pytest.raises(
+                            AssertionError,
+                            match="the debug features must not turn the AST on",
+                        )
+                        if body_enables_ast
+                        else pytest.raises(StopIteration)
+                    )
+                    with expected:
+                        next(fixture)
         finally:
             fixture.close()
     assert session.sql_simplifier_enabled == incoming
