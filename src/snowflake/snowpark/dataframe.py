@@ -159,6 +159,7 @@ from snowflake.snowpark._internal.type_utils import (
 )
 from snowflake.snowpark._internal.udf_utils import add_package_to_existing_packages
 from snowflake.snowpark._internal.utils import (
+    EXTERNAL_LOCATION_PREFIXES,
     SKIP_LEVELS_THREE,
     SKIP_LEVELS_TWO,
     TempObjectType,
@@ -5029,6 +5030,9 @@ class DataFrame:
         format_type_options: Optional[Dict[str, Any]] = None,
         statement_params: Optional[Dict[str, str]] = None,
         iceberg_config: Optional[dict] = None,
+        storage_integration: Optional[str] = None,
+        credentials: Optional[Dict[str, str]] = None,
+        encryption: Optional[Dict[str, str]] = None,
         _emit_ast: bool = True,
         **copy_options: Any,
     ) -> List[Row]:
@@ -5106,12 +5110,26 @@ class DataFrame:
 
                 * iceberg_version: Overrides the version of iceberg to use. Defaults to 2 when unset.
 
+            storage_integration: The name of a storage integration used to access an external location
+                (``s3://``, ``gcs://`` or ``azure://``) passed to :meth:`DataFrameReader.csv` or the other
+                format methods (``csv``, ``json``, ``parquet``, ``xml``) of the reader. A schema must be set with :meth:`DataFrameReader.schema` for
+                such a location, and ``transformations`` aren't supported for it.
+            credentials: The cloud provider credentials used to access an external location, for example
+                ``{"AWS_KEY_ID": "...", "AWS_SECRET_KEY": "..."}``. Prefer ``storage_integration``: the
+                credentials are part of the SQL text sent to Snowflake.
+            encryption: The encryption settings used to decrypt files in an external location, for example
+                ``{"TYPE": "AWS_SSE_KMS", "KMS_KEY_ID": "..."}``.
             copy_options: The kwargs that is used to specify the ``copyOptions`` of the ``COPY INTO <table>`` command.
         """
 
         # AST.
         kwargs = {}
         stmt = None
+        if _emit_ast and (storage_integration or credentials or encryption):
+            # The AST has no fields for these, and credentials must not be recorded in it.
+            raise NotImplementedError(
+                "storage_integration, credentials and encryption of copy_into_table are not supported when AST is enabled."
+            )
         if _emit_ast:
             stmt = self._session._ast_batch.bind()
             expr = with_src_position(stmt.expr.dataframe_copy_into_table, stmt)
@@ -5209,6 +5227,24 @@ class DataFrame:
         transformations = transformations or self._reader._cur_options.get(
             "TRANSFORMATIONS"
         )
+        if (
+            self._reader._file_path.strip("\"'")
+            .lower()
+            .startswith(EXTERNAL_LOCATION_PREFIXES)
+            and transformations
+        ):
+            raise ValueError(
+                "transformations are not supported when copying from an external location. "
+                "Create a stage over the location and read from the stage instead."
+            )
+        elif (storage_integration or credentials or encryption) and not (
+            self._reader._file_path.strip("\"'")
+            .lower()
+            .startswith(EXTERNAL_LOCATION_PREFIXES)
+        ):
+            raise ValueError(
+                "storage_integration, credentials and encryption can only be used with an external location."
+            )
         # We only want to set this if the user does not have any target columns or transformations set
         # Otherwise we operate in the mode where we don't know the schema
         create_table_from_infer_schema = False
@@ -5277,6 +5313,9 @@ class DataFrame:
                 cur_options=self._reader._cur_options,
                 create_table_from_infer_schema=create_table_from_infer_schema,
                 iceberg_config=iceberg_config,
+                storage_integration=storage_integration,
+                credentials=credentials,
+                encryption=encryption,
             ),
             _ast_stmt=stmt,
             _emit_ast=_emit_ast,

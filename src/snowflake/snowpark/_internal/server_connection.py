@@ -54,6 +54,7 @@ from snowflake.snowpark._internal.telemetry import (
 )
 from snowflake.snowpark._internal.utils import (
     IS_V5_DRIVER,
+    mask_credentials_in_query,
     create_rlock,
     create_thread_local,
     escape_quotes,
@@ -551,13 +552,15 @@ class ServerConnection:
                 results_cursor = self.execute_and_notify_query_listener(
                     query, params=params, **kwargs
                 )
-                logger.debug(f"Execute query [queryID: {results_cursor.sfqid}] {query}")
+                logger.debug(
+                    f"Execute query [queryID: {results_cursor.sfqid}] {mask_credentials_in_query(query)}"
+                )
             else:
                 results_cursor = self.execute_async_and_notify_query_listener(
                     query, params=params, num_statements=num_statements, **kwargs
                 )
                 logger.debug(
-                    f"Execute async query [queryID: {results_cursor['queryId']}] {query}"
+                    f"Execute async query [queryID: {results_cursor['queryId']}] {mask_credentials_in_query(query)}"
                 )
         except Exception as ex:
             if log_on_exception:

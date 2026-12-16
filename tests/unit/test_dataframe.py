@@ -429,3 +429,68 @@ def test_table_source_plan(sql_simplifier_enabled):
         t._plan.source_plan,
         SelectStatement if sql_simplifier_enabled else SnowflakeTable,
     )
+
+
+def _external_fake_session():
+    fake_session = _create_fake_session()
+    fake_session._collect_snowflake_plan_telemetry_at_critical_path = False
+    fake_session._conn._telemetry_client = mock.MagicMock()
+    fake_session._telemetry_client = mock.MagicMock()
+    return fake_session
+
+
+def _copy_into_external(path, **copy_kwargs):
+    from snowflake.snowpark.types import StructField, StructType
+
+    schema = StructType([StructField("a", IntegerType())])
+    reader = DataFrameReader(_external_fake_session()).schema(schema)
+    df = reader.csv(path)
+    with mock.patch.object(
+        DataFrame,
+        "_internal_collect_with_tag_no_telemetry",
+        lambda self, **kwargs: self.queries["queries"],
+    ):
+        return df.copy_into_table("t", _emit_ast=False, **copy_kwargs)
+
+
+def test_copy_into_table_external_location():
+    queries = _copy_into_external(
+        "s3://bucket/dir/",
+        storage_integration="my_int",
+        credentials={"AWS_KEY_ID": "id", "AWS_SECRET_KEY": "secret"},
+        encryption={"TYPE": "AWS_SSE_KMS", "KMS_KEY_ID": "k"},
+    )
+    assert len(queries) == 1
+    sql = " ".join(queries[0].split())
+    assert "FROM 's3://bucket/dir/'" in sql
+    assert "STORAGE_INTEGRATION = my_int" in sql
+    assert "AWS_SECRET_KEY = 'secret'" in sql
+    assert "KMS_KEY_ID = 'k'" in sql
+
+
+def test_copy_into_table_external_location_requires_schema():
+    with pytest.raises(ValueError, match="requires a schema"):
+        DataFrameReader(_create_fake_session()).csv("gcs://bucket/dir/")
+
+
+def test_copy_into_table_external_location_rejects_transformations():
+    with pytest.raises(ValueError, match="transformations are not supported"):
+        _copy_into_external("azure://acct/c/", transformations=["$1"])
+
+
+def test_copy_into_table_credentials_need_external_location():
+    from snowflake.snowpark.types import StructField, StructType
+
+    schema = StructType([StructField("a", IntegerType())])
+    df = DataFrameReader(_external_fake_session()).schema(schema).csv("@stage/file")
+    with pytest.raises(ValueError, match="external location"):
+        df.copy_into_table("t", credentials={"AWS_KEY_ID": "id"}, _emit_ast=False)
+
+
+def test_copy_into_table_external_location_not_supported_with_ast():
+    from snowflake.snowpark.types import StructField, StructType
+
+    schema = StructType([StructField("a", IntegerType())])
+    df = DataFrameReader(_external_fake_session()).schema(schema).csv("s3://b/d/")
+    with pytest.raises(NotImplementedError):
+        df.copy_into_table("t", storage_integration="i", _emit_ast=True)

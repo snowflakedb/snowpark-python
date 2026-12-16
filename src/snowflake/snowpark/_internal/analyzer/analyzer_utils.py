@@ -1760,11 +1760,17 @@ def copy_into_table(
     validation_mode: Optional[str] = None,
     column_names: Optional[List[str]] = None,
     transformations: Optional[List[str]] = None,
+    storage_integration: Optional[str] = None,
+    credentials: Optional[dict] = None,
+    encryption: Optional[dict] = None,
 ) -> str:
     """
     /* Standard data load */
     COPY INTO [<namespace>.]<table_name>
          FROM { internalStage | externalStage | externalLocation }
+    [ STORAGE_INTEGRATION = '<storage_integration_name>' ]
+    [ CREDENTIALS = ( <cloud_specific_credentials> ) ]
+    [ ENCRYPTION = ( <cloud_specific_encryption> ) ]
     [ FILES = ( '<file_name>' [ , '<file_name>' ] [ , ... ] ) ]
     [ PATTERN = '<regex_pattern>' ]
     [ FILE_FORMAT = ( { FORMAT_NAME = '[<namespace>.]<file_format_name>' |
@@ -1818,6 +1824,32 @@ def copy_into_table(
     else:
         costr = EMPTY_STRING
 
+    storage_integration_str = (
+        NEW_LINE + STORAGE_INTEGRATION + EQUALS + storage_integration
+        if storage_integration
+        else EMPTY_STRING
+    )
+    credentials_str = (
+        NEW_LINE
+        + CREDENTIALS
+        + EQUALS
+        + LEFT_PARENTHESIS
+        + get_options_statement(credentials)
+        + RIGHT_PARENTHESIS
+        if credentials
+        else EMPTY_STRING
+    )
+    encryption_str = (
+        NEW_LINE
+        + ENCRYPTION
+        + EQUALS
+        + LEFT_PARENTHESIS
+        + get_options_statement(encryption, skip_none=False, parse_none_as_string=True)
+        + RIGHT_PARENTHESIS
+        if encryption
+        else EMPTY_STRING
+    )
+
     return (
         COPY
         + INTO
@@ -1825,6 +1857,9 @@ def copy_into_table(
         + column_str
         + FROM
         + from_str
+        + storage_integration_str
+        + credentials_str
+        + encryption_str
         + (
             NEW_LINE + PATTERN + EQUALS + single_quote(pattern)
             if pattern

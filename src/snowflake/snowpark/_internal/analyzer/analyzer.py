@@ -1510,6 +1510,9 @@ class Analyzer:
                 user_schema=logical_plan.user_schema,
                 create_table_from_infer_schema=logical_plan.create_table_from_infer_schema,
                 iceberg_config=iceberg_config,
+                storage_integration=logical_plan.storage_integration,
+                credentials=logical_plan.credentials,
+                encryption=logical_plan.encryption,
             )
 
         if isinstance(logical_plan, CopyIntoLocationNode):
