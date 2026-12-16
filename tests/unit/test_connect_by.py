@@ -35,7 +35,9 @@ def test_connect_by_sql(df):
         condition=prior(col("id")) == col("parent_id"),
         start_with=col("id") == 1,
     )
-    assert sql.endswith('START WITH "ID" = 1 CONNECT BY (PRIOR "ID" = "PARENT_ID")')
+    assert sql.endswith(
+        'START WITH ("ID" = 1 :: INT) CONNECT BY (PRIOR "ID" = "PARENT_ID")'
+    )
 
 
 def test_connect_by_without_start_with(df):
