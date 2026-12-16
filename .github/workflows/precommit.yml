@@ -351,6 +351,67 @@ jobs:
             .tox/.coverage
             .tox/coverage.xml
 
+  test-unit:
+    # Unit tests, which also run in the test jobs, again on their own: some read docstrings (for
+    # example tests/unit/modin/test_docstrings.py), so a push that only changes docstrings runs them.
+    name: Unit tests py-${{ matrix.os }}-${{ matrix.python-version }}
+    needs: [pr_gate_precheck, build]
+    if: ${{ needs.pr_gate_precheck.outputs.run_doctest == 'true' }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        python-version: ["3.12"]
+        cloud-provider: [aws]
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          version: "latest"
+      - name: Display Python version
+        run: python -c "import sys; print(sys.version)"
+      - name: Decrypt parameters.py
+        shell: bash
+        run: .github/scripts/decrypt_parameters.sh
+        env:
+          PARAMETER_PASSWORD: ${{ secrets.PARAMETER_PASSWORD }}
+          CLOUD_PROVIDER: ${{ matrix.cloud-provider }}
+      - name: Install protoc
+        shell: bash
+        run: .github/scripts/install_protoc.sh
+      - name: Download wheel(s)
+        uses: actions/download-artifact@v4
+        with:
+          name: wheel
+          path: dist
+      - name: Upgrade setuptools, pip and wheel
+        run: uv pip install -U setuptools pip wheel --system
+      - name: Install tox
+        run: uv pip install tox --system
+      - name: Run unit tests
+        run: python -m tox -e "py${PYTHON_VERSION/\./}-unit-notudfdoctest-ci"
+        env:
+          PYTHON_VERSION: ${{ matrix.python-version }}
+          cloud_provider: ${{ matrix.cloud-provider }}
+          PYTEST_ADDOPTS: --color=yes --tb=short
+          TOX_PARALLEL_NO_SPINNER: 1
+        shell: bash
+      - name: Run Snowpark pandas unit tests
+        run: python -m tox -e "py${PYTHON_VERSION/\./}-unit-snowparkpandasdoctest-modin-ci"
+        env:
+          PYTHON_VERSION: ${{ matrix.python-version }}
+          cloud_provider: ${{ matrix.cloud-provider }}
+          PYTEST_ADDOPTS: --color=yes --tb=short
+          TOX_PARALLEL_NO_SPINNER: 1
+        shell: bash
+
   test-local-testing:
     name: Test Local Testing Module py-${{ matrix.os }}-${{ matrix.python-version }}
     needs: [pr_gate_precheck, build]
@@ -1049,6 +1110,7 @@ jobs:
       - build
       - test
       - test-doctest
+      - test-unit
       - test-local-testing
       - test-local-testing-pandas3
       - test-ast-encoding
