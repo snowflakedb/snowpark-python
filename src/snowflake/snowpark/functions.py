@@ -1533,6 +1533,367 @@ def approx_percentile_combine(state: ColumnOrName, _emit_ast: bool = True) -> Co
 
 
 @publicapi
+def approx_top_k(
+    e: ColumnOrName,
+    k: Optional[int] = None,
+    counters: Optional[int] = None,
+    _emit_ast: bool = True,
+) -> Column:
+    """Aggregate function. Returns an approximation of the frequency of the most
+    frequent values in a group as an array of ``[value, count]`` pairs, using the
+    Space-Saving algorithm.
+
+    Args:
+        e: The column or expression to count values of.
+        k: The number of most frequent values to return. Snowflake defaults to 1.
+        counters: The number of counters to maintain. Snowflake defaults to 100 times ``k``.
+            ``k`` must also be specified when ``counters`` is.
+
+    Example::
+        >>> df = session.create_dataframe([1, 1, 1, 2, 2, 3], schema=["a"])
+        >>> df.select(approx_top_k("a", 2).alias("top")).collect()
+        [Row(TOP='[\\n  [\\n    1,\\n    3\\n  ],\\n  [\\n    2,\\n    2\\n  ]\\n]')]
+    """
+    if k is None and counters is not None:
+        raise ValueError("`k` must be specified when `counters` is specified.")
+    c = _to_col_if_str(e, "approx_top_k")
+    opt = [v for v in (k, counters) if v is not None]
+    # Build AST here to prevent the integer arguments from being recorded as literal columns.
+    ast = build_function_expr("approx_top_k", [c, *opt]) if _emit_ast else None
+    return _call_function(
+        "approx_top_k",
+        c,
+        *[lit(v, _emit_ast=False) for v in opt],
+        _ast=ast,
+        _emit_ast=_emit_ast,
+    )
+
+
+@publicapi
+def approx_top_k_accumulate(
+    e: ColumnOrName, counters: int, _emit_ast: bool = True
+) -> Column:
+    """Aggregate function. Returns the Space-Saving state (as an OBJECT) at the end of
+    aggregation, which can be passed to :func:`approx_top_k_estimate` or
+    :func:`approx_top_k_combine`. ``approx_top_k_estimate(approx_top_k_accumulate(e, n), k)``
+    is equivalent to ``approx_top_k(e, k, n)``.
+
+    Args:
+        e: The column or expression to count values of.
+        counters: The number of counters to maintain.
+
+    Example::
+        >>> df = session.create_dataframe([1, 1, 1, 2, 2, 3], schema=["a"])
+        >>> state = df.select(approx_top_k_accumulate("a", 10).alias("state"))
+        >>> state.select(approx_top_k_estimate("state", 2).alias("top")).collect()
+        [Row(TOP='[\\n  [\\n    1,\\n    3\\n  ],\\n  [\\n    2,\\n    2\\n  ]\\n]')]
+    """
+    c = _to_col_if_str(e, "approx_top_k_accumulate")
+    ast = (
+        build_function_expr("approx_top_k_accumulate", [c, counters])
+        if _emit_ast
+        else None
+    )
+    return _call_function(
+        "approx_top_k_accumulate",
+        c,
+        lit(counters, _emit_ast=False),
+        _ast=ast,
+        _emit_ast=_emit_ast,
+    )
+
+
+@publicapi
+def approx_top_k_combine(
+    state: ColumnOrName, counters: Optional[int] = None, _emit_ast: bool = True
+) -> Column:
+    """Aggregate function. Combines (merges) Space-Saving states produced by
+    :func:`approx_top_k_accumulate` into a single state.
+
+    Args:
+        state: The column holding the states to combine.
+        counters: The number of counters of the combined state. Defaults to the
+            number of counters of the input states.
+
+    Example::
+        >>> df = session.create_dataframe([1, 1, 1, 2, 2, 3], schema=["a"])
+        >>> states = df.select(approx_top_k_accumulate("a", 10).alias("state"))
+        >>> combined = states.select(approx_top_k_combine("state").alias("state"))
+        >>> combined.select(approx_top_k_estimate("state", 1).alias("top")).collect()
+        [Row(TOP='[\\n  [\\n    1,\\n    3\\n  ]\\n]')]
+    """
+    c = _to_col_if_str(state, "approx_top_k_combine")
+    opt = [] if counters is None else [counters]
+    ast = build_function_expr("approx_top_k_combine", [c, *opt]) if _emit_ast else None
+    return _call_function(
+        "approx_top_k_combine",
+        c,
+        *[lit(v, _emit_ast=False) for v in opt],
+        _ast=ast,
+        _emit_ast=_emit_ast,
+    )
+
+
+@publicapi
+def approx_top_k_estimate(
+    state: ColumnOrName, k: Optional[int] = None, _emit_ast: bool = True
+) -> Column:
+    """Returns the approximate most frequent values, as an array of ``[value, count]``
+    pairs, from a Space-Saving state produced by :func:`approx_top_k_accumulate` or
+    :func:`approx_top_k_combine`.
+
+    Args:
+        state: The column holding the state.
+        k: The number of most frequent values to return. Snowflake defaults to the
+            number of counters in the state.
+
+    Example::
+        >>> df = session.create_dataframe([1, 1, 1, 2, 2, 3], schema=["a"])
+        >>> state = df.select(approx_top_k_accumulate("a", 10).alias("state"))
+        >>> state.select(approx_top_k_estimate("state", 1).alias("top")).collect()
+        [Row(TOP='[\\n  [\\n    1,\\n    3\\n  ]\\n]')]
+    """
+    c = _to_col_if_str(state, "approx_top_k_estimate")
+    opt = [] if k is None else [k]
+    ast = build_function_expr("approx_top_k_estimate", [c, *opt]) if _emit_ast else None
+    return _call_function(
+        "approx_top_k_estimate",
+        c,
+        *[lit(v, _emit_ast=False) for v in opt],
+        _ast=ast,
+        _emit_ast=_emit_ast,
+    )
+
+
+@publicapi
+def hll_accumulate(*cols: ColumnOrName, _emit_ast: bool = True) -> Column:
+    """Aggregate function. Returns the HyperLogLog state (as BINARY) at the end of
+    aggregation, which can be passed to :func:`hll_estimate`, :func:`hll_combine` or
+    :func:`hll_export`. ``hll_estimate(hll_accumulate(e))`` is equivalent to ``hll(e)``.
+
+    Example::
+        >>> df = session.create_dataframe([1, 1, 2, 3], schema=["a"])
+        >>> df.select(hll_estimate(hll_accumulate("a")).alias("n")).collect()
+        [Row(N=3)]
+    """
+    columns = [_to_col_if_str(c, "hll_accumulate") for c in cols]
+    return _call_function("hll_accumulate", *columns, _emit_ast=_emit_ast)
+
+
+@publicapi
+def hll_combine(state: ColumnOrName, _emit_ast: bool = True) -> Column:
+    """Aggregate function. Combines (merges) HyperLogLog states produced by
+    :func:`hll_accumulate` into a single state.
+
+    Example::
+        >>> df1 = session.create_dataframe([1, 2, 3], schema=["a"])
+        >>> df2 = session.create_dataframe([3, 4, 5], schema=["a"])
+        >>> states = df1.select(hll_accumulate("a").alias("s")).union_all(df2.select(hll_accumulate("a").alias("s")))
+        >>> states.select(hll_estimate(hll_combine("s")).alias("n")).collect()
+        [Row(N=5)]
+    """
+    c = _to_col_if_str(state, "hll_combine")
+    return _call_function("hll_combine", c, _emit_ast=_emit_ast)
+
+
+@publicapi
+def hll_estimate(state: ColumnOrName, _emit_ast: bool = True) -> Column:
+    """Returns the cardinality estimate from a HyperLogLog state produced by
+    :func:`hll_accumulate` or :func:`hll_combine`.
+
+    Example::
+        >>> df = session.create_dataframe([1, 1, 2, 3], schema=["a"])
+        >>> df.select(hll_accumulate("a").alias("s")).select(hll_estimate("s").alias("n")).collect()
+        [Row(N=3)]
+    """
+    c = _to_col_if_str(state, "hll_estimate")
+    return _call_function("hll_estimate", c, _emit_ast=_emit_ast)
+
+
+@publicapi
+def hll_export(state: ColumnOrName, _emit_ast: bool = True) -> Column:
+    """Converts a HyperLogLog state from BINARY to an OBJECT (JSON) value, which
+    can be stored or exchanged. The inverse of :func:`hll_import`.
+
+    Example::
+        >>> df = session.create_dataframe([1, 1, 2, 3], schema=["a"])
+        >>> df.select(hll_accumulate("a").alias("s")).select(hll_estimate(hll_import(hll_export("s"))).alias("n")).collect()
+        [Row(N=3)]
+    """
+    c = _to_col_if_str(state, "hll_export")
+    return _call_function("hll_export", c, _emit_ast=_emit_ast)
+
+
+@publicapi
+def hll_import(state: ColumnOrName, _emit_ast: bool = True) -> Column:
+    """Converts a HyperLogLog state from the OBJECT (JSON) form returned by
+    :func:`hll_export` back to BINARY. The inverse of :func:`hll_export`.
+
+    Example::
+        >>> df = session.create_dataframe([1, 1, 2, 3], schema=["a"])
+        >>> df.select(hll_accumulate("a").alias("s")).select(hll_estimate(hll_import(hll_export("s"))).alias("n")).collect()
+        [Row(N=3)]
+    """
+    c = _to_col_if_str(state, "hll_import")
+    return _call_function("hll_import", c, _emit_ast=_emit_ast)
+
+
+def _datasketches_hll_call(
+    name: str, e: ColumnOrName, lg_config_k: Optional[int], _emit_ast: bool
+) -> Column:
+    c = _to_col_if_str(e, name)
+    opt = [] if lg_config_k is None else [lg_config_k]
+    # Build AST here to prevent `lg_config_k` from being recorded as a literal column.
+    ast = build_function_expr(name, [c, *opt]) if _emit_ast else None
+    return _call_function(
+        name,
+        c,
+        *[lit(v, _emit_ast=False) for v in opt],
+        _ast=ast,
+        _emit_ast=_emit_ast,
+    )
+
+
+@publicapi
+def datasketches_hll(
+    e: ColumnOrName, lg_config_k: Optional[int] = None, _emit_ast: bool = True
+) -> Column:
+    """Aggregate function. Returns an approximation of the distinct cardinality of
+    the input, using the Apache DataSketches HyperLogLog implementation.
+
+    Args:
+        e: The column or expression to count distinct values of.
+        lg_config_k: Log base 2 of the sketch size, between 4 and 21. Snowflake defaults to 12.
+
+    Example::
+        >>> df = session.create_dataframe([1, 1, 2, 3], schema=["a"])
+        >>> df.select(round(datasketches_hll("a"), 2).alias("n")).collect()
+        [Row(N=3.0)]
+    """
+    return _datasketches_hll_call("datasketches_hll", e, lg_config_k, _emit_ast)
+
+
+@publicapi
+def datasketches_hll_accumulate(
+    e: ColumnOrName, lg_config_k: Optional[int] = None, _emit_ast: bool = True
+) -> Column:
+    """Aggregate function. Returns the Apache DataSketches HyperLogLog state (as BINARY)
+    at the end of aggregation, which can be passed to :func:`datasketches_hll_estimate`
+    or :func:`datasketches_hll_combine`.
+
+    Args:
+        e: The column or expression to count distinct values of.
+        lg_config_k: Log base 2 of the sketch size, between 4 and 21. Snowflake defaults to 12.
+
+    Example::
+        >>> df = session.create_dataframe([1, 1, 2, 3], schema=["a"])
+        >>> df.select(round(datasketches_hll_estimate(datasketches_hll_accumulate("a", 12)), 2).alias("n")).collect()
+        [Row(N=3.0)]
+    """
+    return _datasketches_hll_call(
+        "datasketches_hll_accumulate", e, lg_config_k, _emit_ast
+    )
+
+
+@publicapi
+def datasketches_hll_combine(
+    state: ColumnOrName, lg_config_k: Optional[int] = None, _emit_ast: bool = True
+) -> Column:
+    """Aggregate function. Combines (merges) Apache DataSketches HyperLogLog states
+    produced by :func:`datasketches_hll_accumulate` into a single state.
+
+    Args:
+        state: The column holding the states to combine.
+        lg_config_k: Log base 2 of the size of the combined sketch, between 4 and 21.
+
+    Example::
+        >>> df1 = session.create_dataframe([1, 2, 3], schema=["a"])
+        >>> df2 = session.create_dataframe([3, 4, 5], schema=["a"])
+        >>> states = df1.select(datasketches_hll_accumulate("a").alias("s")).union_all(df2.select(datasketches_hll_accumulate("a").alias("s")))
+        >>> states.select(round(datasketches_hll_estimate(datasketches_hll_combine("s")), 2).alias("n")).collect()
+        [Row(N=5.0)]
+    """
+    return _datasketches_hll_call(
+        "datasketches_hll_combine", state, lg_config_k, _emit_ast
+    )
+
+
+@publicapi
+def datasketches_hll_estimate(state: ColumnOrName, _emit_ast: bool = True) -> Column:
+    """Returns the cardinality estimate from an Apache DataSketches HyperLogLog state
+    produced by :func:`datasketches_hll_accumulate` or :func:`datasketches_hll_combine`.
+
+    Example::
+        >>> df = session.create_dataframe([1, 1, 2, 3], schema=["a"])
+        >>> df.select(datasketches_hll_accumulate("a").alias("s")).select(round(datasketches_hll_estimate("s"), 2).alias("n")).collect()
+        [Row(N=3.0)]
+    """
+    c = _to_col_if_str(state, "datasketches_hll_estimate")
+    return _call_function("datasketches_hll_estimate", c, _emit_ast=_emit_ast)
+
+
+@publicapi
+def minhash(k: int, *cols: ColumnOrName, _emit_ast: bool = True) -> Column:
+    """Aggregate function. Returns a MinHash state (as an OBJECT) for the rows of a
+    group, using ``k`` hash functions. The state can be passed to
+    :func:`approximate_similarity` or :func:`minhash_combine`.
+
+    Args:
+        k: The number of hash functions, which is the size of the MinHash array.
+        cols: The columns to hash.
+
+    Example::
+        >>> df = session.create_dataframe([1, 2, 3], schema=["a"])
+        >>> states = df.select(minhash(5, "a").alias("s"))
+        >>> states.select(approximate_similarity("s").alias("r")).collect()
+        [Row(R=1.0)]
+    """
+    # Build AST here to prevent `k` from being recorded as a literal column.
+    columns = [_to_col_if_str(c, "minhash") for c in cols]
+    ast = build_function_expr("minhash", [k, *columns]) if _emit_ast else None
+    return _call_function(
+        "minhash", lit(k, _emit_ast=False), *columns, _ast=ast, _emit_ast=_emit_ast
+    )
+
+
+@publicapi
+def minhash_combine(state: ColumnOrName, _emit_ast: bool = True) -> Column:
+    """Aggregate function. Combines (merges) MinHash states produced by :func:`minhash`
+    into a single state.
+
+    Example::
+        >>> df = session.create_dataframe([1, 2, 3], schema=["a"])
+        >>> df2 = session.create_dataframe([2, 3, 4], schema=["a"])
+        >>> states = df.select(minhash(5, "a").alias("s")).union_all(df2.select(minhash(5, "a").alias("s")))
+        >>> combined = states.select(minhash_combine("s").alias("s"))
+        >>> combined.select(approximate_similarity("s").alias("r")).collect()
+        [Row(R=1.0)]
+    """
+    c = _to_col_if_str(state, "minhash_combine")
+    return _call_function("minhash_combine", c, _emit_ast=_emit_ast)
+
+
+@publicapi
+def approximate_similarity(state: ColumnOrName, _emit_ast: bool = True) -> Column:
+    """Aggregate function. Returns an estimate of the Jaccard similarity of the sets
+    of values that produced the given MinHash states, which come from :func:`minhash`
+    or :func:`minhash_combine`. The result is a FLOAT between 0 and 1.
+
+    Example::
+        >>> df1 = session.create_dataframe([1, 2, 3], schema=["a"])
+        >>> df2 = session.create_dataframe([1, 2, 3], schema=["a"])
+        >>> states = df1.select(minhash(5, "a").alias("s")).union_all(df2.select(minhash(5, "a").alias("s")))
+        >>> states.select(approximate_similarity("s").alias("r")).collect()
+        [Row(R=1.0)]
+    """
+    c = _to_col_if_str(state, "approximate_similarity")
+    return _call_function("approximate_similarity", c, _emit_ast=_emit_ast)
+
+
+approximate_jaccard_index = approximate_similarity
+
+
+@publicapi
 def explode(
     col: ColumnOrName, _emit_ast: bool = True
 ) -> "snowflake.snowpark.table_function.TableFunctionCall":
