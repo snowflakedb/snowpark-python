@@ -7938,6 +7938,37 @@ def object_pick(
 
 
 @publicapi
+def to_uuid(e: ColumnOrName, _emit_ast: bool = True) -> Column:
+    """Converts a string expression holding a UUID in the standard 8-4-4-4-12 hexadecimal form
+    to a UUID value. Raises an error if the string is not a valid UUID; use :func:`try_to_uuid`
+    to get NULL instead. Returns NULL if the input is NULL.
+
+    Example::
+
+        >>> df = session.create_dataframe(["6b8e2c1a-1b2c-4d3e-9f10-abcdef012345", None], schema=["s"])
+        >>> df.select(to_uuid("s").alias("u")).collect()
+        [Row(U='6b8e2c1a-1b2c-4d3e-9f10-abcdef012345'), Row(U=None)]
+    """
+    c = _to_col_if_str(e, "to_uuid")
+    return builtin("to_uuid", _emit_ast=_emit_ast)(c)
+
+
+@publicapi
+def try_to_uuid(e: ColumnOrName, _emit_ast: bool = True) -> Column:
+    """A special version of :func:`to_uuid` that returns NULL instead of raising an error
+    if the input string is not a valid UUID.
+
+    Example::
+
+        >>> df = session.create_dataframe(["6b8e2c1a-1b2c-4d3e-9f10-abcdef012345", "not a uuid", None], schema=["s"])
+        >>> df.select(try_to_uuid("s").alias("u")).collect()
+        [Row(U='6b8e2c1a-1b2c-4d3e-9f10-abcdef012345'), Row(U=None), Row(U=None)]
+    """
+    c = _to_col_if_str(e, "try_to_uuid")
+    return builtin("try_to_uuid", _emit_ast=_emit_ast)(c)
+
+
+@publicapi
 def vector_cosine_distance(
     v1: ColumnOrName, v2: ColumnOrName, _emit_ast: bool = True
 ) -> Column:

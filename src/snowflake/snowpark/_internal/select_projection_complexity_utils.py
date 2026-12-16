@@ -200,6 +200,7 @@ VALID_PROJECTION_MERGE_FUNCTIONS = (
     "to_timestamp_ntz",
     "to_timestamp_tz",
     "to_utc_timestamp",
+    "to_uuid",
     "to_variant",
     "to_xml",
     "translate",
