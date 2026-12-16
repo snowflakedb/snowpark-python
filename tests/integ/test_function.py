@@ -3248,6 +3248,8 @@ _NO_LOCAL_TESTING_IP = pytest.mark.skipif(
 
 @_NO_LOCAL_TESTING_IP
 def test_to_ipaddress_and_try_to_ipaddress(session):
+    import pandas as pd
+
     from snowflake.snowpark.functions import to_ipaddress, try_to_ipaddress
 
     df = session.create_dataframe(
@@ -3270,7 +3272,9 @@ def test_to_ipaddress_and_try_to_ipaddress(session):
     result = df.select(to_ipaddress("a").alias("ip"))
     assert isinstance(result.collect()[0][0], str)
     pdf = result.to_pandas()
-    assert list(pdf["IP"]) == ["192.0.2.1", "2001:db8::1", None]
+    ips = list(pdf["IP"])
+    assert ips[:2] == ["192.0.2.1", "2001:db8::1"]
+    assert pd.isna(ips[2])
 
 
 @_NO_LOCAL_TESTING_IP
