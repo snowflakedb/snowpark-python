@@ -51,6 +51,7 @@ DataFrame
     DataFrame.dropna
     DataFrame.except_
     DataFrame.explain
+    DataFrame.exists
     DataFrame.fillna
     DataFrame.filter
     DataFrame.first
@@ -78,6 +79,7 @@ DataFrame
     DataFrame.sample
     DataFrame.sampleBy
     DataFrame.sample_by
+    DataFrame.scalar
     DataFrame.select
     DataFrame.selectExpr
     DataFrame.select_expr

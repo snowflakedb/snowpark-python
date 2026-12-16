@@ -91,6 +91,11 @@ class Not(UnaryExpression):
     operator_first = True
 
 
+class Exists(UnaryExpression):
+    sql_operator = "EXISTS"
+    operator_first = True
+
+
 class Alias(UnaryExpression, NamedExpression):
     sql_operator = "AS"
     operator_first = False

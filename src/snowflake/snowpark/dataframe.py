@@ -62,6 +62,7 @@ from snowflake.snowpark._internal.analyzer.expression import (
     Expression,
     Literal,
     NamedExpression,
+    ScalarSubquery,
     Star,
     UnresolvedAttribute,
 )
@@ -97,6 +98,7 @@ from snowflake.snowpark._internal.analyzer.table_function import (
     TableFunctionExpression,
     TableFunctionJoin,
 )
+from snowflake.snowpark._internal.analyzer.unary_expression import Exists
 from snowflake.snowpark._internal.analyzer.unary_plan_node import (
     CreateDynamicTableCommand,
     CreateViewCommand,
@@ -7404,6 +7406,51 @@ Query List:
         print(self._format_schema(level))  # noqa: T201: we need to print here.
 
     where = filter
+
+    @publicapi
+    def scalar(self, _emit_ast: bool = True) -> Column:
+        """Converts this DataFrame into a scalar subquery :class:`Column`, which can be used in
+        :meth:`select`, :meth:`filter` and other places that accept a column expression. The DataFrame
+        must have a single column and return at most one row, otherwise Snowflake raises an error
+        when the query runs. Correlated subqueries are not supported.
+
+        Examples::
+
+            >>> from snowflake.snowpark.functions import col
+            >>> df = session.create_dataframe([[1], [2], [3]], schema=["a"])
+            >>> df.select("a", df.agg({"a": "max"}).scalar().alias("max_a")).sort("a").collect()
+            [Row(A=1, MAX_A=3), Row(A=2, MAX_A=3), Row(A=3, MAX_A=3)]
+            >>> df.filter(col("a") > df.agg({"a": "avg"}).scalar()).collect()
+            [Row(A=3)]
+        """
+        self._raise_if_ast_enabled("scalar")
+        return Column(ScalarSubquery(self._plan), _emit_ast=False)
+
+    @publicapi
+    def exists(self, _emit_ast: bool = True) -> Column:
+        """Converts this DataFrame into an ``EXISTS`` :class:`Column`, a boolean expression that is
+        true if the DataFrame returns at least one row. It can be used in :meth:`filter` or as a
+        computed column in :meth:`select`. Use ``~df.exists()`` for ``NOT EXISTS``.
+        Correlated subqueries are not supported.
+
+        Examples::
+
+            >>> from snowflake.snowpark.functions import col
+            >>> df = session.create_dataframe([[1], [2]], schema=["a"])
+            >>> other = session.create_dataframe([[2]], schema=["b"])
+            >>> df.select("a", other.filter(col("b") > 1).exists().alias("has_b")).sort("a").collect()
+            [Row(A=1, HAS_B=True), Row(A=2, HAS_B=True)]
+            >>> df.filter(~other.filter(col("b") > 5).exists()).count()
+            2
+        """
+        self._raise_if_ast_enabled("exists")
+        return Column(Exists(ScalarSubquery(self._plan)), _emit_ast=False)
+
+    def _raise_if_ast_enabled(self, method: str) -> None:
+        if self._ast_id is not None and self._session.ast_enabled:
+            raise NotImplementedError(
+                f"DataFrame.{method}() is not supported when AST is enabled."
+            )
 
     # Add the following lines so API docs have them
     approxQuantile = approx_quantile = DataFrameStatFunctions.approx_quantile
