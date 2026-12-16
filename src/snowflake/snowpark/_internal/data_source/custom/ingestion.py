@@ -5,6 +5,8 @@ import copy
 import datetime
 import decimal
 import functools
+import importlib.metadata
+import json
 import logging
 import os
 import pickle
@@ -54,6 +56,7 @@ from snowflake.snowpark._internal.data_source.custom.conversion import (
 )
 from snowflake.snowpark._internal.data_source.custom.options import (
     EngineOptions,
+    ignored_server_side_options,
     split_options,
 )
 from snowflake.snowpark._internal.data_source.drivers.base_driver import BaseDriver
@@ -126,7 +129,85 @@ def _installed_package_paths() -> List[str]:
         sysconfig.get_paths()[key]
         for key in ("stdlib", "platstdlib", "purelib", "platlib")
     )
-    return [os.path.realpath(p) for p in paths if p]
+    standard_paths = [os.path.realpath(p) for p in paths if p]
+    return standard_paths + _distribution_owned_paths(standard_paths)
+
+
+_distribution_paths_cache: Dict[Tuple[Any, ...], List[str]] = {}
+
+
+def _distribution_owned_paths(standard_paths: List[str]) -> List[str]:
+    """The packages and modules that installed distributions own outside the standard
+    directories, like the targets of ``pip install --target`` and the directories on PYTHONPATH.
+    Only the files that a distribution owns are included and not its whole directory, which can
+    also hold the modules of the user. Editable installs are not included, because the project
+    is the user's code."""
+    key = (tuple(sys.path), os.getcwd() if "" in sys.path else None)
+    if key not in _distribution_paths_cache:
+        _distribution_paths_cache.clear()
+        paths = set()
+        try:
+            distributions = list(importlib.metadata.distributions())
+        except Exception:  # pragma: no cover
+            distributions = []
+        for dist in distributions:
+            try:
+                dist_path = getattr(dist, "_path", None)
+                if dist_path is None or _is_editable_distribution(dist, str(dist_path)):
+                    continue
+                base = os.path.realpath(str(dist.locate_file("")))
+                if any(
+                    base == p or base.startswith(p + os.sep) for p in standard_paths
+                ):
+                    continue
+                paths.update(_distribution_files(dist, base))
+            except Exception:  # pragma: no cover
+                continue
+        _distribution_paths_cache[key] = list(paths)
+    return _distribution_paths_cache[key]
+
+
+def _distribution_files(dist: Any, base: str) -> List[str]:
+    """The top-level packages and modules of a distribution in ``base``."""
+    names = set()
+    for file in dist.files or []:
+        parts = file.parts
+        if parts and parts[0] != "..":
+            # a package directory, or a module
+            names.add(parts[0])
+    if not names:
+        # no RECORD
+        top_level = dist.read_text("top_level.txt")
+        if top_level:
+            names.update(top_level.split())
+        else:
+            name = dist.metadata["Name"]
+            if name:
+                names.update({name, name.replace("-", "_"), name.lower()})
+    paths = []
+    for name in names:
+        # only the name of a module or package directory that exists
+        for candidate in (name, name + ".py"):
+            path = os.path.join(base, candidate)
+            if os.path.exists(path) and not candidate.endswith(
+                (".dist-info", ".egg-info")
+            ):
+                paths.append(os.path.realpath(path))
+    return paths
+
+
+def _is_editable_distribution(dist: Any, dist_path: str) -> bool:
+    if dist_path.endswith(".egg-info"):
+        # 'setup.py develop' installs have the .egg-info in the project directory. Installed
+        # distributions have .dist-info directories.
+        return True
+    try:
+        direct_url = dist.read_text("direct_url.json")
+        return bool(
+            direct_url and json.loads(direct_url).get("dir_info", {}).get("editable")
+        )
+    except Exception:  # pragma: no cover
+        return False
 
 
 def _is_local_module(
@@ -428,6 +509,13 @@ def read_custom_data_source(
 
     start_time = time.perf_counter()
     user_options, engine_options = split_options(options)
+    ignored_options = ignored_server_side_options(engine_options)
+    if ignored_options:
+        logger.warning(
+            "The options %s only apply to server-side reads, so they are ignored: read() runs on "
+            "the client. Set 'snowpark.external_access_integration' to read inside Snowflake.",
+            ignored_options,
+        )
     data_source = data_source_cls(user_options)
 
     schema = user_schema if user_schema is not None else data_source.schema()
@@ -682,16 +770,21 @@ def _udtf_ingestion(
         # a module-level variable of a local module may not be picklable by value, for
         # example a lock, so pickle the modules by reference, which requires uploading them
         # with 'snowpark.imports'
+        try:
+            with _pickle_by_value([]):
+                pickled_reader, pickled_partitions = _dumps_reader_and_partitions(
+                    reader, partitions
+                )
+        except TypeError:
+            # pickling by reference fails too, so the reader or a partition is not picklable,
+            # which the error of this attempt names
+            raise
         logger.warning(
             "Pickling the local modules %s by value failed, so they are pickled by reference. "
             "Upload them with the 'snowpark.imports' option, so that they are available in the UDTF.",
             [m.__name__ for m in local_modules],
         )
         local_modules = []
-        with _pickle_by_value(local_modules):
-            pickled_reader, pickled_partitions = _dumps_reader_and_partitions(
-                reader, partitions
-            )
 
     partitions_table = random_name_for_temp_object(TempObjectType.TABLE)
     session.create_dataframe(
@@ -718,6 +811,9 @@ def _udtf_ingestion(
             name=udtf_name,
             is_permanent=False,
             packages=_resolve_udtf_packages(engine_options.packages),
+            # the local version of Snowpark, which is added here, may not be available in Snowflake
+            # yet. Don't warn about it, unless the user lists packages that are checked too.
+            _suppress_local_package_warnings=not engine_options.packages,
             imports=engine_options.imports,
             artifact_repository=engine_options.artifact_repository,
             external_access_integrations=[engine_options.external_access_integration],

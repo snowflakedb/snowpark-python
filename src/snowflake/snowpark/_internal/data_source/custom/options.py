@@ -89,6 +89,18 @@ class EngineOptions:
         return self.external_access_integration is not None
 
 
+def ignored_server_side_options(engine_options: EngineOptions) -> List[str]:
+    """The names of the options that only apply to server-side reads, and are set without
+    ``snowpark.external_access_integration``."""
+    if engine_options.use_udtf_ingestion:
+        return []
+    return [
+        ENGINE_OPTION_PREFIX + name
+        for name in ("packages", "imports", "artifact_repository", "secrets")
+        if getattr(engine_options, name) is not None
+    ]
+
+
 def _split_requirements(value: str) -> List[str]:
     """Splits package requirements on the commas outside of brackets that are followed by a new
     requirement name, another comma or the end, so that ``a>=1,<2`` and ``b[x,y]`` stay whole."""

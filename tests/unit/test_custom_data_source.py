@@ -2806,3 +2806,242 @@ def test_udtf_handler_gives_each_read_a_fresh_partition():
     assert list(handler.process(0)) == [(1, "a")]
     # a retry in another handler instance of the same process
     assert list(handler_cls().process(0)) == [(1, "a")]
+
+
+def test_ignored_server_side_options_warn(caplog):
+    import logging
+
+    from snowflake.snowpark._internal.data_source.custom import ingestion
+    from snowflake.snowpark._internal.data_source.custom.options import (
+        ignored_server_side_options,
+    )
+
+    assert ignored_server_side_options(split_options({})[1]) == []
+    options = {"snowpark.packages": "requests", "snowpark.secrets": {"a": "b"}}
+    assert ignored_server_side_options(split_options(options)[1]) == [
+        "snowpark.packages",
+        "snowpark.secrets",
+    ]
+    options["snowpark.external_access_integration"] = "EAI"
+    assert ignored_server_side_options(split_options(options)[1]) == []
+
+    def load(options):
+        with mock.patch.object(ingestion, "_local_ingestion"), caplog.at_level(
+            logging.WARNING, logger=ingestion.logger.name
+        ):
+            ingestion.read_custom_data_source(
+                mock.MagicMock(), SimpleDataSource, options, None, _emit_ast=False
+            )
+
+    load({"snowpark.packages": "requests", "snowpark.imports": ["/tmp/a.py"]})
+    assert len(caplog.records) == 1
+    assert "snowpark.packages" in caplog.text
+    assert "snowpark.imports" in caplog.text
+    assert "snowpark.external_access_integration" in caplog.text
+    caplog.clear()
+    load({"key": "value"})
+    assert "ignored" not in caplog.text
+
+
+def _udtf_ingestion_with_mocks(reader):
+    from snowflake.snowpark._internal.data_source.custom import ingestion
+    from snowflake.snowpark._internal.data_source.custom.options import EngineOptions
+
+    session = mock.MagicMock()
+    with mock.patch.object(
+        ingestion.BaseDriver, "keep_nullable_attributes"
+    ), mock.patch.object(ingestion, "cast_udtf_output_columns"):
+        ingestion._udtf_ingestion(
+            session,
+            reader,
+            [InputPartition(0)],
+            StructType([StructField("I", LongType())]),
+            EngineOptions(external_access_integration="EAI"),
+            {},
+        )
+    return session
+
+
+def test_udtf_ingestion_unpicklable_reader_doesnt_fall_back(tmp_path, caplog):
+    import logging
+    import sys
+
+    (tmp_path / "cds_lock_reader_mod.py").write_text(
+        "import threading\n"
+        "from snowflake.snowpark.datasource import DataSourceReader\n"
+        "class LockReader(DataSourceReader):\n"
+        "    def __init__(self):\n"
+        "        self.lock = threading.Lock()\n"
+        "    def read(self, partition):\n"
+        "        yield (1,)\n"
+    )
+    sys.path.insert(0, str(tmp_path))
+    try:
+        import cds_lock_reader_mod
+
+        with caplog.at_level(logging.WARNING):
+            with pytest.raises(TypeError, match="DataSourceReader.*must be picklable"):
+                _udtf_ingestion_with_mocks(cds_lock_reader_mod.LockReader())
+        assert "by reference" not in caplog.text
+    finally:
+        sys.path.remove(str(tmp_path))
+        sys.modules.pop("cds_lock_reader_mod", None)
+
+
+def test_udtf_ingestion_suppresses_the_snowpark_version_warning():
+    session = _udtf_ingestion_with_mocks(_StateReader())
+    register = session.udtf.register.call_args.kwargs
+    assert register["_suppress_local_package_warnings"] is True
+    assert register["packages"] == ["snowflake-snowpark-python"]
+
+    from snowflake.snowpark._internal.data_source.custom import ingestion
+    from snowflake.snowpark._internal.data_source.custom.options import EngineOptions
+
+    session = mock.MagicMock()
+    with mock.patch.object(
+        ingestion.BaseDriver, "keep_nullable_attributes"
+    ), mock.patch.object(ingestion, "cast_udtf_output_columns"):
+        ingestion._udtf_ingestion(
+            session,
+            _StateReader(),
+            [InputPartition(0)],
+            StructType([StructField("I", LongType())]),
+            EngineOptions(external_access_integration="EAI", packages=["requests"]),
+            {},
+        )
+    # the packages of the user are still checked
+    assert (
+        session.udtf.register.call_args.kwargs["_suppress_local_package_warnings"]
+        is False
+    )
+
+
+def test_modules_of_distributions_outside_site_packages_are_installed(tmp_path):
+    import sys
+
+    target = tmp_path / "target"
+    project = tmp_path / "project"
+    target.mkdir()
+    project.mkdir()
+
+    def make_package(directory, name, dist_info, direct_url=None):
+        (directory / name).mkdir()
+        (directory / name / "__init__.py").write_text("")
+        (directory / dist_info).mkdir()
+        (directory / dist_info / "METADATA").write_text(
+            f"Metadata-Version: 2.1\nName: {name}\nVersion: 1.0\n"
+        )
+        (directory / dist_info / "top_level.txt").write_text(name + "\n")
+        if direct_url:
+            (directory / dist_info / "direct_url.json").write_text(direct_url)
+
+    make_package(target, "cds_target_pkg", "cds_target_pkg-1.0.dist-info")
+    make_package(
+        project,
+        "cds_editable_pkg",
+        "cds_editable_pkg-1.0.dist-info",
+        '{"url": "file:///x", "dir_info": {"editable": true}}',
+    )
+    make_package(project, "cds_develop_pkg", "cds_develop_pkg.egg-info")
+    (project / "cds_plain_mod.py").write_text("")
+    sys.path[:0] = [str(target), str(project)]
+    try:
+        import cds_develop_pkg
+        import cds_editable_pkg
+        import cds_plain_mod
+        import cds_target_pkg
+        from snowflake.snowpark._internal.data_source.custom import ingestion
+
+        paths = ingestion._installed_package_paths()
+        # editable installs and plain files on the path are the user's code
+        is_local = lambda m: ingestion._is_local_module(m, paths)  # noqa: E731
+        assert not is_local(cds_target_pkg)
+        assert is_local(cds_editable_pkg)
+        assert is_local(cds_develop_pkg)
+        assert is_local(cds_plain_mod)
+    finally:
+        sys.path.remove(str(target))
+        sys.path.remove(str(project))
+        for name in (
+            "cds_target_pkg",
+            "cds_editable_pkg",
+            "cds_develop_pkg",
+            "cds_plain_mod",
+        ):
+            sys.modules.pop(name, None)
+
+
+def test_user_modules_next_to_distributions_stay_local(tmp_path):
+    import sys
+
+    from snowflake.snowpark._internal.data_source.custom import ingestion
+
+    def write(path, text=""):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
+    def make_dist(name, files=()):
+        info = tmp_path / f"{name}-1.0.dist-info"
+        write(info / "METADATA", f"Metadata-Version: 2.1\nName: {name}\nVersion: 1.0\n")
+        write(info / "RECORD", "".join(f"{f},,\n" for f in files))
+
+    write(tmp_path / "cds_user_mod.py")
+    # a distribution that owns no module here, one with a RECORD, and one without a RECORD
+    make_dist("cds_unrelated")
+    write(tmp_path / "cds_owned_pkg" / "__init__.py")
+    make_dist("cds_owned_pkg", ["cds_owned_pkg/__init__.py"])
+    write(tmp_path / "cds_norecord_mod.py")
+    make_dist("cds_norecord_mod")
+    sys.path.insert(0, str(tmp_path))
+    try:
+        import cds_norecord_mod
+        import cds_owned_pkg
+        import cds_user_mod
+
+        paths = ingestion._installed_package_paths()
+        is_local = lambda m: ingestion._is_local_module(m, paths)  # noqa: E731
+        assert is_local(cds_user_mod)
+        assert not is_local(cds_owned_pkg)
+        assert not is_local(cds_norecord_mod)
+    finally:
+        sys.path.remove(str(tmp_path))
+        for name in ("cds_user_mod", "cds_owned_pkg", "cds_norecord_mod"):
+            sys.modules.pop(name, None)
+
+
+def test_udtf_ingestion_error_names_the_unpicklable_partition(tmp_path):
+    import sys
+
+    (tmp_path / "cds_lock_glob_mod.py").write_text(
+        "import threading\n"
+        "from snowflake.snowpark.datasource import DataSourceReader\n"
+        "_lock = threading.Lock()\n"
+        "class GlobReader(DataSourceReader):\n"
+        "    def read(self, partition):\n"
+        "        with _lock:\n"
+        "            yield (1,)\n"
+    )
+    sys.path.insert(0, str(tmp_path))
+    try:
+        import cds_lock_glob_mod
+
+        from snowflake.snowpark._internal.data_source.custom import ingestion
+        from snowflake.snowpark._internal.data_source.custom.options import (
+            EngineOptions,
+        )
+
+        with mock.patch.object(
+            ingestion.BaseDriver, "keep_nullable_attributes"
+        ), mock.patch.object(ingestion, "cast_udtf_output_columns"):
+            with pytest.raises(TypeError, match="InputPartition at index 1"):
+                ingestion._udtf_ingestion(
+                    mock.MagicMock(),
+                    cds_lock_glob_mod.GlobReader(),
+                    [InputPartition(0), InputPartition(threading.Lock())],
+                    StructType([StructField("I", LongType())]),
+                    EngineOptions(external_access_integration="EAI"),
+                    {},
+                )
+    finally:
+        sys.path.remove(str(tmp_path))
+        sys.modules.pop("cds_lock_glob_mod", None)
