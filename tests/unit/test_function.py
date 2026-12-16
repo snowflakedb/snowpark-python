@@ -630,3 +630,25 @@ def test_strtok_split_to_table_call():
     assert tf.name == "strtok_split_to_table"
     assert len(tf.arguments) == 2
     assert len(strtok_split_to_table("a").arguments) == 1
+
+
+def test_ipaddress_functions_sql_generation():
+    from snowflake.snowpark.functions import (
+        ipaddress_trunc,
+        parse_ip,
+        search_ip,
+        to_ipaddress,
+        try_to_ipaddress,
+    )
+
+    for fn, name in (
+        (to_ipaddress, "to_ipaddress"),
+        (try_to_ipaddress, "try_to_ipaddress"),
+    ):
+        e = fn("a")._expression
+        assert e.name == name and len(e.children) == 1
+    assert len(ipaddress_trunc("a", 24)._expression.children) == 2
+    assert len(parse_ip("a", "inet")._expression.children) == 2
+    assert len(parse_ip("a", "inet", True)._expression.children) == 3
+    assert len(search_ip("a", "1.2.3.4")._expression.children) == 2
+    assert len(search_ip(["a", "b"], "1.2.3.4")._expression.children) == 2
