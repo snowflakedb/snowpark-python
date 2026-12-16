@@ -18,6 +18,8 @@
 
 #### Bug Fixes
 
+- Fixed a bug that reported a missing `pandas` package when `pyarrow` was the package that was not installed.
+- Fixed a memory leak where sessions closed with `Session.close()` could not be garbage-collected because their interpreter-exit hook was never removed.
 - Fixed SQL error tracing, enabled with `context.configure_development_features(enable_trace_sql_errors_to_dataframe=True)` (Experimental), reporting earlier DataFrame operations as the source of a schema-inference error in a projection instead of only the operation that created it.
 - Fixed missing Python source locations for SQL errors raised during `DataFrame.flatten()` schema inference when tracing is enabled with `context.configure_development_features(enable_trace_sql_errors_to_dataframe=True)` (Experimental).
 - Fixed a bug where `enable_trace_sql_errors_to_dataframe` in `context.configure_development_features` (Experimental) reported no Python source position when large query breakdown split a query. The source is omitted when the SQL of an operation is not rendered at the lines it was generated with, as can happen with single-line queries.
@@ -36,6 +38,7 @@
 #### Bug Fixes
 
 - Fixed a bug where `datediff` counted whole elapsed units instead of date or time part boundaries.
+- Fixed a bug where expressions on `ByteType` and `ShortType` columns raised `OverflowError` for values outside -128 to 127.
 - Fixed a bug where `DecimalType` values lost precision because they were converted through `float`.
 
 ## 1.60.0 (2026-12-09)
