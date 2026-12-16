@@ -34,7 +34,6 @@ from snowflake.snowpark.context import _DEFAULT_ARTIFACT_REPOSITORY
 from snowflake.snowpark._internal.analyzer.analyzer_utils import unquote_if_quoted
 from snowflake.snowpark._internal.udf_utils import resolve_imports_and_packages
 from snowflake.snowpark._internal.utils import (
-    is_ast_enabled,
     unwrap_stage_location_single_quote,
 )
 from snowflake.snowpark.dataframe import DataFrame
@@ -2950,9 +2949,11 @@ def test_nested_udtf_import_rewritten_to_session_stage_fix_vs_bug(
     "config.getoption('local_testing_mode', default=False)",
     reason="Named arguments are not supported in local testing mode",
 )
+@pytest.mark.skipif(
+    "config.getoption('enable_ast', default=False)",
+    reason="Named arguments for stored procedures don't support AST yet",
+)
 def test_call_with_named_arguments(session):
-    if is_ast_enabled():
-        pytest.skip("Named arguments are not supported when AST is enabled")
     sproc_name = f"test_named_args_{Utils.random_alphanumeric_str(5)}"
     session.sql(
         f"create temp procedure {sproc_name}(a int default 1, b int default 2, c int default 3) "
@@ -2981,11 +2982,12 @@ def test_call_with_named_arguments(session):
     "config.getoption('local_testing_mode', default=False)",
     reason="Named arguments are not supported in local testing mode",
 )
+@pytest.mark.skipif(
+    "config.getoption('enable_ast', default=False)",
+    reason="Named arguments for stored procedures don't support AST yet",
+)
 @pytest.mark.parametrize("anonymous", [True, False])
 def test_stored_procedure_call_with_named_arguments(session, anonymous):
-    if is_ast_enabled():
-        pytest.skip("Named arguments are not supported when AST is enabled")
-
     def combine(session_: Session, a: int = 1, b: int = 2, c: int = 3) -> int:
         return a * 100 + b * 10 + c
 
@@ -3022,3 +3024,17 @@ def test_named_arguments_not_supported_in_local_testing(session, local_testing_m
         session.call(sproc_name, x=1, y=2)
     with pytest.raises(NotImplementedError, match="local testing"):
         add_sp(x=1, y=2)
+
+
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="Named arguments are not supported in local testing mode",
+)
+def test_named_arguments_not_supported_with_ast(session):
+    original = session.ast_enabled
+    try:
+        session.ast_enabled = True
+        with pytest.raises(NotImplementedError, match="AST"):
+            session.call("any_sp", a=1)
+    finally:
+        session.ast_enabled = original
