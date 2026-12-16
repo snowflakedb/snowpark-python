@@ -230,6 +230,21 @@ def configure_development_features(
         SQL errors of queries rewritten by CTE optimization or large query breakdown are mapped
         through the compiled query. Large-query-breakdown diagnostics use cached SQL only and omit
         source attribution when child SQL layouts do not match or a partition defines its own CTEs.
+
+        Tracing adds client-side plan-building cost even when AST collection is disabled.
+        Each growing plan can revisit its SQL and provenance; overhead is not guaranteed
+        to be linear in chain depth. In an offline CPython 3.11/macOS ARM64 measurement
+        (seven repetitions, AST and CTE optimization off), building 25/50/100/200 nested
+        filters and reading the final SQL took median 14/28/57/115 ms without tracing and
+        20/42/105/282 ms with tracing, with the SQL simplifier disabled. These are workload
+        observations, not performance bounds or server-execution timings. Measure your own
+        plans with tracing off and on under the same AST and optimizer settings.
+
+        Coordinate parsing currently considers only the first diagnostic immediately after
+        the leading compilation header. Preceding message lines and recovery to later
+        entries/blocks are unsupported: in-bounds coordinates alone do not prove which
+        statement or SQL UDF body they describe. SQL-UDF-body origin remains a limitation;
+        tracing cannot guarantee accurate caller attribution for such errors.
     """
     _logger.warning(
         "configure_development_features() is experimental since 1.33.0. Do not use it in production.",
