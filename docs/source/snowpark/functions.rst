@@ -106,9 +106,15 @@ Functions
     bitand_agg
     bitor
     bitor_agg
+    bitmap_and
+    bitmap_and_agg
     bitmap_bit_position
     bitmap_bucket_number
     bitmap_construct_agg
+    bitmap_count
+    bitmap_or
+    bitmap_or_agg
+    bitmap_to_array
     bitnot
     bitshiftleft
     bitshiftright
