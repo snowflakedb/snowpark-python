@@ -922,7 +922,6 @@ def handle_udtf_expression(
     current_row=None,
     join_with_input_columns=True,
 ):
-
     # TODO: handle and support imports + other udtf attributes.
 
     udtf_registry = analyzer.session.udtf
@@ -952,7 +951,6 @@ def handle_udtf_expression(
 
         return data
     else:
-
         res = TableEmulator(
             data=[],
         )
@@ -989,7 +987,6 @@ def handle_udtf_expression(
             # Special case: No data, but args provided. This implies that `process` of the UDTF handler may
             # be a generator called with literals.
             if len(input_data) == 0 and exp.args:
-
                 assert all(
                     isinstance(arg, Literal) for arg in exp.args
                 ), "Arguments must be literals when no data is provided."
@@ -1110,6 +1107,19 @@ def handle_sproc_expression(
         return res
 
 
+def _is_sql_null(value: Any) -> bool:
+    # pandas' isna also treats float NaN as missing; Snowflake distinguishes it
+    # from SQL NULL.
+    return value is None or value is pd.NA or value is pd.NaT
+
+
+def _nullable_boolean_result(values):
+    return ColumnEmulator(
+        values.astype(object).where(values.notna(), None),
+        sf_type=ColumnType(BooleanType(), True),
+    )
+
+
 def execute_mock_plan(
     plan: MockExecutionPlan,
     expr_to_alias: Optional[Dict[str, str]] = None,
@@ -1225,7 +1235,7 @@ def execute_mock_plan(
 
         if where:
             condition = calculate_expression(where, result_df, analyzer, expr_to_alias)
-            result_df = result_df[condition.fillna(value=False)]
+            result_df = result_df[condition.astype("boolean").fillna(False)]
 
         if order_by:
             result_df = handle_order_by_clause(
@@ -1245,6 +1255,29 @@ def execute_mock_plan(
 
         return result_df
     if isinstance(source_plan, MockSetStatement):
+        nan_key = object()
+
+        def set_value_key(value):
+            # SQL set operators match NULL to NULL, and NaN to NaN, but not
+            # NULL to NaN. Use hashable keys without changing the result data.
+            if value is pd.NA or value is pd.NaT:
+                return None
+            if isinstance(value, (float, np.floating)) and math.isnan(value):
+                return nan_key
+            if isinstance(value, (list, tuple)):
+                return tuple(map(set_value_key, value))
+            if isinstance(value, dict):
+                return frozenset((k, set_value_key(v)) for k, v in value.items())
+            if isinstance(value, bytearray):
+                return bytes(value)
+            return value
+
+        def set_row_keys(table):
+            return (
+                tuple(map(set_value_key, row))
+                for row in table.itertuples(index=False, name=None)
+            )
+
         first_operand = source_plan.set_operands[0]
         res_df = execute_mock_plan(
             MockExecutionPlan(
@@ -1264,8 +1297,8 @@ def execute_mock_plan(
                 raise SnowparkLocalTestingException(
                     f"SQL compilation error: invalid number of result columns for set operator input branches, expected {len(res_df.columns)}, got {len(cur_df.columns)} in branch {i + 1}"
                 )
-            cur_df.columns = res_df.columns
             if operator in (UNION, UNION_ALL):
+                cur_df.columns = res_df.columns
                 res_df = pd.concat([res_df, cur_df], ignore_index=True)
                 res_df = (
                     res_df.drop_duplicates().reset_index(drop=True)
@@ -1274,34 +1307,16 @@ def execute_mock_plan(
                 )
                 res_df.sf_types = cur_df.sf_types
             elif operator in (EXCEPT, INTERSECT):
-                # NaN == NaN evaluates to False in pandas, so we need to manually process rows that are all None/NaN
-                if (
-                    res_df.isnull().all(axis=1).where(lambda x: x).count() > 1
-                ):  # Dedup rows that are all None/NaN
-                    res_df = res_df.drop(index=res_df.isnull().all(axis=1).index[1:])
-
-                any_null_rows_in_cur_df = cur_df.isnull().all(axis=1).any()
-                null_rows_in_res_df = res_df.isnull().all(axis=1)
-                if operator == INTERSECT:
-                    res_df = res_df[
-                        (res_df.isin(cur_df.values.ravel()).all(axis=1)).values  # IS IN
-                        | (
-                            any_null_rows_in_cur_df & null_rows_in_res_df.values
-                        )  # Rows that are all None/NaN in both sets
-                    ]
-                elif operator == EXCEPT:
-                    # A side-effect of Snowflake difference is that duplicates are removed from the left side
-                    res_df = res_df.drop_duplicates()
-                    sf_types = res_df.sf_types
-
-                    # Two copies of the right side ensures that all rows present there are dropped when keep=False
-                    res_df = pd.concat([res_df, cur_df, cur_df]).drop_duplicates(
-                        keep=False
-                    )
-                    res_df.sf_types = sf_types
-
-                # Compute drop duplicates
-                res_df = res_df.drop_duplicates()
+                right_keys = set(set_row_keys(cur_df))
+                seen = set()
+                positions = []
+                for position, key in enumerate(set_row_keys(res_df)):
+                    if key not in seen and (key in right_keys) == (
+                        operator == INTERSECT
+                    ):
+                        seen.add(key)
+                        positions.append(position)
+                res_df = res_df.iloc[positions]
             else:
                 analyzer.session._conn.log_not_supported_error(
                     external_feature_name=f"SetStatement operator {operator}",
@@ -1609,11 +1624,27 @@ def execute_mock_plan(
         if on is None:
             how = "CROSS"
 
-        result_df = left.merge(
-            right,
-            on=on,
-            how=how.lower(),
-        )
+        if on and how != "CROSS":
+            keys = on if isinstance(on, list) else [on]
+            # pandas matches missing keys to one another. Give rows with any
+            # SQL NULL key a side-specific discriminator so outer joins still
+            # keep them, but they never match rows from the other side.
+            null_tag = uuid.uuid4().hex
+
+            def has_null_key(frame):
+                return frame[keys].apply(lambda col: col.map(_is_sql_null)).any(axis=1)
+
+            result_df = (
+                left.assign(**{null_tag: np.where(has_null_key(left), 1, 0)})
+                .merge(
+                    right.assign(**{null_tag: np.where(has_null_key(right), 2, 0)}),
+                    on=[*keys, null_tag],
+                    how=how.lower(),
+                )
+                .drop(columns=null_tag)
+            )
+        else:
+            result_df = left.merge(right, on=on, how=how.lower())
 
         # Restore sf_types information after merging, there should be better way to do this
         result_df.sf_types.update(left.sf_types)
@@ -1652,9 +1683,13 @@ def execute_mock_plan(
                 ret.sf_type = ColumnType(BooleanType(), True)
                 return ret
 
-            condition = calculate_expression(
-                source_plan.join_condition, result_df, analyzer, expr_to_alias
-            ).fillna(value=False)
+            condition = (
+                calculate_expression(
+                    source_plan.join_condition, result_df, analyzer, expr_to_alias
+                )
+                .astype("boolean")
+                .fillna(False)
+            )
             sf_types = result_df.sf_types
             if "SEMI" in source_plan.join_type.sql:  # left semi
                 result_df = left[outer_join(left)]
@@ -1662,7 +1697,7 @@ def execute_mock_plan(
                 result_df = left[~outer_join(left)]
             elif "LEFT" in source_plan.join_type.sql:  # left outer join
                 # rows from LEFT that did not get matched
-                unmatched_left = left[~outer_join(left)]
+                unmatched_left = left[~outer_join(left)].copy()
                 unmatched_left[right.columns] = None
                 result_df = pd.concat(
                     [result_df[condition], unmatched_left], ignore_index=True
@@ -1672,7 +1707,7 @@ def execute_mock_plan(
                     sf_types[right_column] = ColumnType(ct.datatype, True)
             elif "RIGHT" in source_plan.join_type.sql:  # right outer join
                 # rows from RIGHT that did not get matched
-                unmatched_right = right[~outer_join(right)]
+                unmatched_right = right[~outer_join(right)].copy()
                 unmatched_right[left.columns] = None
                 result_df = pd.concat(
                     [result_df[condition], unmatched_right], ignore_index=True
@@ -1682,10 +1717,10 @@ def execute_mock_plan(
                     sf_types[left_column] = ColumnType(ct.datatype, True)
             elif "OUTER" in source_plan.join_type.sql:  # full outer join
                 # rows from LEFT that did not get matched
-                unmatched_left = left[~outer_join(left)]
+                unmatched_left = left[~outer_join(left)].copy()
                 unmatched_left[right.columns] = None
                 # rows from RIGHT that did not get matched
-                unmatched_right = right[~outer_join(right)]
+                unmatched_right = right[~outer_join(right)].copy()
                 unmatched_right[left.columns] = None
                 result_df = pd.concat(
                     [result_df[condition], unmatched_left, unmatched_right],
@@ -2217,7 +2252,6 @@ def execute_mock_plan(
 
         return result
     elif isinstance(source_plan, TableFunctionJoin):
-
         child_rf = execute_mock_plan(source_plan.children[0], expr_to_alias)
 
         # Because this is a join, need to add original columns as well.
@@ -2374,8 +2408,8 @@ def calculate_expression(
     if isinstance(exp, Not):
         child_column = calculate_expression(
             exp.child, input_data, analyzer, expr_to_alias
-        ).astype(bool)
-        return ~child_column
+        ).astype("boolean")
+        return _nullable_boolean_result(~child_column)
     if isinstance(exp, UnresolvedAttribute):
         return analyzer.analyze(exp, expr_to_alias)
     if isinstance(exp, Literal):
@@ -2430,13 +2464,13 @@ def calculate_expression(
             new_column = left == right
             if left.hasnans and right.hasnans:
                 new_column[
-                    left.apply(lambda x: x is None) & right.apply(lambda x: x is None)
-                ] = True
-                new_column[
-                    left.apply(lambda x: x is not None and np.isnan(x))
-                    & right.apply(lambda x: x is not None and np.isnan(x))
+                    left.map(
+                        lambda x: isinstance(x, (float, np.floating)) and math.isnan(x)
+                    )
+                    & right.map(
+                        lambda x: isinstance(x, (float, np.floating)) and math.isnan(x)
+                    )
                 ] = True  # NaN == NaN evaluates to False in pandas, but True in Snowflake
-                new_column[new_column.isna() | new_column.isnull()] = False
             # Special case when [1,2,3] == (1,2,3) should evaluate to True
             index = left.combine(
                 right,
@@ -2456,17 +2490,15 @@ def calculate_expression(
         elif isinstance(exp, LessThan):
             new_column = left < right
         elif isinstance(exp, And):
-            new_column = (
-                (left & right)
-                if isinstance(input_data, TableEmulator) or not input_data
-                else (left & right) & input_data
-            )
+            logical = left.astype("boolean") & right.astype("boolean")
+            if not isinstance(input_data, TableEmulator) and input_data:
+                logical &= input_data
+            new_column = _nullable_boolean_result(logical)
         elif isinstance(exp, Or):
-            new_column = (
-                (left | right)
-                if isinstance(input_data, TableEmulator) or not input_data
-                else (left | right) & input_data
-            )
+            logical = left.astype("boolean") | right.astype("boolean")
+            if not isinstance(input_data, TableEmulator) and input_data:
+                logical &= input_data
+            new_column = _nullable_boolean_result(logical)
         elif isinstance(exp, EqualNullSafe):
             either_isna = left.isna() | right.isna() | left.isnull() | right.isnull()
             both_isna = (left.isna() & right.isna()) | (left.isnull() & right.isnull())
@@ -2490,6 +2522,20 @@ def calculate_expression(
                 internal_feature_name=type(exp).__name__,
                 raise_error=NotImplementedError,
             )
+        if isinstance(
+            exp,
+            (
+                EqualTo,
+                NotEqualTo,
+                GreaterThanOrEqual,
+                GreaterThan,
+                LessThanOrEqual,
+                LessThan,
+            ),
+        ):
+            nulls = left.map(_is_sql_null) | right.map(_is_sql_null)
+            if nulls.any():
+                new_column = _nullable_boolean_result(new_column.mask(nulls))
         return new_column
     elif isinstance(exp, ColumnSum):
         cols = [
