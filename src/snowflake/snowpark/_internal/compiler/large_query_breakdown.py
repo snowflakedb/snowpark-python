@@ -40,6 +40,7 @@ from snowflake.snowpark._internal.analyzer.unary_plan_node import (
     CreateViewCommand,
     Distinct,
     Pivot,
+    Resample,
     Sample,
     Sort,
     Unpivot,
@@ -514,9 +515,10 @@ class LargeQueryBreakdown:
 
         If the node contains a SnowflakePlan, we check its source plan recursively.
         """
-        # Pivot/Unpivot, Sort, and GroupBy+Aggregate are pipeline breakers.
+        # Pivot/Unpivot, Resample, Sort, and GroupBy+Aggregate are pipeline breakers.
         if isinstance(
-            node, (Pivot, Unpivot, Sort, Aggregate, WithQueryBlock, Distinct)
+            node,
+            (Pivot, Unpivot, Resample, Sort, Aggregate, WithQueryBlock, Distinct),
         ):
             return True
 

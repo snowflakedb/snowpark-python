@@ -1728,6 +1728,40 @@ def unpivot_statement(
     )
 
 
+def resample_statement(
+    using: str,
+    increment_by: str,
+    partition_by: List[str],
+    metadata_columns: List[str],
+    child: str,
+    child_uuid: Optional[str] = None,
+) -> str:
+    UUID = format_uuid(child_uuid)
+    clauses = ["USING " + using, "INCREMENT BY " + increment_by]
+    if partition_by:
+        clauses.append("PARTITION BY " + COMMA.join(partition_by))
+    if metadata_columns:
+        clauses.append("METADATA_COLUMNS " + COMMA.join(metadata_columns))
+    return (
+        SELECT
+        + STAR
+        + FROM
+        + LEFT_PARENTHESIS
+        + NEW_LINE
+        + UUID
+        + child
+        + NEW_LINE
+        + UUID
+        + RIGHT_PARENTHESIS
+        + NEW_LINE
+        + "RESAMPLE"
+        + LEFT_PARENTHESIS
+        + (NEW_LINE + TAB).join(["", *clauses])
+        + NEW_LINE
+        + RIGHT_PARENTHESIS
+    )
+
+
 def rename_statement(column_map: Dict[str, str], child: str) -> str:
     return (
         SELECT

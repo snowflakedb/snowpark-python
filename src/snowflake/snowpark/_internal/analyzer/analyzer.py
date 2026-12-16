@@ -11,6 +11,7 @@ from snowflake.connector import IntegrityError
 
 import snowflake.snowpark
 from snowflake.snowpark._internal.analyzer.analyzer_utils import (
+    AS,
     alias_expression,
     binary_arithmetic_expression,
     block_expression,
@@ -156,6 +157,7 @@ from snowflake.snowpark._internal.analyzer.unary_plan_node import (
     Pivot,
     Project,
     Rename,
+    Resample,
     Sample,
     SampleBy,
     Sort,
@@ -1398,6 +1400,20 @@ class Analyzer:
 
             assert plan is not None
             return plan
+
+        if isinstance(logical_plan, Resample):
+            alias_map = df_aliased_col_name_to_real_col_name
+            return self.plan_builder.resample(
+                self.analyze(logical_plan.using, alias_map),
+                logical_plan.increment_by,
+                [self.analyze(e, alias_map) for e in logical_plan.partition_by],
+                [
+                    f"{function}{AS}{alias}" if alias else function
+                    for function, alias in logical_plan.metadata_columns
+                ],
+                resolved_children[logical_plan.child],
+                logical_plan,
+            )
 
         if isinstance(logical_plan, Unpivot):
             return self.plan_builder.unpivot(

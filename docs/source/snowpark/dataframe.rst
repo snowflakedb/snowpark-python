@@ -73,6 +73,7 @@ DataFrame
     DataFrame.randomSplit
     DataFrame.random_split
     DataFrame.rename
+    DataFrame.resample
     DataFrame.replace
     DataFrame.rollup
     DataFrame.sample
