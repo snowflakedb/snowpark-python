@@ -14,6 +14,12 @@ from snowflake.snowpark._internal.analyzer.table_function import (
     PosArgumentsTableFunction,
 )
 from snowflake.snowpark.functions import (
+    bitmap_and,
+    bitmap_and_agg,
+    bitmap_count,
+    bitmap_or,
+    bitmap_or_agg,
+    bitmap_to_array,
     approx_percentile,
     approx_percentile_accumulate,
     approx_percentile_combine,
@@ -630,3 +636,20 @@ def test_strtok_split_to_table_call():
     assert tf.name == "strtok_split_to_table"
     assert len(tf.arguments) == 2
     assert len(strtok_split_to_table("a").arguments) == 1
+
+
+@pytest.mark.parametrize(
+    "func, args",
+    [
+        (bitmap_count, ("a",)),
+        (bitmap_and, ("a", "b")),
+        (bitmap_or, ("a", "b")),
+        (bitmap_and_agg, ("a",)),
+        (bitmap_or_agg, ("a",)),
+        (bitmap_to_array, ("a",)),
+    ],
+)
+def test_bitmap_functions_expression(func, args):
+    expr = func(*args)._expression
+    assert expr.name == func.__name__
+    assert len(expr.children) == len(args)
