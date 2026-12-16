@@ -9,10 +9,16 @@ import pytest
 from snowflake.snowpark.exceptions import SnowparkSQLException
 from snowflake.snowpark.functions import col
 
-pytestmark = pytest.mark.skipif(
-    "config.getoption('local_testing_mode', default=False)",
-    reason="RESAMPLE is not supported in Local Testing",
-)
+pytestmark = [
+    pytest.mark.skipif(
+        "config.getoption('local_testing_mode', default=False)",
+        reason="RESAMPLE is not supported in Local Testing",
+    ),
+    pytest.mark.skipif(
+        "config.getoption('enable_ast', default=False)",
+        reason="DataFrame.resample doesn't support AST yet",
+    ),
+]
 
 T0 = datetime.datetime(2024, 1, 1, 0, 0, 0)
 
