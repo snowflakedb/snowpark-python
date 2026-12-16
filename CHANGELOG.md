@@ -9,6 +9,23 @@
 - Added support for the following functions in `functions.py`:
   - `try_to_file`
   - `fl_filter_pages`
+  - `approx_top_k`
+  - `approx_top_k_accumulate`
+  - `approx_top_k_combine`
+  - `approx_top_k_estimate`
+  - `approximate_jaccard_index`
+  - `approximate_similarity`
+  - `datasketches_hll`
+  - `datasketches_hll_accumulate`
+  - `datasketches_hll_combine`
+  - `datasketches_hll_estimate`
+  - `hll_accumulate`
+  - `hll_combine`
+  - `hll_estimate`
+  - `hll_export`
+  - `hll_import`
+  - `minhash`
+  - `minhash_combine`
 - `to_file` now accepts an optional second argument `relative_path` for the `(stage_name, relative_path)` form, and a `dict` literal for the metadata-object form.
 - Added Python custom data sources (private preview), following PySpark's Python Data Source API. Implement `snowflake.snowpark.datasource.DataSource` and `DataSourceReader`, register the data source with `Session.datasource.register()`, and read it with `session.read.format(...).load()`. `read()` runs on the client, and the data is loaded into a temporary table. Reads inside Snowflake are not supported yet, and custom data sources are not supported in local testing.
 
