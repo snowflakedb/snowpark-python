@@ -49,6 +49,8 @@ Snowpark Session
       Session.create_async_job
       Session.create_dataframe
       Session.directory
+      Session.dynamic_table_refresh_boundary
+      Session.error_table
       Session.flatten
       Session.generator
       Session.getActiveSession

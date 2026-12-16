@@ -3117,6 +3117,118 @@ class Session:
         return t
 
     @publicapi
+    def error_table(
+        self,
+        name: Union[str, Iterable[str]],
+        _emit_ast: bool = True,
+    ) -> DataFrame:
+        """
+        Returns a DataFrame that reads the error table of a base table, using ``ERROR_TABLE( <base_table_name> )``.
+        The base table needs error logging enabled, and your role needs the SELECT and SELECT ERROR TABLE privileges
+        on it (or must own it). The error table is read-only, so the result is a :class:`DataFrame`, not a :class:`Table`.
+
+        Args:
+            name: A string or list of strings that specify the base table name or
+                fully-qualified object identifier (database name, schema name, and table name).
+
+        See `ERROR_TABLE <https://docs.snowflake.com/en/sql-reference/constructs/from>`_.
+
+        Examples::
+
+            >>> df = session.create_dataframe([[1]], schema=["a"])
+            >>> df.write.save_as_table("my_base_table", mode="overwrite", table_type="temporary")
+            >>> _ = session.sql("ALTER TABLE my_base_table SET ERROR_LOGGING = TRUE").collect()
+            >>> session.error_table("my_base_table").collect()
+            []
+        """
+        name = self._join_object_name(name)
+        return self.sql(f"SELECT * FROM ERROR_TABLE({name})", _emit_ast=_emit_ast)
+
+    @publicapi
+    def dynamic_table_refresh_boundary(
+        self,
+        name: Union[str, Iterable[str]],
+        _emit_ast: bool = True,
+        *,
+        time_travel_mode: Optional[Literal["at", "before"]] = None,
+        statement: Optional[str] = None,
+        offset: Optional[int] = None,
+        timestamp: Optional[Union[str, datetime.datetime]] = None,
+        timestamp_type: Optional[Union[str, TimestampTimeZone]] = None,
+        stream: Optional[str] = None,
+        changes: Optional[Literal["default", "append_only"]] = None,
+        end_statement: Optional[str] = None,
+        end_offset: Optional[int] = None,
+        end_timestamp: Optional[Union[str, datetime.datetime]] = None,
+        end_timestamp_type: Optional[Union[str, TimestampTimeZone]] = None,
+    ) -> DataFrame:
+        """
+        Returns a DataFrame that reads a table, view or dynamic table through
+        ``DYNAMIC_TABLE_REFRESH_BOUNDARY( <object_name> )``. In the definition of a dynamic table, this decouples the
+        refresh of the upstream dynamic tables reachable through the object from the refresh of the downstream dynamic table.
+        Outside of a dynamic table definition it has no effect and the object is read normally.
+
+        The time travel and change-tracking arguments are the same as in :meth:`table`.
+
+        Args:
+            name: A string or list of strings that specify the object name or
+                fully-qualified object identifier (database name, schema name, and object name).
+            time_travel_mode: Time travel mode, either 'at' or 'before'.
+            statement: Query ID for time travel.
+            offset: Negative integer representing seconds in the past for time travel.
+            timestamp: Timestamp string or datetime object.
+            timestamp_type: Type of timestamp interpretation ('NTZ', 'LTZ', or 'TZ').
+            stream: Stream name for time travel.
+            changes: ``'default'`` or ``'append_only'``. Reads the changes made to the object, see :meth:`table`.
+            end_statement: Query ID that sets the end of the changes. Requires ``changes``.
+            end_offset: Zero or a negative integer representing seconds in the past that sets the end of the changes.
+            end_timestamp: Timestamp string or datetime object that sets the end of the changes.
+            end_timestamp_type: Type of ``end_timestamp`` interpretation ('NTZ', 'LTZ', or 'TZ').
+
+        See `DYNAMIC_TABLE_REFRESH_BOUNDARY <https://docs.snowflake.com/en/sql-reference/constructs/from>`_.
+
+        Examples::
+
+            >>> df = session.create_dataframe([[1], [2]], schema=["a"])
+            >>> df.write.save_as_table("my_upstream_table", mode="overwrite", table_type="temporary")
+            >>> session.dynamic_table_refresh_boundary("my_upstream_table").sort("a").collect()
+            [Row(A=1), Row(A=2)]
+            >>> session.dynamic_table_refresh_boundary("my_upstream_table", time_travel_mode="at", offset=-3600) # doctest: +SKIP
+            >>> # Decouple the refresh of an upstream dynamic table from the one defined here.
+            >>> session.dynamic_table_refresh_boundary("my_upstream_dt").create_or_replace_dynamic_table("my_dt", warehouse="my_wh", lag="1 hour") # doctest: +SKIP
+        """
+        name = self._join_object_name(name)
+        time_travel_config = TimeTravelConfig.validate_and_normalize_params(
+            time_travel_mode=time_travel_mode,
+            statement=statement,
+            offset=offset,
+            timestamp=timestamp,
+            timestamp_type=timestamp_type,
+            stream=stream,
+            changes=changes,
+            end_statement=end_statement,
+            end_offset=end_offset,
+            end_timestamp=end_timestamp,
+            end_timestamp_type=end_timestamp_type,
+        )
+        time_travel_text = (
+            time_travel_config.generate_sql_clause()
+            if time_travel_config is not None
+            else ""
+        )
+        return self.sql(
+            f"SELECT * FROM DYNAMIC_TABLE_REFRESH_BOUNDARY({name}){time_travel_text}",
+            _emit_ast=_emit_ast,
+        )
+
+    @staticmethod
+    def _join_object_name(name: Union[str, Iterable[str]]) -> str:
+        if not isinstance(name, str) and isinstance(name, Iterable):
+            name = ".".join(name)
+        validate_object_name(name)
+        return name
+
+    @publicapi
     def table_function(
         self,
         func_name: Union[str, List[str], Callable[..., Any], TableFunctionCall],
