@@ -21,7 +21,14 @@ from snowflake.snowpark.context import (
     _PYPI_SHARED_REPOSITORY,
 )
 from snowflake.snowpark.exceptions import SnowparkClientException
-from snowflake.snowpark.types import StructType, StructField, StringType, IntegerType
+from snowflake.snowpark.types import (
+    DecimalType,
+    DoubleType,
+    IntegerType,
+    StringType,
+    StructField,
+    StructType,
+)
 
 
 @pytest.mark.parametrize(
@@ -1240,6 +1247,40 @@ def test_local_ingestion_raises_when_upload_fails_while_fetch_threads_wait():
     # the fetch threads really ran and blocked on the full queue until the upload failure stopped them
     assert len(read_calls) == 2
     assert full_events
+
+
+@pytest.mark.parametrize(
+    "java_type, precision, scale, expected",
+    [
+        ("java.math.BigDecimal", 0, -127, DecimalType(38, 18)),  # Oracle NUMBER
+        ("java.math.BigDecimal", 126, -127, DoubleType()),  # Oracle FLOAT
+        ("java.math.BigDecimal", 0, 0, DecimalType(38, 18)),  # Postgres numeric
+        ("java.math.BigDecimal", 10, 2, DecimalType(10, 2)),
+        ("java.math.BigDecimal", 50, 10, DecimalType(38, 10)),  # keeps the scale
+        ("java.math.BigDecimal", 5, -2, DecimalType(38, 0)),  # NUMBER(5, -2)
+        ("java.math.BigDecimal", 2, 5, DecimalType(38, 5)),  # NUMBER(2, 5)
+        ("java.math.BigDecimal", None, None, DecimalType(38, 0)),
+        ("java.math.BigDecimal", None, 4, DecimalType(38, 4)),
+        ("java.math.BigDecimal", 50, 40, DecimalType(38, 0)),  # scale above 38
+        # integer types never gain a fraction, even without a reported precision
+        ("java.lang.Long", 0, 0, DecimalType(38, 0)),
+        ("java.math.BigInteger", 0, -127, DecimalType(38, 0)),
+        ("java.lang.Integer", 10, 0, DecimalType(10, 0)),
+    ],
+)
+def test_jdbc_numeric_type_mapping(java_type, precision, scale, expected):
+    """SNOW-4537763: unconstrained numerics used to be truncated to DECIMAL(38, 0)."""
+    client = JDBC(
+        session=Mock(),
+        url="jdbc:oracle:thin:@host:1521/db",
+        table_or_query="T",
+        external_access_integration="EAI",
+        imports=[],
+        is_query=False,
+        secret="cred",
+    )
+    client.raw_schema = [("N", "NUMERIC", java_type, precision, scale, True)]
+    assert client.to_snow_type().fields[0].datatype == expected
 
 
 @pytest.mark.parametrize(
