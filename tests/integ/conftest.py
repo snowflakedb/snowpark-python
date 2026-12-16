@@ -540,6 +540,10 @@ DF_TRACE_SETTINGS = [
         id="nosimplifier-nocte-multiline",
     ),
     pytest.param(
+        dict(simplifier=False, cte=True, multiline=True),
+        id="nosimplifier-cte-multiline",
+    ),
+    pytest.param(
         dict(simplifier=True, cte=False, multiline=False),
         id="simplifier-nocte-singleline",
     ),
