@@ -9,11 +9,6 @@ from snowflake.snowpark._internal.utils import TempObjectType
 from snowflake.snowpark.functions import col, lit
 from tests.utils import Utils
 
-pytestmark = pytest.mark.skipif(
-    "config.getoption('local_testing_mode', default=False)",
-    reason="multi-table insert is not supported in local testing",
-)
-
 
 @pytest.fixture(scope="module")
 def df(session):
@@ -37,6 +32,13 @@ def counts(result):
     return list(result[0])
 
 
+skip_local = pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="multi-table insert is not supported in local testing",
+)
+
+
+@skip_local
 def test_insert_all_unconditional(session, df, tables):
     t1, t2, _ = tables
     result = df.write.insert_all([t1, (t2, {"b": col("b") * 2, "a": lit(0)})])
@@ -49,6 +51,7 @@ def test_insert_all_unconditional(session, df, tables):
     )
 
 
+@skip_local
 def test_insert_all_overwrite(session, df, tables):
     t1, t2, _ = tables
     df.write.insert_all([t1, t2])
@@ -60,6 +63,7 @@ def test_insert_all_overwrite(session, df, tables):
     assert session.table(t2).count() == 4
 
 
+@skip_local
 def test_insert_all_conditional(session, df, tables):
     t1, t2, t3 = tables
     result = df.write.insert_all(
@@ -72,6 +76,7 @@ def test_insert_all_conditional(session, df, tables):
     Utils.check_answer(session.table(t3), [Row(1, 10)])
 
 
+@skip_local
 def test_insert_first(session, df, tables):
     t1, t2, t3 = tables
     result = df.write.insert_first(
@@ -90,12 +95,14 @@ def test_insert_first(session, df, tables):
     assert session.table(t3).count() == 1
 
 
+@skip_local
 def test_multi_table_insert_with_statement_params(session, df, tables):
     t1, _, _ = tables
     result = df.write.insert_all([t1], statement_params={"SF_PARTNER": "FAKE_PARTNER"})
     assert counts(result) == [4]
 
 
+@skip_local
 def test_multi_table_insert_negative(session, df, tables):
     t1, t2, _ = tables
     with pytest.raises(TypeError, match="targets must be a list"):
@@ -114,3 +121,28 @@ def test_multi_table_insert_negative(session, df, tables):
         df.write.insert_all([(t1, {})])
     with pytest.raises(ValueError, match="must not be empty"):
         df.write.insert_all([(col("a") > 1, [])])
+
+
+@skip_local
+def test_multi_table_insert_not_supported_with_ast(session, df, tables):
+    original = session.ast_enabled
+    session.ast_enabled = True
+    try:
+        with pytest.raises(NotImplementedError, match="AST"):
+            df.write.insert_all([tables[0]])
+        with pytest.raises(NotImplementedError, match="AST"):
+            df.write.insert_first([(col("a") > 1, tables[0])])
+    finally:
+        session.ast_enabled = original
+
+
+@pytest.mark.skipif(
+    "not config.getoption('local_testing_mode', default=False)",
+    reason="local testing only",
+)
+def test_multi_table_insert_not_supported_in_local_testing(session):
+    df = session.create_dataframe([[1, 10]], schema=["a", "b"])
+    with pytest.raises(NotImplementedError):
+        df.write.insert_all(["t1"])
+    with pytest.raises(NotImplementedError):
+        df.write.insert_first([(col("a") > 0, "t1")])
