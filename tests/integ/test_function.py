@@ -857,10 +857,12 @@ def test_search(session):
     assert ids(search("a", "the king", search_mode="EXACT")) == [1, 2]
     # column list
     assert ids(search(["a", "b"], "queen")) == [1, 2]
-    assert ids(search([col("a"), "b"], "queen castle", search_mode="AND")) == [1]
-    assert ids(search([col("a"), "b"], "king hearts", search_mode="AND")) == [2]
+    assert ids(search([col("a"), "b"], "queen hearts", search_mode="AND")) == [2]
+    # In the AND mode, all tokens must match in the same column.
+    assert ids(search([col("a"), "b"], "queen castle", search_mode="AND")) == []
     # wildcard
     assert ids(search("*", "knight")) == [3]
+    assert ids(search(df["*"], "knight")) == [3]
     # analyzers
     assert ids(search("b", "horse")) == [3]
     assert ids(search("b", "horse", analyzer="NO_OP_ANALYZER")) == []

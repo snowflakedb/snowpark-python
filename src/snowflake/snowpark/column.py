@@ -140,6 +140,11 @@ def _to_col_if_str(col: ColumnOrName, func_name: str) -> "Column":
         )
 
 
+def _check_escape(escape: Optional[str], func_name: str) -> None:
+    if escape is not None and not isinstance(escape, str):
+        raise TypeError(f"'{func_name}' expected str for escape, got: {type(escape)}")
+
+
 def _to_col_if_str_or_int(col: Union[ColumnOrName, int], func_name: str) -> "Column":
     if isinstance(col, Column):
         return col
@@ -1154,6 +1159,7 @@ class Column:
 
         Examples::
 
+            >>> from snowflake.snowpark.functions import col
             >>> df = session.create_dataframe([["Jane Doe"], ["JANE SMITH"], ["John Doe"], ["50% off"]], schema=["name"])
             >>> df.filter(col("name").ilike("jane%")).sort("name").collect()
             [Row(NAME='JANE SMITH'), Row(NAME='Jane Doe')]
@@ -1165,6 +1171,7 @@ class Column:
         For details, see the Snowflake documentation on
         `ILIKE <https://docs.snowflake.com/en/sql-reference/functions/ilike>`_.
         """
+        _check_escape(escape, "ilike")
         args = [self, pattern] + ([escape] if escape is not None else [])
         expr = None
         if _emit_ast:
@@ -1186,6 +1193,7 @@ class Column:
         escape: Optional[str],
         _emit_ast: bool,
     ) -> "Column":
+        _check_escape(escape, operator.lower().replace(" ", "_"))
         patterns = tuple(parse_positional_args_to_list(*patterns))
         if not patterns:
             raise ValueError(f"{operator} requires at least one pattern.")
@@ -1224,6 +1232,7 @@ class Column:
 
         Example::
 
+            >>> from snowflake.snowpark.functions import col
             >>> df = session.create_dataframe([["Jane Doe"], ["jane doe"], ["John Smith"]], schema=["name"])
             >>> df.filter(col("name").like_any("Jane%", "%Smith")).sort("name").collect()
             [Row(NAME='Jane Doe'), Row(NAME='John Smith')]
@@ -1251,6 +1260,7 @@ class Column:
 
         Example::
 
+            >>> from snowflake.snowpark.functions import col
             >>> df = session.create_dataframe([["Jane Doe"], ["Jane Smith"], ["John Doe"]], schema=["name"])
             >>> df.filter(col("name").like_all("%Doe", "J%")).sort("name").collect()
             [Row(NAME='Jane Doe'), Row(NAME='John Doe')]
@@ -1280,6 +1290,7 @@ class Column:
 
         Example::
 
+            >>> from snowflake.snowpark.functions import col
             >>> df = session.create_dataframe([["Jane Doe"], ["jane doe"], ["John Smith"]], schema=["name"])
             >>> df.filter(col("name").ilike_any("JANE%", "%SMITH")).sort("name").collect()
             [Row(NAME='Jane Doe'), Row(NAME='John Smith'), Row(NAME='jane doe')]

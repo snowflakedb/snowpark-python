@@ -3083,7 +3083,9 @@ def search(
             ``"UNICODE_ANALYZER"`` or ``"NO_OP_ANALYZER"``.
         search_mode: How the tokens must match: ``"OR"`` (default; any token),
             ``"AND"`` (all tokens), ``"PHRASE"`` (all tokens, adjacent and in order) or
-            ``"EXACT"`` (like ``"PHRASE"``, with delimiters matching exactly).
+            ``"EXACT"`` (like ``"PHRASE"``, with delimiters matching exactly). In the
+            ``"AND"``, ``"PHRASE"`` and ``"EXACT"`` modes, all tokens must match in the same
+            column.
 
     Examples::
         >>> df = session.create_dataframe(
@@ -3114,15 +3116,14 @@ def search(
         if not search_data:
             raise ValueError("search_data must contain at least one column.")
         cols = [_to_col_if_str(c, "search") for c in search_data]
-        data = (
-            cols[0]
-            if len(cols) == 1
-            else Column(
-                MultipleExpression([c._expression for c in cols]), _emit_ast=False
-            )
-        )
     else:
-        data = _to_col_if_str(search_data, "search")
+        cols = [_to_col_if_str(search_data, "search")]
+    # SEARCH requires parentheses around multiple columns, "*" and "table.*".
+    data = (
+        cols[0]
+        if len(cols) == 1 and not isinstance(cols[0]._expression, Star)
+        else Column(MultipleExpression([c._expression for c in cols]), _emit_ast=False)
+    )
     args = [data, lit(search_string, _emit_ast=False)]
     if analyzer is not None:
         args.append(

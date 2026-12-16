@@ -8,6 +8,7 @@ from typing import Union
 import pytest
 
 from snowflake.snowpark import Column
+from snowflake.snowpark._internal.analyzer.expression import Star
 from snowflake.snowpark._internal.analyzer.table_function import (
     NamedArgumentsTableFunction,
     PosArgumentsTableFunction,
@@ -574,6 +575,10 @@ def test_like_any_all_sql():
     )
     with pytest.raises(ValueError, match="requires at least one pattern"):
         col("a").like_any()
+    with pytest.raises(TypeError, match="expected str for escape"):
+        col("a").like_any("x%", escape=col("e"))
+    with pytest.raises(TypeError, match="expected str for escape"):
+        col("a").ilike("x%", escape=col("e"))
 
 
 def test_search_sql():
@@ -584,8 +589,10 @@ def test_search_sql():
         """search(("A", "B"), 'x', ANALYZER => 'NO_OP_ANALYZER', SEARCH_MODE => 'AND')"""
     )
     assert _analyze_sql(search("*", "x", search_mode="PHRASE")) == (
-        """search(*, 'x', SEARCH_MODE => 'PHRASE')"""
+        """search((*), 'x', SEARCH_MODE => 'PHRASE')"""
     )
+    star = Column(Star([col("a")._expression, col("b")._expression]))
+    assert _analyze_sql(search(star, "x")) == """search(("A","B"), 'x')"""
     with pytest.raises(ValueError, match="at least one column"):
         search([], "x")
 
