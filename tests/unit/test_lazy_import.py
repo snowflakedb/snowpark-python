@@ -97,6 +97,9 @@ def _connector_imports_pandas() -> bool:
     return result.returncode != 0
 
 
+# Every released snowflake-connector-python imports pandas in snowflake.connector.options, so
+# this skips in CI today. Remove the skip once CI installs a connector release that includes
+# snowflake-eng/snowflake-connector-python#86 (SNOW-4580987).
 requires_lazy_connector = pytest.mark.skipif(
     _connector_imports_pandas(),
     reason="The installed snowflake-connector-python imports pandas itself",
@@ -135,9 +138,33 @@ def test_pandas_types_and_literals_still_work():
         assert issubclass(PandasDataFrame, pd.DataFrame)
         assert tu.python_type_to_snow_type(PandasSeries[int])[0] == T.PandasSeriesType(T.LongType())
         assert tu.python_type_to_snow_type(pd.Series)[0] == T.PandasSeriesType(None)
-        assert tu.PYTHON_TO_SNOW_TYPE_MAPPINGS.get(np.float64) is T.DecimalType
-        assert tu.PYTHON_TO_SNOW_TYPE_MAPPINGS.get(type(pd.NaT)) is T.TimestampType
+        # The numpy and pandas entries are added on the first lookup miss; they must match
+        # the eagerly built mapping of earlier releases.
+        assert tu.infer_type(np.float64(1.5)) == T.DecimalType(38, 18)
+        assert tu.infer_type(pd.NaT) == T.TimestampType()
+        assert tu.python_type_to_snow_type(np.float64)[0] == T.DecimalType(38, 0)
+        assert tu.python_type_to_snow_type(type(pd.NaT))[0] == T.TimestampType()
+        assert tu.PYTHON_TO_SNOW_TYPE_MAPPINGS[np.float64] is T.DecimalType
+        assert tu.PYTHON_TO_SNOW_TYPE_MAPPINGS[type(pd.NaT)] is T.TimestampType
         assert isinstance(pd.NaT, tu.VALID_PYTHON_TYPES_FOR_LITERAL_VALUE)
+        """
+    )
+
+
+def test_star_import_includes_pandas_types():
+    _run_in_fresh_interpreter(
+        """
+        import pandas as pd
+
+        import snowflake.snowpark.types as T
+        from snowflake.snowpark.types import *
+
+        assert issubclass(PandasSeries, pd.Series)
+        assert issubclass(PandasDataFrame, pd.DataFrame)
+        PandasSeries[int]
+        assert StructType is T.StructType
+        assert "PandasSeries" in dir(T)
+        assert "PandasDataFrame" in dir(T)
         """
     )
 

@@ -24,7 +24,10 @@ from pandas._typing import AggFuncType
 from pandas.api.types import is_scalar
 
 from snowflake.snowpark import functions
-from snowflake.snowpark._internal.type_utils import PYTHON_TO_SNOW_TYPE_MAPPINGS
+from snowflake.snowpark._internal.type_utils import (
+    PYTHON_TO_SNOW_TYPE_MAPPINGS,
+    _add_lazy_type_mappings,
+)
 from collections.abc import Mapping
 from snowflake.snowpark._internal.udf_utils import (
     get_types_from_type_hints,
@@ -1670,7 +1673,9 @@ def deduce_return_type_from_function(
         return ArrayType()
     elif isinstance(func, dict):
         return MapType()
-    elif func in PYTHON_TO_SNOW_TYPE_MAPPINGS:
+    elif func in PYTHON_TO_SNOW_TYPE_MAPPINGS or (
+        _add_lazy_type_mappings() and func in PYTHON_TO_SNOW_TYPE_MAPPINGS
+    ):
         return PYTHON_TO_SNOW_TYPE_MAPPINGS[func]()
     else:
         # handle special case 'object' type, in this case use Variant Type.

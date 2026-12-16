@@ -1311,3 +1311,20 @@ def __getattr__(name: str):
                 _define_pandas_types()
         return globals()[name]
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+_LAZY_PANDAS_TYPE_NAMES = (
+    ["PandasSeries", "PandasDataFrame"] if installed_pandas else []
+)
+
+
+def __dir__():
+    return sorted(set(globals()) | set(_LAZY_PANDAS_TYPE_NAMES))
+
+
+# Keep the star-import behavior of a module without __all__ (every public name), plus the
+# lazily defined pandas types. Only star-importers pay for the pandas import.
+# This must stay at the end of the module so that it sees every name defined above.
+__all__ = [
+    name for name in globals() if not name.startswith("_")
+] + _LAZY_PANDAS_TYPE_NAMES
