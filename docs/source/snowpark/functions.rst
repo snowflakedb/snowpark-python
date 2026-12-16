@@ -315,6 +315,8 @@ Functions
     is_null_value
     is_object
     is_real
+    is_instance_role_in_session
+    is_organization_user_group_in_session
     is_role_in_session
     is_time
     is_timestamp_ltz
@@ -443,6 +445,7 @@ Functions
     seq4
     seq8
     sequence
+    set_sys_context
     service
     sha1
     sha1_binary
@@ -542,6 +545,7 @@ Functions
     substring
     sum
     sum_distinct
+    sys_context
     sysdate
     systimestamp
     system_reference

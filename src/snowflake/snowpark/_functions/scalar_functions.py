@@ -495,6 +495,114 @@ def is_role_in_session(role: ColumnOrName, _emit_ast: bool = True) -> Column:
 
 
 @publicapi
+def is_instance_role_in_session(
+    instance_name: ColumnOrName,
+    instance_role_name: ColumnOrName,
+    _emit_ast: bool = True,
+) -> Column:
+    """
+    Returns True if the active primary or secondary roles of the current session inherit the specified
+    instance role; otherwise, returns False.
+
+    Args:
+        instance_name (ColumnOrName): A Column or column name containing the (qualified) name of the instance,
+            for example a class instance.
+        instance_role_name (ColumnOrName): A Column or column name containing the name of the instance role.
+
+    Example::
+
+        >>> from snowflake.snowpark.functions import lit
+        >>> df = session.create_dataframe([1])
+        >>> result = df.select(is_instance_role_in_session(lit("my_db.my_schema.my_instance"), lit("user"))).collect()  # doctest: +SKIP
+    """
+    instance = _to_col_if_str(instance_name, "is_instance_role_in_session")
+    role = _to_col_if_str(instance_role_name, "is_instance_role_in_session")
+    return builtin("is_instance_role_in_session", _emit_ast=_emit_ast)(instance, role)
+
+
+@publicapi
+def is_organization_user_group_in_session(role: str, _emit_ast: bool = True) -> Column:
+    """
+    Returns True if the active primary or secondary roles of the current session inherit the specified role
+    and the role is linked to an organization user group; otherwise, returns False.
+
+    Args:
+        role: The role name, matching the case in which Snowflake stores it. Snowflake requires a constant,
+            so a Python string is sent as a string literal and columns are not supported.
+
+    Example::
+
+        >>> df = session.create_dataframe([1])
+        >>> df.select(is_organization_user_group_in_session("PUBLIC").alias("r")).collect()
+        [Row(R=False)]
+    """
+    return builtin("is_organization_user_group_in_session", _emit_ast=_emit_ast)(role)
+
+
+@publicapi
+def sys_context(
+    namespace: str,
+    property_or_function: str,
+    *args: Union[str, Column],
+    _emit_ast: bool = True,
+) -> Column:
+    """
+    Returns the value of a property, or the result of a function, in a ``SNOWFLAKE$...`` context namespace
+    (for example ``SNOWFLAKE$SESSION``, ``SNOWFLAKE$ENVIRONMENT`` or ``SNOWFLAKE$SESSION_ATTRIBUTES``).
+    Without ``args`` the property is retrieved; with ``args`` the function is called with them, for example
+    ``sys_context("SNOWFLAKE$SESSION", "IS_ROLE_ACTIVATED", "PUBLIC")``.
+    The result is a VARCHAR (or NULL); cast it, for example with ``.cast("boolean")``, if another type is needed.
+    Use :func:`set_sys_context` to set values in the ``SNOWFLAKE$SESSION_ATTRIBUTES`` namespace.
+
+    Args:
+        namespace: The name of the context namespace. A Python string is sent as a string literal.
+        property_or_function: The name of the property or function. A Python string is sent as a string literal.
+        args: Arguments of the function. Python strings are sent as string literals; use a
+            :class:`~snowflake.snowpark.Column` to pass a column.
+
+    Example::
+
+        >>> df = session.create_dataframe([1])
+        >>> df.select(sys_context("SNOWFLAKE$SESSION", "IS_ROLE_ACTIVATED", "PUBLIC").cast("boolean").alias("r")).collect()
+        [Row(R=True)]
+        >>> result = df.select(sys_context("SNOWFLAKE$ENVIRONMENT", "REGION")).collect()
+        >>> assert result[0][0] is not None
+    """
+    return builtin("sys_context", _emit_ast=_emit_ast)(
+        namespace, property_or_function, *args
+    )
+
+
+@publicapi
+def set_sys_context(
+    namespace: str,
+    key: str,
+    value: Union[str, Column],
+    _emit_ast: bool = True,
+) -> Column:
+    """
+    Sets a context value. With the ``SNOWFLAKE$SESSION_ATTRIBUTES`` namespace the value is an immutable session
+    attribute (setting an existing attribute fails) that can be read with :func:`sys_context`, and the result
+    is always NULL. With any other namespace the value is stored as a session variable and the previous value
+    (or NULL) is returned. Namespaces and keys are case-sensitive.
+
+    Args:
+        namespace: The namespace. A Python string is sent as a string literal.
+        key: The attribute or variable name. A Python string is sent as a string literal.
+        value: The value, a Python string (sent as a string literal) or a :class:`~snowflake.snowpark.Column`.
+
+    Example::
+
+        >>> df = session.create_dataframe([1])
+        >>> df.select(set_sys_context("snowpark_doctest", "k", "v1")).collect()  # doctest: +SKIP
+        [Row(SET_SYS_CONTEXT('SNOWPARK_DOCTEST', 'K', 'V1')=None)]
+        >>> df.select(sys_context("snowpark_doctest", "k").alias("r")).collect()  # doctest: +SKIP
+        [Row(R='v1')]
+    """
+    return builtin("set_sys_context", _emit_ast=_emit_ast)(namespace, key, value)
+
+
+@publicapi
 def getvariable(name: str, _emit_ast: bool = True) -> Column:
     """
     Retrieves the value of a session variable by its name.
