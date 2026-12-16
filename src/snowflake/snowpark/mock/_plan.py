@@ -91,6 +91,7 @@ from snowflake.snowpark._internal.analyzer.expression import (
     InExpression,
     Interval,
     Like,
+    LikeAnyAll,
     ListAgg,
     Literal,
     MultipleExpression,
@@ -166,6 +167,7 @@ from snowflake.snowpark.mock._snowflake_data_type import (
 from snowflake.snowpark.mock._util import (
     cast_decimal_column_to_float,
     convert_wildcard_to_regex,
+    like_any_all,
     custom_comparator,
     fix_drift_between_column_sf_type_and_dtype,
 )
@@ -2374,8 +2376,15 @@ def calculate_expression(
     if isinstance(exp, Not):
         child_column = calculate_expression(
             exp.child, input_data, analyzer, expr_to_alias
-        ).astype(bool)
-        return ~child_column
+        )
+        if child_column.dtype == object and child_column.isna().any():
+            # NOT NULL is NULL
+            null_mask = child_column.isna()
+            res = ~child_column.where(~null_mask, False).astype(bool)
+            res = res.astype(object).where(~null_mask, None)
+            res.sf_type = ColumnType(BooleanType(), True)
+            return res
+        return ~child_column.astype(bool)
     if isinstance(exp, UnresolvedAttribute):
         return analyzer.analyze(exp, expr_to_alias)
     if isinstance(exp, Literal):
@@ -2559,6 +2568,32 @@ def calculate_expression(
         result = pd.concat([lhs, pattern], axis=1).apply(
             lambda x: re.match(x.iloc[1], str(x.iloc[0])) is not None, axis=1
         )
+        result.sf_type = ColumnType(BooleanType(), True)
+        return result
+    if isinstance(exp, LikeAnyAll):
+        lhs = calculate_expression(exp.expr, input_data, analyzer, expr_to_alias)
+        patterns = [
+            calculate_expression(p, input_data, analyzer, expr_to_alias)
+            for p in exp.patterns
+        ]
+        escape = (
+            calculate_expression(exp.escape, input_data, analyzer, expr_to_alias)
+            if exp.escape is not None
+            else None
+        )
+        case_insensitive = exp.operator.startswith("ILIKE")
+        is_all = exp.operator.endswith("ALL")
+        values = [
+            like_any_all(
+                v,
+                [p.iloc[i] for p in patterns],
+                escape.iloc[i] if escape is not None else None,
+                case_insensitive,
+                is_all,
+            )
+            for i, v in enumerate(lhs)
+        ]
+        result = ColumnEmulator(values, dtype=object, index=input_data.index)
         result.sf_type = ColumnType(BooleanType(), True)
         return result
     if isinstance(exp, InExpression):

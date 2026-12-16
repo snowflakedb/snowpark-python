@@ -792,10 +792,6 @@ def test_strtok_to_array(session):
     assert res[0] == "a" and res[1] == "b" and res[2] == "c"
 
 
-@pytest.mark.skipif(
-    "config.getoption('local_testing_mode', default=False)",
-    reason="FEAT: ilike / like any / like all not supported in local testing",
-)
 def test_column_ilike_like_any_all(session):
     df = session.create_dataframe(
         [["Jane Doe"], ["JANE SMITH"], ["John Doe"], ["50% off"], [None]],

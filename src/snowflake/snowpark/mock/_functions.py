@@ -64,6 +64,7 @@ from snowflake.snowpark.types import (
 
 from ._telemetry import LocalTestOOBTelemetryService
 from ._util import (
+    like_match,
     DECFLOAT_CONTEXT,
     convert_numeric_string_value_to_float_seconds,
     convert_snowflake_datetime_format,
@@ -1673,6 +1674,19 @@ def mock_startswith(expr1: ColumnEmulator, expr2: ColumnEmulator):
         res, sf_type=ColumnType(BooleanType(), expr1.sf_type.nullable), dtype=bool
     )
     return res
+
+
+@patch("ilike")
+def mock_ilike(
+    expr: ColumnEmulator,
+    pattern: ColumnEmulator,
+    escape: Optional[ColumnEmulator] = None,
+):
+    escapes = escape if escape is not None else [None] * len(expr)
+    res = [like_match(x, p, e, True) for x, p, e in zip(expr, pattern, escapes)]
+    return ColumnEmulator(
+        res, sf_type=ColumnType(BooleanType(), True), dtype=object, index=expr.index
+    )
 
 
 @patch("endswith")

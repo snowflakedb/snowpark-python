@@ -58,6 +58,7 @@ from snowflake.snowpark._internal.analyzer.expression import (
     InExpression,
     Interval,
     Like,
+    LikeAnyAll,
     ListAgg,
     Literal,
     MultipleExpression,
@@ -191,6 +192,22 @@ class MockAnalyzer:
                     expr.pattern, df_aliased_col_name_to_real_col_name, parse_local_name
                 ),
             )
+
+        if isinstance(expr, LikeAnyAll):
+            subject = self.analyze(
+                expr.expr, df_aliased_col_name_to_real_col_name, parse_local_name
+            )
+            patterns = ", ".join(
+                self.analyze(p, df_aliased_col_name_to_real_col_name, parse_local_name)
+                for p in expr.patterns
+            )
+            sql = f"{subject} {expr.operator} ({patterns})"
+            if expr.escape is not None:
+                escape = self.analyze(
+                    expr.escape, df_aliased_col_name_to_real_col_name, parse_local_name
+                )
+                sql += f" ESCAPE {escape}"
+            return sql
 
         if isinstance(expr, RegExp):
             return regexp_expression(
