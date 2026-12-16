@@ -12893,7 +12893,7 @@ xpath_long = xpath_short = xpath_int
 
 @publicapi
 def build_stage_file_url(
-    stage_name: str, relative_file_path: str, _emit_ast: bool = True
+    stage_name: str, relative_file_path: ColumnOrLiteral, _emit_ast: bool = True
 ) -> Column:
     """
     Generates a Snowflake file URL to a staged file using the stage name and relative file path as inputs.
@@ -12909,15 +12909,176 @@ def build_stage_file_url(
             If the stage name includes spaces or special characters, it must be enclosed in single quotes
             (e.g. '@"my stage"' for a stage named "my stage"). It has to be a constant instead of a column expression.
         relative_file_path: Path and filename of the file relative to its location in the stage.
-            It has to be a constant instead of a column expression.
+            A ``str`` is treated as a literal value; pass a :class:`Column` (for example, the ``RELATIVE_PATH``
+            column of :meth:`Session.directory`) to build a URL for each file.
 
     Example::
 
         >>> df.select(build_stage_file_url("@images_stage", "/us/yosemite/half_dome.jpg").alias("url")).collect()  # doctest: +SKIP
+
+        >>> _ = session.sql("create or replace temp stage dir_stage directory = (enable = true)").collect()
+        >>> r = session.file.put("tests/resources/testCSV.csv", "@dir_stage", auto_compress=False, overwrite=True)
+        >>> _ = session.sql("alter stage dir_stage refresh").collect()
+        >>> df = session.directory("@dir_stage").select(build_stage_file_url("@dir_stage", col("RELATIVE_PATH")).alias("url"))
+        >>> "/api/files/" in df.collect()[0][0]
+        True
     """
     return _call_function(
         "build_stage_file_url", stage_name, relative_file_path, _emit_ast=_emit_ast
     )
+
+
+@publicapi
+def build_scoped_file_url(
+    stage_name: str,
+    relative_file_path: ColumnOrLiteral,
+    use_privatelink_host_for_business_critical: Optional[bool] = None,
+    _emit_ast: bool = True,
+) -> Column:
+    """
+    Generates a scoped Snowflake file URL to a staged file using the stage name and relative file path as inputs.
+    The URL is encoded and permits access to the file for a limited period: it is valid until the query result
+    cache expires (24 hours), and only the user who called the function can use it.
+
+    See more details `here <https://docs.snowflake.com/en/sql-reference/functions/build_scoped_file_url>`_.
+
+    Args:
+        stage_name: Name of the internal or external stage where the file is stored, e.g. ``@mystage``.
+            It has to be a constant instead of a column expression.
+        relative_file_path: Path and filename of the file relative to its location in the stage.
+            A ``str`` is treated as a literal value; pass a :class:`Column` to refer to a column.
+        use_privatelink_host_for_business_critical: Whether to use the privatelink host in the URL for
+            Business Critical accounts. Default is ``None``, which omits the argument from the SQL call.
+
+    Example::
+
+        >>> _ = session.sql("create or replace temp stage scoped_stage").collect()
+        >>> r = session.file.put("tests/resources/testCSV.csv", "@scoped_stage", auto_compress=False, overwrite=True)
+        >>> df = session.range(1).select(build_scoped_file_url("@scoped_stage", "testCSV.csv").alias("url"))
+        >>> df.collect()[0][0].startswith("https://")
+        True
+    """
+    args = [stage_name, relative_file_path]
+    if use_privatelink_host_for_business_critical is not None:
+        args.append(use_privatelink_host_for_business_critical)
+    return _call_function("build_scoped_file_url", *args, _emit_ast=_emit_ast)
+
+
+@publicapi
+def get_presigned_url(
+    stage_name: str,
+    relative_file_path: ColumnOrLiteral,
+    expiration_time: Optional[ColumnOrLiteral] = None,
+    _emit_ast: bool = True,
+) -> Column:
+    """
+    Generates the pre-signed URL to a staged file using the stage name and relative file path as inputs.
+    Access files in a stage using the pre-signed URL without authentication.
+
+    See more details `here <https://docs.snowflake.com/en/sql-reference/functions/get_presigned_url>`_.
+
+    Args:
+        stage_name: Name of the internal or external stage where the file is stored, e.g. ``@mystage``.
+            It has to be a constant instead of a column expression.
+        relative_file_path: Path and filename of the file relative to its location in the stage.
+            A ``str`` is treated as a literal value; pass a :class:`Column` to refer to a column.
+        expiration_time: Length of time (in seconds) after which the short-term access token expires.
+            Default is ``None``, which uses the server default (3600 seconds).
+
+    Example::
+
+        >>> _ = session.sql("create or replace temp stage presigned_stage").collect()
+        >>> r = session.file.put("tests/resources/testCSV.csv", "@presigned_stage", auto_compress=False, overwrite=True)
+        >>> df = session.range(1).select(get_presigned_url("@presigned_stage", "testCSV.csv", 600).alias("url"))
+        >>> df.collect()[0][0].startswith("https://")
+        True
+    """
+    args = [stage_name, relative_file_path]
+    if expiration_time is not None:
+        args.append(expiration_time)
+    return _call_function("get_presigned_url", *args, _emit_ast=_emit_ast)
+
+
+@publicapi
+def get_relative_path(
+    stage_name: str, absolute_file_path: ColumnOrLiteral, _emit_ast: bool = True
+) -> Column:
+    """
+    Returns the path of a staged file relative to its stage, given the stage name and the file's absolute path
+    (for example, as returned by :func:`get_absolute_path`). An error is raised if the file does not
+    belong to the stage.
+
+    See more details `here <https://docs.snowflake.com/en/sql-reference/functions/get_relative_path>`_.
+
+    Args:
+        stage_name: Name of the internal or external stage where the file is stored, e.g. ``@mystage``.
+            It has to be a constant instead of a column expression.
+        absolute_file_path: Absolute path of the file in the cloud storage location of the stage.
+            A ``str`` is treated as a literal value; pass a :class:`Column` to refer to a column.
+
+    Example::
+
+        >>> _ = session.sql("create or replace temp stage path_stage").collect()
+        >>> r = session.file.put("tests/resources/testCSV.csv", "@path_stage", auto_compress=False, overwrite=True)
+        >>> df = session.range(1).select(
+        ...     get_relative_path("@path_stage", get_absolute_path("@path_stage", "testCSV.csv")).alias("path")
+        ... )
+        >>> df.collect()[0][0]
+        'testCSV.csv'
+    """
+    return _call_function(
+        "get_relative_path", stage_name, absolute_file_path, _emit_ast=_emit_ast
+    )
+
+
+@publicapi
+def get_absolute_path(
+    stage_name: str, relative_file_path: ColumnOrLiteral, _emit_ast: bool = True
+) -> Column:
+    """
+    Returns the absolute path of a staged file in the cloud storage location of the stage, given the stage name
+    and the file's path relative to the stage.
+
+    See more details `here <https://docs.snowflake.com/en/sql-reference/functions/get_absolute_path>`_.
+
+    Args:
+        stage_name: Name of the internal or external stage where the file is stored, e.g. ``@mystage``.
+            It has to be a constant instead of a column expression.
+        relative_file_path: Path and filename of the file relative to its location in the stage.
+            A ``str`` is treated as a literal value; pass a :class:`Column` to refer to a column.
+
+    Example::
+
+        >>> _ = session.sql("create or replace temp stage abs_stage").collect()
+        >>> r = session.file.put("tests/resources/testCSV.csv", "@abs_stage", auto_compress=False, overwrite=True)
+        >>> df = session.range(1).select(get_absolute_path("@abs_stage", "testCSV.csv").alias("path"))
+        >>> df.collect()[0][0].endswith("/testCSV.csv")
+        True
+    """
+    return _call_function(
+        "get_absolute_path", stage_name, relative_file_path, _emit_ast=_emit_ast
+    )
+
+
+@publicapi
+def get_stage_location(stage_name: str, _emit_ast: bool = True) -> Column:
+    """
+    Returns the URL of the cloud storage location of a stage, given the stage name.
+
+    See more details `here <https://docs.snowflake.com/en/sql-reference/functions/get_stage_location>`_.
+
+    Args:
+        stage_name: Name of the internal or external stage, e.g. ``@mystage``.
+            It has to be a constant instead of a column expression.
+
+    Example::
+
+        >>> _ = session.sql("create or replace temp stage loc_stage").collect()
+        >>> df = session.range(1).select(get_stage_location("@loc_stage").alias("location"))
+        >>> df.collect()[0][0].endswith("/")
+        True
+    """
+    return _call_function("get_stage_location", stage_name, _emit_ast=_emit_ast)
 
 
 @publicapi
