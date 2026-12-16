@@ -2944,3 +2944,98 @@ def test_nested_udtf_import_rewritten_to_session_stage_fix_vs_bug(
             session.conf.set("restage_stored_procedure_imports", True)
     finally:
         session._import_paths.pop(abs_stage_path, None)
+
+
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="Named arguments are not supported in local testing mode",
+)
+@pytest.mark.skipif(
+    "config.getoption('enable_ast', default=False)",
+    reason="Named arguments for stored procedures don't support AST yet",
+)
+def test_call_with_named_arguments(session):
+    sproc_name = f"test_named_args_{Utils.random_alphanumeric_str(5)}"
+    session.sql(
+        f"create temp procedure {sproc_name}(a int default 1, b int default 2, c int default 3) "
+        "returns string language sql as 'begin return a || ''-'' || b || ''-'' || c; end'"
+    ).collect()
+
+    assert session.call(sproc_name) == "1-2-3"
+    assert session.call(sproc_name, 10, 20, 30) == "10-20-30"
+    assert session.call(sproc_name, a=10, c=30) == "10-2-30"
+    assert session.call(sproc_name, c=30, a=10) == "10-2-30"
+    assert session.call(sproc_name, A=10) == "10-2-3"
+    assert session.call(sproc_name, **{'"A"': 10}) == "10-2-3"
+    assert session.call_nowait(sproc_name, b=5).result() == "1-5-3"
+
+    with pytest.raises(ValueError, match="cannot be mixed"):
+        session.call(sproc_name, 10, c=30)
+    with pytest.raises(ValueError, match="Invalid stored procedure argument name"):
+        session.call(sproc_name, **{"a => 1); drop table t; --": 1})
+    with pytest.raises(ValueError, match="Duplicate"):
+        session.call(sproc_name, **{"a": 1, "A": 2})
+    with pytest.raises(SnowparkSQLException, match="do not match any"):
+        session.call(sproc_name, zz=1)
+
+
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="Named arguments are not supported in local testing mode",
+)
+@pytest.mark.skipif(
+    "config.getoption('enable_ast', default=False)",
+    reason="Named arguments for stored procedures don't support AST yet",
+)
+@pytest.mark.parametrize("anonymous", [True, False])
+def test_stored_procedure_call_with_named_arguments(session, anonymous):
+    def combine(session_: Session, a: int = 1, b: int = 2, c: int = 3) -> int:
+        return a * 100 + b * 10 + c
+
+    combine_sp = sproc(
+        combine,
+        return_type=IntegerType(),
+        anonymous=anonymous,
+        preserve_parameter_names=True,
+    )
+    assert combine_sp(5, 6, 7) == 567
+    assert combine_sp(c=7, a=5, b=6) == 567
+    if not anonymous:
+        # anonymous procedures (WITH ... AS PROCEDURE) don't carry argument defaults
+        assert combine_sp(a=5, c=7) == 527
+    # without preserve_parameter_names, arguments are named arg1..argN
+    default_names_sp = sproc(combine, return_type=IntegerType(), anonymous=anonymous)
+    assert default_names_sp(arg3=7, arg1=5, arg2=6) == 567
+    with pytest.raises(ValueError, match="cannot be mixed"):
+        combine_sp(5, c=7)
+
+
+@pytest.mark.localtest
+def test_named_arguments_not_supported_in_local_testing(session, local_testing_mode):
+    if not local_testing_mode:
+        pytest.skip("Local testing only")
+    sproc_name = f"test_named_local_{Utils.random_alphanumeric_str(5)}"
+    add_sp = sproc(
+        lambda session_, x, y: x + y,
+        return_type=IntegerType(),
+        input_types=[IntegerType(), IntegerType()],
+        name=sproc_name,
+    )
+    with pytest.raises(NotImplementedError, match="local testing"):
+        session.call(sproc_name, x=1, y=2)
+    with pytest.raises(NotImplementedError, match="local testing"):
+        add_sp(x=1, y=2)
+
+
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="Named arguments are not supported in local testing mode",
+)
+def test_named_arguments_not_supported_with_ast(session):
+    original = session.ast_enabled
+    try:
+        session.ast_enabled = True
+        with pytest.raises(NotImplementedError, match="AST"):
+            session.call("any_sp", a=1)
+    finally:
+        session.ast_enabled = original

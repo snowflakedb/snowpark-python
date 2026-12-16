@@ -5043,12 +5043,24 @@ class Session:
         log_on_exception: bool = False,
         return_dataframe: Optional[bool] = None,
         _emit_ast: bool = True,
+        **kwargs: Any,
     ) -> Union[Any, AsyncJob]:
         """Calls a stored procedure by name.
 
         Args:
             sproc_name: The name of stored procedure in Snowflake.
             args: Arguments should be basic Python types.
+            kwargs: Named arguments, passed to the stored procedure as ``name => value``. Procedures
+                registered by Snowpark name their arguments ``arg1``, ``arg2``, ... unless
+                ``preserve_parameter_names=True`` is set. This lets
+                you skip optional arguments that have default values. Positional and named
+                arguments cannot be mixed. A name is case-insensitive unless it is double-quoted,
+                e.g. ``**{'"MyArg"': 1}``. Names that match a parameter of this method
+                (``statement_params``, ``block``, ``log_on_exception``, ``return_dataframe``)
+                can only be passed in double-quoted form. If ``return_dataframe`` is not set,
+                a named call is assumed to return a scalar, since the procedure's signature
+                cannot be resolved from the named arguments alone. Named arguments are not
+                supported when AST collection is enabled or in local testing mode.
             statement_params: Dictionary of statement level parameters to be set while executing this action.
             block: Whether to block until the result is available. When it is ``False``, this function
                 executes the stored procedure asynchronously and returns an :class:`AsyncJob`.
@@ -5093,6 +5105,14 @@ class Session:
             |1    |2    |
             -------------
             <BLANKLINE>
+
+        Example::
+
+            >>> @sproc(name="my_default_sp", replace=True, preserve_parameter_names=True)
+            ... def my_default(session: snowflake.snowpark.Session, a: int = 1, b: int = 2, c: int = 3) -> int:
+            ...     return a * 100 + b * 10 + c
+            >>> session.call("my_default_sp", a=5, c=7)
+            527
         """
         return self._call(
             sproc_name,
@@ -5102,6 +5122,7 @@ class Session:
             log_on_exception=log_on_exception,
             is_return_table=return_dataframe,
             _emit_ast=_emit_ast,
+            named_args=kwargs,
         )
 
     @publicapi
@@ -5113,6 +5134,7 @@ class Session:
         log_on_exception: bool = False,
         return_dataframe: Optional[bool] = None,
         _emit_ast: bool = True,
+        **kwargs: Any,
     ) -> AsyncJob:
         """Calls a stored procedure by name asynchronously and returns an AsyncJob.
         It is equivalent to ``call(block=False)``.
@@ -5120,6 +5142,7 @@ class Session:
         Args:
             sproc_name: The name of stored procedure in Snowflake.
             args: Arguments should be basic Python types.
+            kwargs: Named arguments, see :meth:`call`.
             statement_params: Dictionary of statement level parameters to be set while executing this action.
             log_on_exception: Log warnings if they arise when trying to determine if the stored procedure
                 as a table return type.
@@ -5161,6 +5184,7 @@ class Session:
             log_on_exception=log_on_exception,
             return_dataframe=return_dataframe,
             _emit_ast=_emit_ast,
+            **kwargs,
         )
 
     def _call(
@@ -5172,6 +5196,7 @@ class Session:
         log_on_exception: bool = False,
         _emit_ast: bool = True,
         block: bool = True,
+        named_args: Optional[Dict[str, Any]] = None,
     ) -> Union[Any, AsyncJob]:
         """Private implementation of session.call
 
@@ -5182,6 +5207,17 @@ class Session:
             is_return_table: When set to a non-null value, it signifies whether the return type of sproc_name
                 is a table return type. This skips infer check and returns a dataframe with appropriate sql call.
         """
+
+        if named_args and isinstance(
+            self._sp_registration, MockStoredProcedureRegistration
+        ):
+            raise NotImplementedError(
+                "Named arguments for stored procedures are not supported in local testing mode."
+            )
+        if named_args and _emit_ast:
+            raise NotImplementedError(
+                "Named arguments for stored procedures are not supported when AST collection is enabled."
+            )
 
         # AST.
         stmt = None
@@ -5209,9 +5245,14 @@ class Session:
             )
 
         validate_object_name(sproc_name)
-        query = generate_call_python_sp_sql(self, sproc_name, *args)
+        query = generate_call_python_sp_sql(
+            self, sproc_name, *args, named_args=named_args
+        )
 
-        if is_return_table is None:
+        if is_return_table is None and named_args:
+            # The signature can't be resolved from named arguments (skipped defaults).
+            is_return_table = False
+        elif is_return_table is None:
             is_return_table = self._infer_is_return_table(
                 sproc_name, *args, log_on_exception=log_on_exception
             )
