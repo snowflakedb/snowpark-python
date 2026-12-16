@@ -36,11 +36,7 @@
 #### Bug Fixes
 
 - Fixed a bug where `datediff` counted whole elapsed units instead of date or time part boundaries.
-
-### Snowpark Local Testing Updates
-
-#### Bug Fixes
-
+- Fixed a bug where expressions on `ByteType` and `ShortType` columns raised `OverflowError` for values outside -128 to 127.
 - Fixed a bug where `DecimalType` values lost precision because they were converted through `float`.
 
 ## 1.60.0 (2026-12-09)
