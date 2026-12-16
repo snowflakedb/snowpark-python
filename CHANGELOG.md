@@ -42,6 +42,8 @@
 - Fixed a bug where `datediff` counted whole elapsed units instead of date or time part boundaries.
 - Fixed a bug where expressions on `ByteType` and `ShortType` columns raised `OverflowError` for values outside -128 to 127.
 - Fixed a bug where `DecimalType` values lost precision because they were converted through `float`.
+- Fixed incorrect results in `DataFrame.intersect` and `DataFrame.except_` by matching complete rows and distinguishing SQL `NULL` from `NaN`.
+- Fixed SQL `NULL` handling in comparisons, boolean expressions, filters, and equality joins.
 
 ## 1.60.0 (2026-12-09)
 
