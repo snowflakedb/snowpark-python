@@ -23,10 +23,16 @@ EMPLOYEES = [
     ("Frank", "Erin"),
 ]
 
-pytestmark = pytest.mark.skipif(
-    "config.getoption('local_testing_mode', default=False)",
-    reason="CONNECT BY is not supported in Local Testing",
-)
+pytestmark = [
+    pytest.mark.skipif(
+        "config.getoption('local_testing_mode', default=False)",
+        reason="CONNECT BY is not supported in Local Testing",
+    ),
+    pytest.mark.skipif(
+        "config.getoption('enable_ast', default=False)",
+        reason="connect_by doesn't support AST yet",
+    ),
+]
 
 
 @pytest.fixture(scope="module")
