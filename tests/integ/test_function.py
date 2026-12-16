@@ -1762,6 +1762,10 @@ def test_arrays_zip(session, data, expected):
 
 
 @pytest.mark.skipif(
+    "config.getoption('enable_ast', default=False)",
+    reason="higher-order functions don't support AST yet",
+)
+@pytest.mark.skipif(
     "config.getoption('local_testing_mode', default=False)",
     reason="FEAT: higher-order functions are not supported in local testing",
 )
@@ -1792,6 +1796,10 @@ def test_higher_order_functions(session):
     )
 
 
+@pytest.mark.skipif(
+    "config.getoption('enable_ast', default=False)",
+    reason="higher-order functions don't support AST yet",
+)
 @pytest.mark.skipif(
     "config.getoption('local_testing_mode', default=False)",
     reason="FEAT: higher-order functions are not supported in local testing",
@@ -1833,6 +1841,10 @@ def test_higher_order_functions_nested_and_name_collisions(session):
 
 
 @pytest.mark.skipif(
+    "config.getoption('enable_ast', default=False)",
+    reason="higher-order functions don't support AST yet",
+)
+@pytest.mark.skipif(
     "config.getoption('local_testing_mode', default=False)",
     reason="FEAT: higher-order functions are not supported in local testing",
 )
@@ -1848,13 +1860,13 @@ def test_higher_order_functions_structured_array(session):
 
 def test_higher_order_functions_invalid_callable(session):
     with pytest.raises(TypeError, match="expects a callable"):
-        transform("a", "x -> x")
+        transform("a", "x -> x", _emit_ast=False)
     with pytest.raises(ValueError, match="exactly 1 argument"):
-        array_filter("a", lambda x, y: x)
+        array_filter("a", lambda x, y: x, _emit_ast=False)
     with pytest.raises(ValueError, match="exactly 2 argument"):
-        reduce("a", 0, lambda x: x)
+        reduce("a", 0, lambda x: x, _emit_ast=False)
     with pytest.raises(TypeError, match="finish"):
-        reduce("a", 0, lambda a, x: a, "f")
+        reduce("a", 0, lambda a, x: a, "f", _emit_ast=False)
     with pytest.raises(NotImplementedError, match="AST"):
         transform("a", lambda x: x, _emit_ast=True)
 
