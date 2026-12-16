@@ -14022,6 +14022,62 @@ def ai_classify(
 
 
 @publicapi
+def ai_summarize(
+    input: ColumnOrLiteralStr,
+    return_error_details: Optional[bool] = None,
+    _emit_ast: bool = True,
+) -> Column:
+    """
+    Returns a summary of the given text or of a document or image file.
+
+    Inputs of 110 characters or fewer, and inputs whose generated summary would be longer
+    than the input, are returned unchanged. To summarize across rows, use :func:`ai_agg`
+    or :func:`ai_summarize_agg`.
+
+    Args:
+        input: A string or Column containing the text to summarize, or a FILE column
+            (for example, created with :func:`to_file`) referencing an image or document on a stage.
+        return_error_details: When ``True``, returns an OBJECT with ``value`` and ``error``
+            fields instead of returning NULL on failure.
+
+    Returns:
+        A VARCHAR summary of the input. When ``return_error_details=True``, an OBJECT with
+        ``value`` (the summary or NULL) and ``error`` (the error message or NULL) fields.
+
+    Example::
+
+        >>> df = session.create_dataframe([
+        ...     ["The quick brown fox jumps over the lazy dog. " * 10],
+        ... ], schema=["review"])
+        >>> summary_df = df.select(ai_summarize(col("review")).alias("summary"))
+        >>> summary_df.count()
+        1
+        >>> summary_df = df.select(ai_summarize(col("review"), return_error_details=True).alias("summary"))
+        >>> summary_df.count()
+        1
+    """
+    sql_func_name = "ai_summarize"
+    if _emit_ast:
+        _kw: dict = {}
+        if return_error_details is not None:
+            _kw["return_error_details"] = return_error_details
+        ast = proto.Expr()
+        build_builtin_fn_apply(ast, sql_func_name, input, **_kw)
+    else:
+        ast = None
+    input_col = _to_col_if_lit(input, sql_func_name)
+    call_args = [input_col]
+    if return_error_details is not None:
+        call_args.append(
+            sql_expr(
+                f"return_error_details => {_python_obj_to_sql_literal(return_error_details)}",
+                is_constant=True,
+            )
+        )
+    return _call_function(sql_func_name, *call_args, _ast=ast, _emit_ast=_emit_ast)
+
+
+@publicapi
 def ai_summarize_agg(expr: ColumnOrLiteralStr, _emit_ast: bool = True) -> Column:
     """
     Summarizes a column of text data.

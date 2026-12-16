@@ -31,6 +31,7 @@ Functions
     ai_parse_document
     ai_sentiment
     ai_similarity
+    ai_summarize
     ai_summarize_agg
     ai_transcribe
     ai_translate

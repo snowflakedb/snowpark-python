@@ -196,6 +196,7 @@ def test_ai_functions_ast_optional_args_use_named_args():
         ai_parse_document,
         ai_redact,
         ai_sentiment,
+        ai_summarize,
         ai_transcribe,
         to_file,
     )
@@ -271,6 +272,12 @@ def test_ai_functions_ast_optional_args_use_named_args():
     )
     assert pos == ["string_val", "seq_map_val", "bool_val"]
     assert named == []
+
+    pos, named = _ast_pos_and_named(
+        ai_summarize("text", return_error_details=True, _emit_ast=emit)
+    )
+    assert pos == ["string_val"]
+    assert named == ["return_error_details"]
 
     pos, named = _ast_pos_and_named(
         ai_sentiment("text", return_error_details=True, _emit_ast=emit)
