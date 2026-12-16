@@ -32,11 +32,11 @@ from snowflake.snowpark._internal.analyzer.expression import (
     CaseWhen,
     Collate,
     Expression,
+    FunctionExpression,
     InExpression,
     Like,
     LikeAnyAll,
     Literal,
-    FunctionExpression,
     MultipleExpression,
     NamedExpression,
     RegExp,
@@ -68,7 +68,6 @@ from snowflake.snowpark._internal.analyzer.unary_expression import (
 )
 from snowflake.snowpark._internal.ast.utils import (
     build_expr_from_python_val,
-    build_function_expr,
     build_expr_from_snowpark_column_or_python_val,
     build_expr_from_snowpark_column_or_sql_str,
     create_ast_for_column,
@@ -1172,10 +1171,15 @@ class Column:
         `ILIKE <https://docs.snowflake.com/en/sql-reference/functions/ilike>`_.
         """
         _check_escape(escape, "ilike")
-        args = [self, pattern] + ([escape] if escape is not None else [])
         expr = None
         if _emit_ast:
-            expr = build_function_expr("ilike", args)
+            expr = proto.Expr()
+            ast = with_src_position(expr.column_string_ilike)
+            ast.col.CopyFrom(self._ast)
+            build_expr_from_snowpark_column_or_python_val(ast.pattern, pattern)
+            if escape is not None:
+                build_expr_from_snowpark_column_or_python_val(ast.escape, escape)
+        args = [self, pattern] + ([escape] if escape is not None else [])
         return Column(
             FunctionExpression(
                 "ilike",
@@ -1199,10 +1203,15 @@ class Column:
             raise ValueError(f"{operator} requires at least one pattern.")
         expr = None
         if _emit_ast:
-            expr = build_function_expr(
-                operator.lower().replace(" ", "_"),
-                [self, *patterns] + ([escape] if escape is not None else []),
+            expr = proto.Expr()
+            ast = with_src_position(
+                getattr(expr, f"column_string_{operator.lower().replace(' ', '_')}")
             )
+            ast.col.CopyFrom(self._ast)
+            for p in patterns:
+                build_expr_from_snowpark_column_or_python_val(ast.patterns.add(), p)
+            if escape is not None:
+                build_expr_from_snowpark_column_or_python_val(ast.escape, escape)
         return Column(
             LikeAnyAll(
                 self._expression,

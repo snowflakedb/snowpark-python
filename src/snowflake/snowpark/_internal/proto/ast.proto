@@ -628,6 +628,10 @@ message ColumnFn {
     ColumnStringSubstr column_string_substr = 19;
     ColumnTryCast column_try_cast = 20;
     ColumnWithinGroup column_within_group = 21;
+    ColumnStringIlike column_string_ilike = 22;
+    ColumnStringIlikeAny column_string_ilike_any = 23;
+    ColumnStringLikeAll column_string_like_all = 24;
+    ColumnStringLikeAny column_string_like_any = 25;
   }
 }
 
@@ -691,6 +695,34 @@ message ColumnStringLike {
   Expr col = 1;
   Expr pattern = 2;
   SrcPosition src = 3;
+}
+
+message ColumnStringIlike {
+  Expr col = 1;
+  Expr escape = 2;
+  Expr pattern = 3;
+  SrcPosition src = 4;
+}
+
+message ColumnStringIlikeAny {
+  Expr col = 1;
+  Expr escape = 2;
+  repeated Expr patterns = 3;
+  SrcPosition src = 4;
+}
+
+message ColumnStringLikeAll {
+  Expr col = 1;
+  Expr escape = 2;
+  repeated Expr patterns = 3;
+  SrcPosition src = 4;
+}
+
+message ColumnStringLikeAny {
+  Expr col = 1;
+  Expr escape = 2;
+  repeated Expr patterns = 3;
+  SrcPosition src = 4;
 }
 
 // column.ir:92
@@ -1729,6 +1761,10 @@ message Expr {
     SessionTableFunction session_table_function = 176;
     Sql sql = 177;
     SemanticView semantic_view = 207;
+    ColumnStringIlike column_string_ilike = 208;
+    ColumnStringIlikeAny column_string_ilike_any = 209;
+    ColumnStringLikeAll column_string_like_all = 210;
+    ColumnStringLikeAny column_string_like_any = 211;
     SqlExpr sql_expr = 178;
     StoredProcedure stored_procedure = 179;
     StringVal string_val = 180;
@@ -2046,6 +2082,10 @@ message HasSrcPosition {
     SessionTableFunction session_table_function = 180;
     Sql sql = 181;
     SemanticView semantic_view = 216;
+    ColumnStringIlike column_string_ilike = 217;
+    ColumnStringIlikeAny column_string_ilike_any = 218;
+    ColumnStringLikeAll column_string_like_all = 219;
+    ColumnStringLikeAny column_string_like_any = 220;
     SqlExpr sql_expr = 182;
     StoredProcedure stored_procedure = 183;
     StringVal string_val = 184;
