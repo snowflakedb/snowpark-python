@@ -1058,7 +1058,9 @@ def test_list(session, path1, path2, path3):
 
 
 @pytest.mark.skipif(IS_IN_STORED_PROC, reason="Not supported in stored procedure")
-def test_refresh_directory(session, path1, path2):
+def test_refresh_directory(session, path1, path2, local_testing_mode):
+    if local_testing_mode:
+        pytest.skip("Directory tables are not supported in local testing")
     stage = Utils.random_stage_name()
     try:
         session.sql(f"create temp stage {stage} directory = (enable = true)").collect()
@@ -1093,13 +1095,17 @@ def test_refresh_directory(session, path1, path2):
         Utils.drop_stage(session, stage)
 
 
-def test_refresh_directory_invalid_stage_name(session):
+def test_refresh_directory_invalid_stage_name(session, local_testing_mode):
+    if local_testing_mode:
+        pytest.skip("Directory tables are not supported in local testing")
     with pytest.raises(SnowparkClientException):
         session.file.refresh_directory("mystage; drop table t")
 
 
 @pytest.mark.skipif(IS_IN_STORED_PROC, reason="Not supported in stored procedure")
-def test_put_stream_statement_params(session):
+def test_put_stream_statement_params(session, local_testing_mode):
+    if local_testing_mode:
+        pytest.skip("Query history is not supported in local testing")
     import io
 
     stage = Utils.random_stage_name()
