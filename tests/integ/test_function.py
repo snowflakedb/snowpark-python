@@ -27,6 +27,7 @@ from snowflake.snowpark.functions import (
     array_construct_compact,
     array_contains,
     array_distinct,
+    array_filter,
     array_flatten,
     array_generate_range,
     array_insert,
@@ -128,6 +129,7 @@ from snowflake.snowpark.functions import (
     pow,
     random,
     regexp_extract,
+    reduce,
     regexp_replace,
     reverse,
     sequence,
@@ -159,6 +161,7 @@ from snowflake.snowpark.functions import (
     to_timestamp_ltz,
     to_timestamp_tz,
     to_varchar,
+    transform,
     to_variant,
     to_xml,
     translate,
@@ -1756,6 +1759,104 @@ def test_arrays_zip(session, data, expected):
     df = df.select(arrays_zip(*df.columns).as_("zipped"))
 
     Utils.check_answer(df, expected)
+
+
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="FEAT: higher-order functions are not supported in local testing",
+)
+def test_higher_order_functions(session):
+    df = session.create_dataframe(
+        [[[1, 2, 3], 10], [[4, 5], 20], [None, 30]], schema=["a", "b"]
+    )
+
+    def ints(c):
+        return to_json(c)
+
+    Utils.check_answer(
+        df.select(
+            ints(transform("a", lambda x: x.cast("int") + 1)),
+            ints(transform(col("a"), lambda x: x.cast("int") * col("b"))),
+            ints(array_filter("a", lambda x: x.cast("int") > 1)),
+            reduce("a", 0, lambda acc, x: acc + x.cast("int")).cast("int"),
+            reduce(
+                "a", lit(1), lambda acc, x: acc * x.cast("int"), lambda r: r + col("b")
+            ).cast("int"),
+        ),
+        [
+            Row("[2,3,4]", "[10,20,30]", "[2,3]", 6, 16),
+            Row("[5,6]", "[80,100]", "[4,5]", 9, 40),
+            Row(None, None, None, None, None),
+        ],
+        sort=False,
+    )
+
+
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="FEAT: higher-order functions are not supported in local testing",
+)
+def test_higher_order_functions_nested_and_name_collisions(session):
+    # Columns named like the lambda parameters must not be shadowed.
+    df = session.create_dataframe([[[[1, 2], [3]], 100, 7]], schema=["x", "acc", "y"])
+    Utils.check_answer(
+        df.select(
+            to_json(
+                transform(
+                    "x",
+                    lambda outer: transform(
+                        outer, lambda inner: inner.cast("int") + col("acc")
+                    ),
+                )
+            ),
+            reduce(
+                "x",
+                col("y"),
+                lambda a, e: a + array_size(e),
+            ).cast("int"),
+        ),
+        [Row("[[101,102],[103]]", 10)],
+    )
+    # The lambda body is on top of a projection and survives the SQL simplifier and CTE
+    # optimization.
+    df2 = df.select("x", (col("acc") + 1).alias("acc"))
+    df3 = df2.select(array_size(transform("x", lambda e: e)).alias("n"), "acc").filter(
+        col("acc") > 0
+    )
+    Utils.check_answer(df3.union_all(df3), [Row(2, 101), Row(2, 101)])
+    Utils.check_answer(
+        df2.select(array_filter("x", lambda e: array_size(e) > 1).alias("f")).select(
+            array_size("f")
+        ),
+        [Row(1)],
+    )
+
+
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="FEAT: higher-order functions are not supported in local testing",
+)
+def test_higher_order_functions_structured_array(session):
+    if not structured_types_supported(session, False):
+        pytest.skip("Structured types are not enabled in this account")
+    df = session.sql("select [1, 2, 3]::array(int) as a")
+    result = df.select(
+        transform("a", lambda x: x + 1), array_filter("a", lambda x: x > 1)
+    ).collect()[0]
+    assert [json.loads(c) for c in result] == [[2, 3, 4], [2, 3]]
+
+
+def test_higher_order_functions_invalid_callable(session):
+    with pytest.raises(TypeError, match="expects a callable"):
+        transform("a", "x -> x")
+    with pytest.raises(ValueError, match="exactly 1 argument"):
+        array_filter("a", lambda x, y: x)
+    with pytest.raises(ValueError, match="exactly 2 argument"):
+        reduce("a", 0, lambda x: x)
+    with pytest.raises(TypeError, match="finish"):
+        reduce("a", 0, lambda a, x: a, "f")
+    with pytest.raises(NotImplementedError, match="AST"):
+        transform("a", lambda x: x, _emit_ast=True)
 
 
 @pytest.mark.skipif(

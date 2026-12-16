@@ -293,6 +293,47 @@ class Star(Expression):
         )
 
 
+class LambdaParameter(Expression):
+    """A parameter of a SQL lambda expression. It is not a column of the input relation, so it
+    has no column dependencies."""
+
+    def __init__(self, name: str) -> None:
+        super().__init__()
+        self.name = name
+
+    @property
+    def sql(self) -> str:
+        return self.name
+
+    def __str__(self) -> str:
+        return self.name
+
+
+class LambdaExpression(Expression):
+    """A SQL lambda expression, e.g. ``(acc, x) -> acc + x``, used as an argument of the
+    higher-order functions such as TRANSFORM, FILTER and REDUCE."""
+
+    def __init__(self, parameters: List[LambdaParameter], body: Expression) -> None:
+        super().__init__(body)
+        self.parameters = parameters
+        self.body = body
+
+    @property
+    def sql(self) -> str:
+        return f"{self.parameters_sql} -> {self.body.sql}"
+
+    @property
+    def parameters_sql(self) -> str:
+        names = ", ".join(p.name for p in self.parameters)
+        return names if len(self.parameters) == 1 else f"({names})"
+
+    def dependent_column_names(self) -> Optional[AbstractSet[str]]:
+        return derive_dependent_columns(self.body)
+
+    def dependent_column_names_with_duplication(self) -> List[str]:
+        return derive_dependent_columns_with_duplication(self.body)
+
+
 class UnresolvedAttribute(Expression, NamedExpression):
     def __init__(
         self,
