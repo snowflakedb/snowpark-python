@@ -5,6 +5,7 @@ import pytest
 from unittest import mock
 
 from snowflake.snowpark._internal.analyzer.analyzer_utils import (
+    copy_into_table,
     CHANGE_TRACKING,
     COPY_GRANTS,
     CREATE,
@@ -45,7 +46,10 @@ from snowflake.snowpark._internal.analyzer.binary_plan_node import (
     LeftAnti,
     UsingJoin,
 )
-from snowflake.snowpark._internal.utils import EMPTY_STRING
+from snowflake.snowpark._internal.utils import (
+    EMPTY_STRING,
+    mask_credentials_in_query,
+)
 
 import snowflake.snowpark._internal.analyzer.analyzer_utils as analyzer_utils
 
@@ -1148,3 +1152,32 @@ def test_flatten_expression_escapes_special_characters():
     path = "a'b (x), y --"
     out = flatten_expression("col", path, False, False, "BOTH")
     assert " PATH  => 'a''b (x), y --'," in out
+
+
+def test_copy_into_table_external_location():
+    sql = copy_into_table(
+        "t",
+        "'s3://bucket/path/'",
+        "CSV",
+        {},
+        {},
+        None,
+        storage_integration="my_int",
+        credentials={"AWS_KEY_ID": "id", "AWS_SECRET_KEY": "secret"},
+        encryption={"TYPE": "AWS_SSE_KMS", "KMS_KEY_ID": "k"},
+    )
+    sql = " ".join(sql.split())
+    assert "FROM 's3://bucket/path/'" in sql
+    assert "STORAGE_INTEGRATION = my_int" in sql
+    assert "CREDENTIALS = (" in sql and "AWS_SECRET_KEY = 'secret'" in sql
+    assert "ENCRYPTION = (" in sql and "KMS_KEY_ID = 'k'" in sql
+    assert (
+        sql.index("FROM") < sql.index("STORAGE_INTEGRATION") < sql.index("FILE_FORMAT")
+    )
+
+
+def test_mask_credentials_in_query():
+    sql = "COPY INTO t FROM 's3://b' CREDENTIALS = ( AWS_SECRET_KEY = 'secret' ) FILE_FORMAT = (TYPE = CSV)"
+    masked = mask_credentials_in_query(sql)
+    assert "secret" not in masked
+    assert "FILE_FORMAT" in masked

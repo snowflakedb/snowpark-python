@@ -92,6 +92,10 @@ SNOWFLAKE_PATH_PREFIXES = [
     STAGE_PREFIX,
     SNOWURL_PREFIX,
 ]
+_CREDENTIALS_CLAUSE_PATTERN = re.compile(
+    r"(CREDENTIALS\s*=\s*)\([^)]*\)", re.IGNORECASE
+)
+EXTERNAL_LOCATION_PREFIXES = ("s3://", "s3gov://", "gcs://", "azure://")
 SNOWFLAKE_PATH_PREFIXES_FOR_GET = SNOWFLAKE_PATH_PREFIXES + [
     RELATIVE_PATH_PREFIX,
 ]
@@ -2999,3 +3003,8 @@ def validate_sample_seed(seed: Optional[Any]) -> Optional[int]:
             f"'seed' must be an integer between 0 and 2147483647, got {seed!r}."
         )
     return value
+
+
+def mask_credentials_in_query(query: str) -> str:
+    """Replaces the value of a ``CREDENTIALS = (...)`` clause so that the query can be logged."""
+    return _CREDENTIALS_CLAUSE_PATTERN.sub(r"\1(***)", query)

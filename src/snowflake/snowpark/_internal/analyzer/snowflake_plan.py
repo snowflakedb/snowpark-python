@@ -2317,6 +2317,9 @@ class SnowflakePlanBuilder:
         copy_options: Dict[str, Any],
         format_type_options: Dict[str, Any],
         iceberg_config: Optional[dict] = None,
+        storage_integration: Optional[str] = None,
+        credentials: Optional[dict] = None,
+        encryption: Optional[dict] = None,
     ) -> SnowflakePlan:
         # tracking usage of pattern, will refactor this function in future
         if pattern:
@@ -2334,6 +2337,9 @@ class SnowflakePlanBuilder:
             validation_mode=validation_mode,
             column_names=column_names,
             transformations=transformations,
+            storage_integration=storage_integration,
+            credentials=credentials,
+            encryption=encryption,
         )
         if self.session._table_exists(table_name):
             queries = [Query(copy_command)]

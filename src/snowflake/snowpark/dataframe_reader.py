@@ -79,6 +79,7 @@ from snowflake.snowpark._internal.utils import (
     XML_READER_API_SIGNATURE,
     INFER_SCHEMA_FORMAT_TYPES,
     SNOWFLAKE_PATH_PREFIXES,
+    EXTERNAL_LOCATION_PREFIXES,
     TempObjectType,
     get_aliased_option_name,
     get_copy_into_table_options,
@@ -160,8 +161,13 @@ READER_OPTIONS_ALIAS_MAP = {
 _MAX_RETRY_TIME = 3
 
 
-def _validate_stage_path(path: str) -> str:
+def _validate_stage_path(path: str, allow_external_location: bool = False) -> str:
     stripped_path = path.strip("\"'")
+    if allow_external_location and stripped_path.lower().startswith(
+        EXTERNAL_LOCATION_PREFIXES
+    ):
+        # An external location has to be a quoted string literal in COPY INTO <table>.
+        return path if path[0] in "'\"" else f"'{path}'"
     if not any(stripped_path.startswith(prefix) for prefix in SNOWFLAKE_PATH_PREFIXES):
         raise ValueError(
             f"'{path}' is an invalid Snowflake stage location. DataFrameReader can only read files from stage locations."
@@ -1211,7 +1217,13 @@ class DataFrameReader:
         Returns:
             a :class:`DataFrame` that is set up to load data from the specified CSV file(s) in a Snowflake stage.
         """
-        path = _validate_stage_path(path)
+        path = _validate_stage_path(path, allow_external_location=True)
+        if path.strip("\"'").lower().startswith(EXTERNAL_LOCATION_PREFIXES):
+            if not self._user_schema:
+                raise ValueError(
+                    "Reading from an external location requires a schema. Please use DataFrameReader.schema() "
+                    "to specify the schema, then load the data with DataFrame.copy_into_table()."
+                )
         self._file_path = path
         self._file_type = "CSV"
 
@@ -2343,7 +2355,13 @@ class DataFrameReader:
             and XML_ROW_TAG_STRING not in self._cur_options
         ):
             raise ValueError("When reading XML with user schema, rowtag must be set.")
-        path = _validate_stage_path(path)
+        path = _validate_stage_path(path, allow_external_location=True)
+        if path.strip("\"'").lower().startswith(EXTERNAL_LOCATION_PREFIXES):
+            if not self._user_schema:
+                raise ValueError(
+                    "Reading from an external location requires a schema. Please use DataFrameReader.schema() "
+                    "to specify the schema, then load the data with DataFrame.copy_into_table()."
+                )
         self._file_path = path
         self._file_type = format
 
