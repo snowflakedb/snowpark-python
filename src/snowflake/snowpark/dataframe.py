@@ -106,10 +106,15 @@ from snowflake.snowpark._internal.analyzer.unary_plan_node import (
     PersistedView,
     Project,
     Rename,
+    Resample,
     Sample,
     Sort,
     Unpivot,
     ViewType,
+)
+from snowflake.snowpark._internal.resample_utils import (
+    increment_by_to_sql,
+    normalize_metadata_columns,
 )
 from snowflake.snowpark._internal import df_trace
 from snowflake.snowpark._internal.df_trace import (
@@ -3203,6 +3208,131 @@ class DataFrame:
             ),
             _ast_stmt=stmt,
         )
+
+    @df_api_usage
+    @publicapi
+    def resample(
+        self,
+        using: ColumnOrName,
+        increment_by: Union[datetime.timedelta, str, int, float, Decimal],
+        partition_by: Optional[Union[ColumnOrName, Iterable[ColumnOrName]]] = None,
+        metadata_columns: Optional[Union[List[str], Dict[str, str]]] = None,
+    ) -> "DataFrame":
+        """Fills the gaps of a time series using the ``RESAMPLE`` clause. For each ``increment_by`` step
+        between the smallest and the largest value of ``using`` (in each partition), a row is
+        generated if the series has no row in that step. The generated rows contain the time series
+        value of the step, and NULL in all the other columns.
+
+        Args:
+            using: The time series column, of a date, time-stamp or numeric type.
+            increment_by: The size of a step. For a date or time-stamp column, a
+                :class:`datetime.timedelta` or an interval string with a single unit, such as
+                ``"5 minutes"`` (the units are year, quarter, month, week, day, hour, minute
+                and second, and sub-second precision is not supported). For a numeric column, a
+                positive number. It must be positive.
+            partition_by: The column(s) to fill the gaps of separately.
+            metadata_columns: Columns to add to the result, as a list of the names ``"is_generated"``
+                (whether the row was generated) and ``"bucket_start"`` (the start of the step of the row),
+                which are named ``IS_GENERATED`` and ``BUCKET_START``, or as a dict of
+                ``{alias: name}`` to name them.
+
+        Note:
+            This method is not supported in local testing, nor when ``session.ast_enabled`` is set.
+
+        Example::
+
+            >>> import datetime
+            >>> from snowflake.snowpark.functions import col
+            >>> df = session.create_dataframe(
+            ...     [
+            ...         ("a", datetime.datetime(2024, 1, 1, 0, 0), 1),
+            ...         ("a", datetime.datetime(2024, 1, 1, 0, 3), 4),
+            ...         ("b", datetime.datetime(2024, 1, 1, 0, 1), 5),
+            ...     ],
+            ...     schema=["k", "ts", "v"],
+            ... )
+            >>> df.resample(
+            ...     "ts",
+            ...     datetime.timedelta(minutes=1),
+            ...     partition_by="k",
+            ...     metadata_columns={"generated": "is_generated"},
+            ... ).sort("k", "ts").show()
+            --------------------------------------------------
+            |"K"  |"TS"                 |"V"   |"GENERATED"  |
+            --------------------------------------------------
+            |a    |2024-01-01 00:00:00  |1     |False        |
+            |a    |2024-01-01 00:01:00  |NULL  |True         |
+            |a    |2024-01-01 00:02:00  |NULL  |True         |
+            |a    |2024-01-01 00:03:00  |4     |False        |
+            |b    |2024-01-01 00:01:00  |5     |False        |
+            --------------------------------------------------
+            <BLANKLINE>
+
+        The gaps can then be filled with the ``INTERPOLATE_*`` window functions (or other functions)::
+
+            >>> from snowflake.snowpark.functions import last_value
+            >>> from snowflake.snowpark import Window
+            >>> w = Window.partition_by("k").order_by("ts").rows_between(Window.UNBOUNDED_PRECEDING, Window.CURRENT_ROW)
+            >>> df.resample("ts", "1 minute", partition_by="k").select(
+            ...     "k", "ts", last_value(col("v"), ignore_nulls=True).over(w).alias("v")
+            ... ).sort("k", "ts").show()
+            -----------------------------------
+            |"K"  |"TS"                 |"V"  |
+            -----------------------------------
+            |a    |2024-01-01 00:00:00  |1    |
+            |a    |2024-01-01 00:01:00  |1    |
+            |a    |2024-01-01 00:02:00  |1    |
+            |a    |2024-01-01 00:03:00  |4    |
+            |b    |2024-01-01 00:01:00  |5    |
+            -----------------------------------
+            <BLANKLINE>
+        """
+        if self._session.ast_enabled:
+            raise NotImplementedError(
+                "DataFrame.resample is not supported yet when AST collection is "
+                "enabled (session.ast_enabled)."
+            )
+        increment_by_sql = increment_by_to_sql(increment_by)
+        metadata_list = [
+            (function, quote_name(alias) if alias is not None else None)
+            for function, alias in normalize_metadata_columns(metadata_columns)
+        ]
+        using_exprs = self._convert_cols_to_exprs("resample()", using)
+        if len(using_exprs) != 1:
+            raise ValueError("resample() using must be a single column.")
+        partition_exprs = (
+            self._convert_cols_to_exprs("resample()", partition_by)
+            if partition_by is not None
+            else []
+        )
+
+        from snowflake.snowpark.mock._connection import MockServerConnection
+
+        if isinstance(self._session._conn, MockServerConnection):
+            self._session._conn.log_not_supported_error(
+                external_feature_name="DataFrame.resample",
+                raise_error=NotImplementedError,
+            )
+
+        # TODO: AST support. resample does not emit an AST statement, so the returned
+        # DataFrame has no AST id.
+        resample_plan = Resample(
+            using_exprs[0],
+            increment_by_sql,
+            partition_exprs,
+            metadata_list,
+            self._plan,
+        )
+        if self._select_statement:
+            return self._with_plan(
+                SelectStatement(
+                    from_=SelectSnowflakePlan(
+                        resample_plan, analyzer=self._session._analyzer
+                    ),
+                    analyzer=self._session._analyzer,
+                )
+            )
+        return self._with_plan(resample_plan)
 
     @df_api_usage
     @publicapi

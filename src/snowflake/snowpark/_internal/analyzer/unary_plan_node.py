@@ -2,7 +2,7 @@
 # Copyright (c) 2012-2025 Snowflake Computing Inc. All rights reserved.
 #
 
-from typing import Any, Dict, Iterable, List, Optional, Union
+from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
 from snowflake.snowpark._internal.analyzer.expression import (
     Expression,
@@ -206,6 +206,38 @@ class Pivot(UnaryNode):
             complexity, {PlanNodeCategory.COLUMN: 2, PlanNodeCategory.PIVOT: 1}
         )
         return complexity
+
+
+class Resample(UnaryNode):
+    def __init__(
+        self,
+        using: Expression,
+        increment_by: str,
+        partition_by: List[Expression],
+        metadata_columns: List[Tuple[str, Optional[str]]],
+        child: LogicalPlan,
+    ) -> None:
+        super().__init__(child)
+        self.using = using
+        # SQL text of the validated INCREMENT BY value
+        self.increment_by = increment_by
+        self.partition_by = partition_by
+        # (metadata function sql, quoted alias or None)
+        self.metadata_columns = metadata_columns
+
+    @property
+    def individual_node_complexity(self) -> Dict[PlanNodeCategory, int]:
+        # SELECT * FROM (child) RESAMPLE (USING .. INCREMENT BY .. PARTITION BY .. METADATA_COLUMNS ..)
+        complexity = {PlanNodeCategory.OTHERS: 1}
+        if self.partition_by:
+            complexity = sum_node_complexities(
+                complexity, {PlanNodeCategory.PARTITION_BY: 1}
+            )
+        return sum_node_complexities(
+            complexity,
+            self.using.cumulative_node_complexity,
+            *(e.cumulative_node_complexity for e in self.partition_by),
+        )
 
 
 class Unpivot(UnaryNode):

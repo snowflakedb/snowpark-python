@@ -6,6 +6,7 @@
 
 #### New Features
 
+- Added `DataFrame.resample` to fill the gaps of a time series with the `RESAMPLE` clause (`USING`, `INCREMENT BY`, `PARTITION BY` and `METADATA_COLUMNS`). It is not supported in local testing, and no AST is emitted for it yet.
 - Added support for the following functions in `functions.py`:
   - `try_to_file`
   - `fl_filter_pages`

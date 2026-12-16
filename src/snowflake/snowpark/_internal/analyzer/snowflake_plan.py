@@ -78,6 +78,7 @@ from snowflake.snowpark._internal.analyzer.analyzer_utils import (
     limit_statement,
     merge_statement,
     pivot_statement,
+    resample_statement,
     project_statement,
     rename_statement,
     result_scan_statement,
@@ -1673,6 +1674,32 @@ class SnowflakePlanBuilder:
                 default_on_null,
                 x,
                 should_alias_column_with_agg,
+                child_uuid=(
+                    child.uuid
+                    if context._enable_trace_sql_errors_to_dataframe
+                    else None
+                ),
+            ),
+            child,
+            source_plan,
+        )
+
+    def resample(
+        self,
+        using: str,
+        increment_by: str,
+        partition_by: List[str],
+        metadata_columns: List[str],
+        child: SnowflakePlan,
+        source_plan: Optional[LogicalPlan],
+    ) -> SnowflakePlan:
+        return self.build(
+            lambda x: resample_statement(
+                using,
+                increment_by,
+                partition_by,
+                metadata_columns,
+                x,
                 child_uuid=(
                     child.uuid
                     if context._enable_trace_sql_errors_to_dataframe
