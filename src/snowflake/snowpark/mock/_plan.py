@@ -1245,6 +1245,29 @@ def execute_mock_plan(
 
         return result_df
     if isinstance(source_plan, MockSetStatement):
+        nan_key = object()
+
+        def set_value_key(value):
+            # SQL set operators match NULL to NULL, and NaN to NaN, but not
+            # NULL to NaN. Use hashable keys without changing the result data.
+            if value is pd.NA or value is pd.NaT:
+                return None
+            if isinstance(value, (float, np.floating)) and math.isnan(value):
+                return nan_key
+            if isinstance(value, (list, tuple)):
+                return tuple(map(set_value_key, value))
+            if isinstance(value, dict):
+                return frozenset((k, set_value_key(v)) for k, v in value.items())
+            if isinstance(value, bytearray):
+                return bytes(value)
+            return value
+
+        def set_row_keys(table):
+            return (
+                tuple(map(set_value_key, row))
+                for row in table.itertuples(index=False, name=None)
+            )
+
         first_operand = source_plan.set_operands[0]
         res_df = execute_mock_plan(
             MockExecutionPlan(
@@ -1264,8 +1287,8 @@ def execute_mock_plan(
                 raise SnowparkLocalTestingException(
                     f"SQL compilation error: invalid number of result columns for set operator input branches, expected {len(res_df.columns)}, got {len(cur_df.columns)} in branch {i + 1}"
                 )
-            cur_df.columns = res_df.columns
             if operator in (UNION, UNION_ALL):
+                cur_df.columns = res_df.columns
                 res_df = pd.concat([res_df, cur_df], ignore_index=True)
                 res_df = (
                     res_df.drop_duplicates().reset_index(drop=True)
@@ -1274,34 +1297,16 @@ def execute_mock_plan(
                 )
                 res_df.sf_types = cur_df.sf_types
             elif operator in (EXCEPT, INTERSECT):
-                # NaN == NaN evaluates to False in pandas, so we need to manually process rows that are all None/NaN
-                if (
-                    res_df.isnull().all(axis=1).where(lambda x: x).count() > 1
-                ):  # Dedup rows that are all None/NaN
-                    res_df = res_df.drop(index=res_df.isnull().all(axis=1).index[1:])
-
-                any_null_rows_in_cur_df = cur_df.isnull().all(axis=1).any()
-                null_rows_in_res_df = res_df.isnull().all(axis=1)
-                if operator == INTERSECT:
-                    res_df = res_df[
-                        (res_df.isin(cur_df.values.ravel()).all(axis=1)).values  # IS IN
-                        | (
-                            any_null_rows_in_cur_df & null_rows_in_res_df.values
-                        )  # Rows that are all None/NaN in both sets
-                    ]
-                elif operator == EXCEPT:
-                    # A side-effect of Snowflake difference is that duplicates are removed from the left side
-                    res_df = res_df.drop_duplicates()
-                    sf_types = res_df.sf_types
-
-                    # Two copies of the right side ensures that all rows present there are dropped when keep=False
-                    res_df = pd.concat([res_df, cur_df, cur_df]).drop_duplicates(
-                        keep=False
-                    )
-                    res_df.sf_types = sf_types
-
-                # Compute drop duplicates
-                res_df = res_df.drop_duplicates()
+                right_keys = set(set_row_keys(cur_df))
+                seen = set()
+                positions = []
+                for position, key in enumerate(set_row_keys(res_df)):
+                    if key not in seen and (key in right_keys) == (
+                        operator == INTERSECT
+                    ):
+                        seen.add(key)
+                        positions.append(position)
+                res_df = res_df.iloc[positions]
             else:
                 analyzer.session._conn.log_not_supported_error(
                     external_feature_name=f"SetStatement operator {operator}",
