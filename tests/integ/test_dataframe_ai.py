@@ -2168,3 +2168,31 @@ def test_ai_translate_return_error_details(session):
     parsed = json.loads(result) if isinstance(result, str) else result
     assert "value" in parsed and "error" in parsed
     assert parsed["error"] is None
+
+
+# ── ai_summarize standalone function ─────────────────────────────────────────
+
+
+def test_ai_summarize_text(session):
+    """Test standalone ai_summarize on text; short input is returned unchanged."""
+    from snowflake.snowpark.functions import ai_summarize
+
+    df = session.create_dataframe(
+        [["short text"], ["The quick brown fox jumps over the lazy dog. " * 20]],
+        schema=["text"],
+    ).select(ai_summarize(col("text")).alias("summary"))
+    rows = df.collect()
+    assert rows[0][0] == "short text"
+    assert isinstance(rows[1][0], str) and len(rows[1][0]) > 0
+
+
+def test_ai_summarize_return_error_details(session):
+    """AI_SUMMARIZE with return_error_details=True returns an OBJECT with value/error."""
+    from snowflake.snowpark.functions import ai_summarize
+
+    df = session.range(1).select(
+        ai_summarize("short text", return_error_details=True).alias("out")
+    )
+    result = df.collect()[0][0]
+    parsed = json.loads(result) if isinstance(result, str) else result
+    assert "value" in parsed and "error" in parsed
