@@ -2022,6 +2022,29 @@ def update_merge_statement(condition: Optional[str], assignment: Dict[str, str])
     )
 
 
+def update_all_by_name_merge_statement(condition: Optional[str]) -> str:
+    return (
+        WHEN
+        + MATCHED
+        + ((AND + condition) if condition else EMPTY_STRING)
+        + THEN
+        + UPDATE
+        + "ALL BY NAME"
+    )
+
+
+def insert_all_by_name_merge_statement(condition: Optional[str]) -> str:
+    return (
+        WHEN
+        + NOT
+        + MATCHED
+        + ((AND + condition) if condition else EMPTY_STRING)
+        + THEN
+        + INSERT
+        + "ALL BY NAME"
+    )
+
+
 def delete_merge_statement(condition: Optional[str]) -> str:
     return (
         WHEN
@@ -2033,7 +2056,11 @@ def delete_merge_statement(condition: Optional[str]) -> str:
 
 
 def merge_statement(
-    table_name: str, source: str, join_expr: str, clauses: List[str]
+    table_name: str,
+    source: str,
+    join_expr: str,
+    clauses: List[str],
+    source_alias: Optional[str] = None,
 ) -> str:
     return (
         MERGE
@@ -2046,6 +2073,7 @@ def merge_statement(
         + source
         + NEW_LINE
         + RIGHT_PARENTHESIS
+        + ((AS + source_alias) if source_alias else EMPTY_STRING)
         + NEW_LINE
         + ON
         + join_expr

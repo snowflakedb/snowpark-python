@@ -24,6 +24,7 @@ from snowflake.snowpark._internal.analyzer.analyzer_utils import (
     function_expression,
     grouping_set_expression,
     in_expression,
+    insert_all_by_name_merge_statement,
     insert_merge_statement,
     like_expression,
     list_agg,
@@ -40,6 +41,7 @@ from snowflake.snowpark._internal.analyzer.analyzer_utils import (
     subquery_expression,
     table_function_partition_spec,
     unary_expression,
+    update_all_by_name_merge_statement,
     update_merge_statement,
     values_statement,
     window_expression,
@@ -131,10 +133,12 @@ from snowflake.snowpark._internal.analyzer.table_function import (
 )
 from snowflake.snowpark._internal.analyzer.table_merge_expression import (
     DeleteMergeExpression,
+    InsertAllByNameMergeExpression,
     InsertMergeExpression,
     TableDelete,
     TableMerge,
     TableUpdate,
+    UpdateAllByNameMergeExpression,
     UpdateMergeExpression,
 )
 from snowflake.snowpark._internal.analyzer.unary_expression import (
@@ -193,6 +197,8 @@ class Analyzer:
         self.session = session
         self.plan_builder = SnowflakePlanBuilder(self.session)
         self.subquery_plans = []
+        # expr_id -> table qualifier, only set while resolving a Table.merge with BY NAME
+        self.merge_qualifiers: Dict[uuid.UUID, str] = {}
         if session._join_alias_fix:
             self.generated_alias_maps = ExprAliasUpdateDict()
             self.alias_maps_to_use = ExprAliasUpdateDict()
@@ -411,6 +417,9 @@ class Analyzer:
 
         if isinstance(expr, Attribute):
             name = self.alias_maps_to_use.get(expr.expr_id, expr.name)
+            qualifier = self.merge_qualifiers.get(expr.expr_id)
+            if qualifier:
+                return qualifier + "." + quote_name(name)
             return quote_name(name)
 
         if isinstance(expr, UnresolvedAttribute):
@@ -617,6 +626,20 @@ class Analyzer:
                     )
                     for k, v in expr.assignments.items()
                 },
+            )
+
+        if isinstance(expr, UpdateAllByNameMergeExpression):
+            return update_all_by_name_merge_statement(
+                self.analyze(expr.condition, df_aliased_col_name_to_real_col_name)
+                if expr.condition
+                else None
+            )
+
+        if isinstance(expr, InsertAllByNameMergeExpression):
+            return insert_all_by_name_merge_statement(
+                self.analyze(expr.condition, df_aliased_col_name_to_real_col_name)
+                if expr.condition
+                else None
             )
 
         if isinstance(expr, DeleteMergeExpression):
@@ -1569,20 +1592,25 @@ class Analyzer:
             )
 
         if isinstance(logical_plan, TableMerge):
-            return self.plan_builder.merge(
-                logical_plan.table_name,
-                resolved_children[logical_plan.source]
-                if logical_plan.source
-                else logical_plan.source,
-                self.analyze(
-                    logical_plan.join_expr, df_aliased_col_name_to_real_col_name
-                ),
-                [
-                    self.analyze(c, df_aliased_col_name_to_real_col_name)
-                    for c in logical_plan.clauses
-                ],
-                logical_plan,
-            )
+            self.merge_qualifiers = logical_plan.qualifiers or {}
+            try:
+                return self.plan_builder.merge(
+                    logical_plan.table_name,
+                    resolved_children[logical_plan.source]
+                    if logical_plan.source
+                    else logical_plan.source,
+                    self.analyze(
+                        logical_plan.join_expr, df_aliased_col_name_to_real_col_name
+                    ),
+                    [
+                        self.analyze(c, df_aliased_col_name_to_real_col_name)
+                        for c in logical_plan.clauses
+                    ],
+                    logical_plan,
+                    logical_plan.source_alias,
+                )
+            finally:
+                self.merge_qualifiers = {}
 
         if isinstance(logical_plan, Selectable):
             return self.plan_builder.select_statement(logical_plan)

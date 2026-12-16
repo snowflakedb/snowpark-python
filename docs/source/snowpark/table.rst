@@ -35,7 +35,9 @@ Table
     ~Table.update
     ~WhenMatchedClause.delete
     ~WhenMatchedClause.update
+    ~WhenMatchedClause.update_all_by_name
     ~WhenNotMatchedClause.insert
+    ~WhenNotMatchedClause.insert_all_by_name
 
 
 

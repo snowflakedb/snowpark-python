@@ -2,6 +2,7 @@
 # Copyright (c) 2012-2025 Snowflake Computing Inc. All rights reserved.
 #
 
+import uuid
 from typing import Dict, Iterable, List, Optional
 
 from snowflake.snowpark._internal.analyzer.expression import Expression
@@ -117,6 +118,16 @@ class InsertMergeExpression(MergeExpression):
         return [Column._to_expr(v) for v in self._values]
 
 
+class UpdateAllByNameMergeExpression(MergeExpression):
+    # WHEN MATCHED [AND condition] THEN UPDATE ALL BY NAME
+    pass
+
+
+class InsertAllByNameMergeExpression(MergeExpression):
+    # WHEN NOT MATCHED [AND condition] THEN INSERT ALL BY NAME
+    pass
+
+
 class TableUpdate(LogicalPlan):
     def __init__(
         self,
@@ -177,12 +188,20 @@ class TableMerge(LogicalPlan):
         source: SnowflakePlan,
         join_expr: Expression,
         clauses: List[Expression],
+        source_alias: Optional[str] = None,
+        qualifiers: Optional[Dict[uuid.UUID, str]] = None,
     ) -> None:
         super().__init__()
         self.table_name = table_name
         self.source = source
         self.join_expr = join_expr
         self.clauses = clauses
+        # Used by the BY NAME clauses, which need the source to keep its column names.
+        # The source is given an alias and the columns of both sides (expr_id -> table
+        # qualifier) are qualified in join_expr and the clauses, instead of renaming
+        # the source columns.
+        self.source_alias = source_alias
+        self.qualifiers = qualifiers
         self.children = [source] if source else []
 
     @property

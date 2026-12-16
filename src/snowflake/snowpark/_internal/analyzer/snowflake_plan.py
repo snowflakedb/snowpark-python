@@ -2436,9 +2436,10 @@ class SnowflakePlanBuilder:
         join_expr: str,
         clauses: List[str],
         source_plan: Optional[LogicalPlan],
+        source_alias: Optional[str] = None,
     ) -> SnowflakePlan:
         return self.build(
-            lambda x: merge_statement(table_name, x, join_expr, clauses),
+            lambda x: merge_statement(table_name, x, join_expr, clauses, source_alias),
             source_data,
             source_plan,
         )
