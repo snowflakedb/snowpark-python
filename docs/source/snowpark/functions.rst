@@ -122,6 +122,7 @@ Functions
     boolxor
     boolxor_agg
     bucket
+    build_scoped_file_url
     build_stage_file_url
     builtin
     bround
@@ -241,8 +242,12 @@ Functions
     function
     get
     getbit
+    get_absolute_path
     get_ignore_case
     get_path
+    get_presigned_url
+    get_relative_path
+    get_stage_location
     getdate
     getvariable
     greatest

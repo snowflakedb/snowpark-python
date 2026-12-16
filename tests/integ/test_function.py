@@ -18,6 +18,12 @@ from snowflake.snowpark.exceptions import SnowparkSQLException
 from snowflake.snowpark.functions import (
     _concat_ws_ignore_nulls,
     abs,
+    build_scoped_file_url,
+    build_stage_file_url,
+    get_absolute_path,
+    get_presigned_url,
+    get_relative_path,
+    get_stage_location,
     ai_parse_document,
     array_agg,
     array_append,
@@ -3238,3 +3244,88 @@ def test_fl_filter_pages_columns(session, file_stage):
     f = fl_filter_pages(to_file(col("path")), col("pages"))
     result = df.select(ai_parse_document(f, mode="OCR").alias("r")).collect()
     assert json.loads(result[0][0])["metadata"]["processedPageCount"] == 1
+
+
+@pytest.fixture
+def dir_stage(session, resources_path):
+    stage = Utils.random_stage_name()
+    session.sql(
+        f"create or replace temp stage {stage} directory = (enable = true) "
+        "ENCRYPTION = (TYPE = 'SNOWFLAKE_SSE')"
+    ).collect()
+    session.file.put(
+        os.path.join(resources_path, "testCSV.csv"), f"@{stage}", auto_compress=False
+    )
+    session.sql(f"alter stage {stage} refresh").collect()
+    yield stage
+
+
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="stage file path and URL functions are not supported in local testing",
+)
+def test_stage_path_and_url_functions(session, dir_stage):
+    stage = f"@{dir_stage}"
+    row = (
+        session.range(1)
+        .select(
+            build_stage_file_url(stage, "testCSV.csv").alias("file_url"),
+            build_scoped_file_url(stage, "testCSV.csv").alias("scoped_url"),
+            build_scoped_file_url(stage, "testCSV.csv", True).alias("scoped_url_pl"),
+            get_presigned_url(stage, "testCSV.csv").alias("presigned"),
+            get_presigned_url(stage, "testCSV.csv", 600).alias("presigned_exp"),
+            get_absolute_path(stage, "testCSV.csv").alias("abs_path"),
+            get_stage_location(stage).alias("location"),
+        )
+        .collect()[0]
+    )
+    assert row["FILE_URL"].endswith(f"/{dir_stage.upper()}/testCSV.csv")
+    assert row["SCOPED_URL"].startswith("https://")
+    assert row["SCOPED_URL_PL"].startswith("https://")
+    assert row["PRESIGNED"].startswith("https://")
+    assert row["PRESIGNED_EXP"].startswith("https://")
+    assert row["LOCATION"].endswith("/")
+    assert row["ABS_PATH"] == row["LOCATION"] + "testCSV.csv"
+
+    # round trip, with the paths coming from a column
+    df = session.create_dataframe([["testCSV.csv"]], schema=["p"])
+    row = df.select(
+        get_relative_path(stage, get_absolute_path(stage, col("p"))).alias("rel"),
+        get_presigned_url(stage, col("p"), lit(60)).alias("presigned"),
+    ).collect()[0]
+    assert row["REL"] == "testCSV.csv"
+    assert row["PRESIGNED"].startswith("https://")
+
+    with pytest.raises(SnowparkSQLException, match="does not belong to stage"):
+        session.range(1).select(get_relative_path(stage, "testCSV.csv")).collect()
+
+
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="stage file path and URL functions are not supported in local testing",
+)
+def test_stage_file_url_functions_with_directory(session, dir_stage):
+    stage = f"@{dir_stage}"
+    dir_df = session.directory(stage)
+    rows = dir_df.select(
+        col("RELATIVE_PATH"),
+        build_stage_file_url(stage, col("RELATIVE_PATH")).alias("file_url"),
+        build_scoped_file_url(stage, col("RELATIVE_PATH")).alias("scoped_url"),
+        get_presigned_url(stage, col("RELATIVE_PATH"), 600).alias("presigned"),
+        get_relative_path(stage, get_absolute_path(stage, col("RELATIVE_PATH"))).alias(
+            "rel"
+        ),
+    ).collect()
+    assert len(rows) == 1
+    assert rows[0]["RELATIVE_PATH"] == "testCSV.csv" == rows[0]["REL"]
+    assert "/api/files/" in rows[0]["FILE_URL"] and "testCSV" in rows[0]["FILE_URL"]
+    assert rows[0]["SCOPED_URL"].startswith("https://")
+    assert rows[0]["PRESIGNED"].startswith("https://")
+
+
+def test_stage_path_and_url_functions_local_testing(session, local_testing_mode):
+    if not local_testing_mode:
+        pytest.skip("only checks the local testing behavior")
+    df = session.create_dataframe([["a"]], schema=["p"])
+    with pytest.raises(NotImplementedError):
+        df.select(get_stage_location("@s")).collect()

@@ -534,3 +534,32 @@ def test_to_file_try_to_file_fl_filter_pages_sql_generation():
         fl_filter_pages(1, "p")
     with pytest.raises(TypeError):
         fl_filter_pages("f", 1)
+
+
+def test_stage_path_and_url_functions_sql_generation():
+    from snowflake.snowpark.functions import (
+        build_scoped_file_url,
+        build_stage_file_url,
+        get_absolute_path,
+        get_presigned_url,
+        get_relative_path,
+        get_stage_location,
+    )
+
+    for fn, name in (
+        (build_stage_file_url, "build_stage_file_url"),
+        (build_scoped_file_url, "build_scoped_file_url"),
+        (get_presigned_url, "get_presigned_url"),
+        (get_relative_path, "get_relative_path"),
+        (get_absolute_path, "get_absolute_path"),
+    ):
+        e = fn("@s", "f")._expression
+        assert e.name == name and len(e.children) == 2
+        e = fn("@s", col("p"))._expression
+        assert e.name == name and len(e.children) == 2
+
+    assert len(build_scoped_file_url("@s", "f", True)._expression.children) == 3
+    assert len(build_scoped_file_url("@s", "f", False)._expression.children) == 3
+    assert len(get_presigned_url("@s", "f", 60)._expression.children) == 3
+    e = get_stage_location("@s")._expression
+    assert e.name == "get_stage_location" and len(e.children) == 1
