@@ -262,6 +262,7 @@ class MockStoredProcedureRegistration(StoredProcedureRegistration):
         comment: Optional[str] = None,
         native_app_params: Optional[Dict[str, Any]] = None,
         copy_grants: bool = False,
+        secure: bool = False,
         _emit_ast: bool = True,
         **kwargs,
     ) -> StoredProcedure:
@@ -353,7 +354,7 @@ class MockStoredProcedureRegistration(StoredProcedureRegistration):
                     is_permanent=is_permanent,
                     session=self._session,
                     _registered_object_name=sproc_name,
-                    **kwargs,
+                    **{**({"secure": True} if secure else {}), **kwargs},
                 )
 
             check_python_runtime_version(
