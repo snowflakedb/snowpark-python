@@ -99,6 +99,7 @@ from snowflake.snowpark._internal.analyzer.table_function import (
 )
 from snowflake.snowpark._internal.analyzer.unary_plan_node import (
     CreateDynamicTableCommand,
+    ConnectBy,
     CreateViewCommand,
     Distinct,
     Filter,
@@ -3283,6 +3284,112 @@ class DataFrame:
         if _emit_ast:
             df._ast_id = stmt.uid
         return df
+
+    @df_api_usage
+    @publicapi
+    def connect_by(
+        self,
+        condition: Column,
+        start_with: Optional[Column] = None,
+        extra_columns: Optional[Dict[str, Column]] = None,
+    ) -> "DataFrame":
+        """Traverses hierarchical data with a ``START WITH ... CONNECT BY`` clause. The returned
+        DataFrame has all the columns of this DataFrame, one row for each row reached
+        by the traversal, followed by the columns in ``extra_columns``.
+
+        Args:
+            condition: The join condition between a parent row and its child rows. Use
+                :func:`~snowflake.snowpark.functions.prior` to refer to the parent row, for example
+                ``prior(col("id")) == col("manager_id")``.
+            start_with: The condition that selects the root rows of the hierarchy. If it is
+                not specified, every row is a root row.
+            extra_columns: A dict of ``{alias: Column}`` selected together with the columns of this DataFrame.
+                These can use :func:`~snowflake.snowpark.functions.level`,
+                :func:`~snowflake.snowpark.functions.connect_by_root` and
+                :func:`~snowflake.snowpark.functions.sys_connect_by_path`.
+
+        Example::
+
+            >>> from snowflake.snowpark.functions import col, level, prior, connect_by_root, sys_connect_by_path
+            >>> df = session.create_dataframe(
+            ...     [["Alice", None], ["Bob", "Alice"], ["Carol", "Bob"], ["Dave", "Alice"]],
+            ...     schema=["name", "manager"],
+            ... )
+            >>> df.connect_by(
+            ...     prior(col("name")) == col("manager"),
+            ...     start_with=col("manager").is_null(),
+            ...     extra_columns={
+            ...         "level": level(),
+            ...         "root": connect_by_root(col("name")),
+            ...         "path": sys_connect_by_path(col("name"), "/"),
+            ...     },
+            ... ).sort("level", "name").show()
+            ------------------------------------------------------------
+            |"NAME"  |"MANAGER"  |"LEVEL"  |"ROOT"  |"PATH"            |
+            ------------------------------------------------------------
+            |Alice   |NULL       |1        |Alice   |/Alice            |
+            |Bob     |Alice      |2        |Alice   |/Alice/Bob        |
+            |Dave    |Alice      |2        |Alice   |/Alice/Dave       |
+            |Carol   |Bob        |3        |Alice   |/Alice/Bob/Carol  |
+            ------------------------------------------------------------
+            <BLANKLINE>
+        """
+        if self._session.ast_enabled:
+            raise NotImplementedError(
+                "DataFrame.connect_by is not supported yet when AST collection is "
+                "enabled (session.ast_enabled)."
+            )
+        if not isinstance(condition, Column):
+            raise TypeError(
+                f"connect_by() condition must be a Column, got: {type(condition)}"
+            )
+        if start_with is not None and not isinstance(start_with, Column):
+            raise TypeError(
+                f"connect_by() start_with must be a Column, got: {type(start_with)}"
+            )
+        extra_list = []
+        if extra_columns is not None:
+            if not isinstance(extra_columns, dict):
+                raise TypeError(
+                    "connect_by() extra_columns must be a dict of {alias: Column}."
+                )
+            for alias, expr in extra_columns.items():
+                if not isinstance(alias, str) or not alias:
+                    raise ValueError(
+                        f"connect_by() extra_columns alias must be a non-empty str, got: {alias!r}"
+                    )
+                if not isinstance(expr, Column):
+                    raise TypeError(
+                        f"connect_by() extra column {alias!r} must be a Column, got: {type(expr)}"
+                    )
+                extra_list.append((quote_name(alias), expr._expression))
+
+        from snowflake.snowpark.mock._connection import MockServerConnection
+
+        if isinstance(self._session._conn, MockServerConnection):
+            self._session._conn.log_not_supported_error(
+                external_feature_name="DataFrame.connect_by",
+                raise_error=NotImplementedError,
+            )
+
+        # TODO: AST support. connect_by does not emit an AST statement, so the returned
+        # DataFrame has no AST id.
+        connect_by_plan = ConnectBy(
+            start_with._expression if start_with is not None else None,
+            condition._expression,
+            extra_list,
+            self._plan,
+        )
+        if self._select_statement:
+            return self._with_plan(
+                SelectStatement(
+                    from_=SelectSnowflakePlan(
+                        connect_by_plan, analyzer=self._session._analyzer
+                    ),
+                    analyzer=self._session._analyzer,
+                )
+            )
+        return self._with_plan(connect_by_plan)
 
     @df_api_usage
     @publicapi

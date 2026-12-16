@@ -1728,6 +1728,30 @@ def unpivot_statement(
     )
 
 
+def connect_by_statement(
+    start_with: Optional[str],
+    condition: str,
+    extra_columns: List[str],
+    child: str,
+    child_uuid: Optional[str] = None,
+) -> str:
+    UUID = format_uuid(child_uuid)
+    return (
+        SELECT
+        + COMMA.join([STAR, *extra_columns])
+        + FROM
+        + LEFT_PARENTHESIS
+        + NEW_LINE
+        + UUID
+        + child
+        + NEW_LINE
+        + UUID
+        + RIGHT_PARENTHESIS
+        + (f"{NEW_LINE}START WITH {start_with}" if start_with is not None else "")
+        + f"{NEW_LINE}CONNECT BY {condition}"
+    )
+
+
 def rename_statement(column_map: Dict[str, str], child: str) -> str:
     return (
         SELECT

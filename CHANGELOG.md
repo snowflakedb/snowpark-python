@@ -9,6 +9,7 @@
 - Added support for the following functions in `functions.py`:
   - `try_to_file`
   - `fl_filter_pages`
+- Added `DataFrame.connect_by` to traverse hierarchical data with the `START WITH ... CONNECT BY` clause, together with the helpers `prior`, `level`, `connect_by_root` and `sys_connect_by_path` in `snowflake.snowpark.functions`. It is not supported in local testing, and no AST is emitted for it yet.
 - `to_file` now accepts an optional second argument `relative_path` for the `(stage_name, relative_path)` form, and a `dict` literal for the metadata-object form.
 - Added Python custom data sources (private preview), following PySpark's Python Data Source API. Implement `snowflake.snowpark.datasource.DataSource` and `DataSourceReader`, register the data source with `Session.datasource.register()`, and read it with `session.read.format(...).load()`. `read()` runs on the client, and the data is loaded into a temporary table. Reads inside Snowflake are not supported yet, and custom data sources are not supported in local testing.
 

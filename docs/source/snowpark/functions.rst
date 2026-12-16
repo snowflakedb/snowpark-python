@@ -147,6 +147,7 @@ Functions
     compress
     concat
     concat_ws
+    connect_by_root
     contains
     convert_timezone
     corr
@@ -332,6 +333,7 @@ Functions
     least_ignore_nulls
     left
     length
+    level
     listagg
     lit
     ln
@@ -402,6 +404,7 @@ Functions
     pow
     pi
     previous_day
+    prior
     prompt
     quarter
     radians
@@ -538,6 +541,7 @@ Functions
     substring
     sum
     sum_distinct
+    sys_connect_by_path
     sysdate
     systimestamp
     system_reference

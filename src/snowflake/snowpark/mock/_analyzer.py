@@ -119,6 +119,7 @@ from snowflake.snowpark._internal.analyzer.unary_plan_node import (
     CreateDynamicTableCommand,
     CreateViewCommand,
     Filter,
+    ConnectBy,
     Pivot,
     Project,
     Rename,
@@ -954,6 +955,12 @@ class MockAnalyzer:
 
         if isinstance(logical_plan, Pivot):
             return MockExecutionPlan(logical_plan, self.session)
+
+        if isinstance(logical_plan, ConnectBy):
+            self._conn.log_not_supported_error(
+                external_feature_name="DataFrame.connect_by",
+                raise_error=NotImplementedError,
+            )
 
         if isinstance(logical_plan, Unpivot):
             self._conn.log_not_supported_error(
