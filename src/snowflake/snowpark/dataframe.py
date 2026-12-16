@@ -3293,7 +3293,7 @@ class DataFrame:
         start_with: Optional[Column] = None,
         extra_columns: Optional[Dict[str, Column]] = None,
     ) -> "DataFrame":
-        """Traverses hierarchical data with a ``START WITH ... CONNECT BY`` clause. The returned
+        """Traverses hierarchical data with the ``START WITH`` and ``CONNECT BY`` clauses. The returned
         DataFrame has all the columns of this DataFrame, one row for each row reached
         by the traversal, followed by the columns in ``extra_columns``.
 
