@@ -38,11 +38,16 @@
 
 ### Snowpark Local Testing Updates
 
+#### New Features
+
+- Added support for `Column.ilike`, `Column.like_any`, `Column.like_all` and `Column.ilike_any`.
+
 #### Bug Fixes
 
 - Fixed a bug where `datediff` counted whole elapsed units instead of date or time part boundaries.
 - Fixed a bug where expressions on `ByteType` and `ShortType` columns raised `OverflowError` for values outside -128 to 127.
 - Fixed a bug where `DecimalType` values lost precision because they were converted through `float`.
+- Fixed a bug where negating a NULL boolean value with `~` returned `True` instead of NULL.
 
 ## 1.60.0 (2026-12-09)
 

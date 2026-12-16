@@ -167,9 +167,9 @@ from snowflake.snowpark.mock._snowflake_data_type import (
 from snowflake.snowpark.mock._util import (
     cast_decimal_column_to_float,
     convert_wildcard_to_regex,
-    like_any_all,
     custom_comparator,
     fix_drift_between_column_sf_type_and_dtype,
+    like_any_all,
 )
 from snowflake.snowpark.row import Row
 from snowflake.snowpark.types import (

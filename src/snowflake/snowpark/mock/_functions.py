@@ -64,10 +64,10 @@ from snowflake.snowpark.types import (
 
 from ._telemetry import LocalTestOOBTelemetryService
 from ._util import (
-    like_match,
     DECFLOAT_CONTEXT,
     convert_numeric_string_value_to_float_seconds,
     convert_snowflake_datetime_format,
+    like_match,
     process_string_time_with_fractional_seconds,
 )
 
