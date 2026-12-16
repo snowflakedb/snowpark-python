@@ -36,9 +36,14 @@ skip_local = pytest.mark.skipif(
     "config.getoption('local_testing_mode', default=False)",
     reason="multi-table insert is not supported in local testing",
 )
+skip_ast = pytest.mark.skipif(
+    "config.getoption('enable_ast', default=False)",
+    reason="multi-table insert doesn't support AST yet",
+)
 
 
 @skip_local
+@skip_ast
 def test_insert_all_unconditional(session, df, tables):
     t1, t2, _ = tables
     result = df.write.insert_all([t1, (t2, {"b": col("b") * 2, "a": lit(0)})])
@@ -52,6 +57,7 @@ def test_insert_all_unconditional(session, df, tables):
 
 
 @skip_local
+@skip_ast
 def test_insert_all_overwrite(session, df, tables):
     t1, t2, _ = tables
     df.write.insert_all([t1, t2])
@@ -64,6 +70,7 @@ def test_insert_all_overwrite(session, df, tables):
 
 
 @skip_local
+@skip_ast
 def test_insert_all_conditional(session, df, tables):
     t1, t2, t3 = tables
     result = df.write.insert_all(
@@ -77,6 +84,7 @@ def test_insert_all_conditional(session, df, tables):
 
 
 @skip_local
+@skip_ast
 def test_insert_first(session, df, tables):
     t1, t2, t3 = tables
     result = df.write.insert_first(
@@ -96,6 +104,7 @@ def test_insert_first(session, df, tables):
 
 
 @skip_local
+@skip_ast
 def test_multi_table_insert_with_statement_params(session, df, tables):
     t1, _, _ = tables
     result = df.write.insert_all([t1], statement_params={"SF_PARTNER": "FAKE_PARTNER"})
@@ -103,6 +112,7 @@ def test_multi_table_insert_with_statement_params(session, df, tables):
 
 
 @skip_local
+@skip_ast
 def test_multi_table_insert_negative(session, df, tables):
     t1, t2, _ = tables
     with pytest.raises(TypeError, match="targets must be a list"):
