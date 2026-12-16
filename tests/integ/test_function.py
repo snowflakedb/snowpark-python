@@ -16,6 +16,12 @@ import pytest
 from snowflake.snowpark import Row
 from snowflake.snowpark.exceptions import SnowparkSQLException
 from snowflake.snowpark.functions import (
+    decrypt,
+    decrypt_raw,
+    encrypt,
+    encrypt_raw,
+    try_decrypt,
+    try_decrypt_raw,
     _concat_ws_ignore_nulls,
     abs,
     ai_parse_document,
@@ -3238,3 +3244,79 @@ def test_fl_filter_pages_columns(session, file_stage):
     f = fl_filter_pages(to_file(col("path")), col("pages"))
     result = df.select(ai_parse_document(f, mode="OCR").alias("r")).collect()
     assert json.loads(result[0][0])["metadata"]["processedPageCount"] == 1
+
+
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="Encryption functions are not supported in local testing",
+)
+def test_encrypt_decrypt_round_trip(session):
+    df = session.create_dataframe([["secret", "pw"]], schema=["a", "p"])
+    row = df.select(
+        to_varchar(decrypt(encrypt("a", "pw"), "pw"), "utf-8").alias("plain"),
+        to_varchar(decrypt(encrypt("a", "pw", "aad"), "pw", "aad"), "utf-8").alias(
+            "aad"
+        ),
+        to_varchar(
+            decrypt(encrypt("a", "pw", "aad", "AES-GCM"), "pw", "aad", "AES-GCM"),
+            "utf-8",
+        ).alias("method"),
+        to_varchar(
+            decrypt(encrypt("a", "pw", None, "AES-GCM"), "pw", None, "AES-GCM"),
+            "utf-8",
+        ).alias("skipped_aad"),
+        to_varchar(decrypt(encrypt("a", col("p")), col("p")), "utf-8").alias(
+            "column_passphrase"
+        ),
+    ).collect()[0]
+    assert all(v == "secret" for v in row)
+
+
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="Encryption functions are not supported in local testing",
+)
+def test_try_decrypt_bad_inputs(session):
+    df = session.create_dataframe([["secret"]], schema=["a"]).select(
+        encrypt("a", "pw", "aad").alias("e")
+    )
+    row = df.select(
+        try_decrypt("e", "wrong", "aad").alias("bad_passphrase"),
+        try_decrypt("e", "pw", "other").alias("bad_aad"),
+        try_decrypt("e", "pw").alias("missing_aad"),
+        to_varchar(try_decrypt("e", "pw", "aad"), "utf-8").alias("ok"),
+    ).collect()[0]
+    assert row == (None, None, None, "secret")
+    with pytest.raises(SnowparkSQLException):
+        df.select(decrypt("e", "wrong", "aad")).collect()
+
+
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="Encryption functions are not supported in local testing",
+)
+def test_encrypt_raw_round_trip(session):
+    key, iv, aad = bytes(range(16)), bytes(range(12)), b"\x01\x02"
+    df = session.create_dataframe([[b"secret"]], schema=["a"])
+    enc = df.select(
+        parse_json(encrypt_raw("a", key, iv, aad)).alias("o"),
+        parse_json(encrypt_raw("a", key)).alias("random_iv"),
+    )
+    enc = enc.select(
+        to_binary(col("o")["ciphertext"].cast("string"), "HEX").alias("c"),
+        to_binary(col("o")["tag"].cast("string"), "HEX").alias("t"),
+        col("random_iv")["iv"].cast("string").alias("random_iv"),
+    )
+    row = enc.select(
+        to_varchar(decrypt_raw("c", key, iv, aad, "AES-GCM", col("t")), "utf-8").alias(
+            "ok"
+        ),
+        try_decrypt_raw("c", key, iv, b"\x09", None, col("t")).alias("bad_aad"),
+        try_decrypt_raw("c", bytes(16), iv, aad, None, col("t")).alias("bad_key"),
+        "random_iv",
+    ).collect()[0]
+    assert row[0] == "secret"
+    assert row[1] is None and row[2] is None
+    assert len(row[3]) == 24
+    with pytest.raises(SnowparkSQLException):
+        enc.select(decrypt_raw("c", bytes(16), iv, aad, None, col("t"))).collect()

@@ -200,6 +200,8 @@ Functions
     decode
     decompress_binary
     decompress_string
+    decrypt
+    decrypt_raw
     degrees
     dense_rank
     desc
@@ -210,6 +212,8 @@ Functions
     dp_interval_high
     dp_interval_low
     editdistance
+    encrypt
+    encrypt_raw
     endswith
     equal_nan
     equal_null
@@ -571,6 +575,8 @@ Functions
     trunc
     truncate
     try_cast
+    try_decrypt
+    try_decrypt_raw
     try_parse_json
     try_to_binary
     try_to_boolean
