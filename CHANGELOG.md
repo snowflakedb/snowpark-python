@@ -1,23 +1,102 @@
 # Release History
 
-## 1.59.0 (TBD)
+## 1.61.0 (TBD)
 
 ### Snowpark Python API Updates
 
 #### New Features
 
-- Added `Column.ilike` (case-insensitive `ILIKE` with optional `escape`) and `Column.like_any`, `Column.like_all` and `Column.ilike_any` (`LIKE ANY`, `LIKE ALL` and `ILIKE ANY`, with optional `escape`).
+- Added `Column.ilike`, `Column.like_any`, `Column.like_all` and `Column.ilike_any`.
 - Added support for the following functions in `functions.py`:
+  - `try_to_file`
+  - `fl_filter_pages`
   - `format_string_template`
   - `search`
   - `strtok_split_to_table`
+- `to_file` now accepts an optional second argument `relative_path` for the `(stage_name, relative_path)` form, and a `dict` literal for the metadata-object form.
+- Added Python custom data sources (private preview), following PySpark's Python Data Source API. Implement `snowflake.snowpark.datasource.DataSource` and `DataSourceReader`, register the data source with `Session.datasource.register()`, and read it with `session.read.format(...).load()`. `read()` runs on the client, and the data is loaded into a temporary table. Reads inside Snowflake are not supported yet, and custom data sources are not supported in local testing.
+
+#### Improvements
+
+- SQL error tracing, enabled with `context.configure_development_features(enable_trace_sql_errors_to_dataframe=True)` (Experimental), now displays the mapped DataFrame operation's Python source location and code, and no longer adds the `Additional Debug Information` separator.
+
+#### Bug Fixes
+
+- Fixed a bug that reported a missing `pandas` package when `pyarrow` was the package that was not installed.
+- Fixed a memory leak where sessions closed with `Session.close()` could not be garbage-collected because their interpreter-exit hook was never removed.
+- Fixed SQL error tracing, enabled with `context.configure_development_features(enable_trace_sql_errors_to_dataframe=True)` (Experimental), reporting earlier DataFrame operations as the source of a schema-inference error in a projection instead of only the operation that created it.
+- Fixed missing Python source locations for SQL errors raised during `DataFrame.flatten()` schema inference when tracing is enabled with `context.configure_development_features(enable_trace_sql_errors_to_dataframe=True)` (Experimental).
+- Fixed a bug where `enable_trace_sql_errors_to_dataframe` in `context.configure_development_features` (Experimental) reported no Python source position when large query breakdown split a query. The source is omitted when the SQL of an operation is not rendered at the lines it was generated with, as can happen with single-line queries.
+- Fixed SQL error tracing for existing objects to respect quoted names and qualifiers and exclude the failing call from prior-reference hints.
+- Fixed missing Python source locations for async query failures when SQL error tracing is enabled with `context.configure_development_features(enable_trace_sql_errors_to_dataframe=True)` (Experimental).
+- Fixed schema-inference SQL error attribution to use schema-query coordinates and preserve independent diagnostic context when a context builder fails.
+- Fixed a bug where SQL error tracing, enabled with `snowflake.snowpark.context.configure_development_features(enable_trace_sql_errors_to_dataframe=True)` (Experimental), changed shared plan provenance during final-query and pre-query lookups, causing later lookups to inherit another parent's source locations.
+- Fixed SQL error tracing, enabled with `context.configure_development_features(enable_trace_sql_errors_to_dataframe=True)` (Experimental), attributing a missing-object error to the final DataFrame operation instead of the `Session.table` call that referenced the missing object.
+- Fixed DataFrame tracing, enabled with `context.configure_development_features(enable_dataframe_trace_on_error=True)` (Experimental), reporting internal Modin locations instead of user code as the source of DataFrames converted from Snowpark pandas.
+- Fixed SQL error tracing, enabled with `context.configure_development_features(enable_trace_sql_errors_to_dataframe=True)` (Experimental), reporting no Python source location for errors in DataFrame operations before a `Column.in_(DataFrame)` filter, and leaving internal comments in the SQL of aggregation, distinct and pivot queries built on such a filter.
+- Fixed SQL error tracing, enabled with `context.configure_development_features(enable_trace_sql_errors_to_dataframe=True)` (Experimental), altering whitespace or comment-like text in submitted SQL, leaving internal comments in SQL after tracing was disabled, attributing errors in single-line subqueries to the enclosing operation, and omitting the source location for missing objects whose names contain an apostrophe.
+
+### Snowpark Local Testing Updates
+
+#### Bug Fixes
+
+- Fixed a bug where `datediff` counted whole elapsed units instead of date or time part boundaries.
+- Fixed a bug where expressions on `ByteType` and `ShortType` columns raised `OverflowError` for values outside -128 to 127.
+- Fixed a bug where `DecimalType` values lost precision because they were converted through `float`.
+
+## 1.60.0 (2026-12-09)
+
+### Snowpark Python API Updates
+
+#### New Features
+
+- `DataFrameReader.documents()` (Private Preview) reads with a schema now support `.heic` and `.heif` images.
+
+#### Improvements
+
+- Removed the experimental `Session.debug` API.
+- The `DataFrameReader.documents()` (Private Preview) docstring now recommends raising the warehouse's `MAX_CONCURRENCY_LEVEL` to read more documents at the same time, since a larger warehouse does not help throughput.
+- Improved the `DataFrameReader.documents()` (Private Preview) docstring with more detailed descriptions and examples.
+
+#### Bug Fixes
+
+- Fixed input validation in `DataFrameReader.jdbc` for incomplete partition options, invalid query timeouts and missing required UDTF configuration. Package lists and pinned Snowpark versions are now preserved.
+- Hardened credential handling in `DataFrameReader.jdbc`: credentials come from Snowflake secrets, unsupported connection syntax is rejected, and driver error details are suppressed. Fixed special-character escaping in generated Java.
+- Fixed a bug in `DataFrameReader.jdbc` where `session_init_statement` and `query_timeout` were not applied during schema inference.
+- Fixed `DataFrameReader.jdbc` compilation errors for special-character, keyword and case-distinct column names, and function-signature length errors for wide tables.
+- Fixed event table log collection with opentelemetry 1.46 and later, and logging calls raising `TypeError` when another handler used the global OpenTelemetry logger provider.
+- Fixed a bug where `DataFrameReader.documents()` (Private Preview) could not read files on an external stage, such as one on Amazon S3: every file failed with a "file not found" error.
+
+### Snowpark Local Testing Updates
+
+#### Bug Fixes
+
+- Fixed a bug where `lag` and `lead` raised `ValueError` when the window was partitioned by more than one column, and where window functions over a `rows_between` frame returned wrong results with multiple partition columns.
+- Fixed a bug where `SnowflakeFile` raised `AttributeError` on cleanup after its constructor failed, and accepted unsupported modes.
+- Fixed a bug where the `%` operator returned the floor modulo instead of Snowflake's truncated remainder for negative operands.
+
+## 1.59.0 (2026-11-30)
+
+### Snowpark Python API Updates
+
+#### New Features
+
 - Added support for change-tracking reads with the `CHANGES` clause. `Session.table`, `DataFrameReader.table` and `Table` accept `changes` (`"default"` or `"append_only"`) together with the existing time travel arguments, and `end_statement`, `end_offset`, `end_timestamp` and `end_timestamp_type` to set the end of the changes (`END` clause). `DataFrameReader` options `changes`, `end_statement`, `end_offset`, `end_timestamp` and `end_timestamp_type` are supported as well. Added the column constants `METADATA_ACTION`, `METADATA_ISUPDATE` and `METADATA_ROW_ID` in `snowflake.snowpark.column` for the extra columns of such reads. These reads are not supported in local testing, and `Table.sample` is not supported on them.
-- Added the `snowflake.snowpark.mcp` module (private preview) to build tools and servers for the Snowflake-managed MCP server in Python:
+- Added the `snowflake.snowpark.mcp` module (Private Preview) to build tools and servers for the Snowflake-managed MCP server in Python:
   - `mcp_tool` turns a Python function into a tool, with its argument schema built from the type hints and docstring. A function whose first parameter is a `Session` becomes a stored procedure; any other function becomes a UDF. Results, including DataFrames, are converted to JSON and kept under the MCP server's response limit, and `ToolError` returns an error the model can act on. Deployed tools reject values outside an `enum` and nulls for arguments that don't allow them, since the MCP server does not validate arguments, and return an `INVALID_ARGUMENTS` error. Other errors reach MCP clients as a generic message with an error ID and without the traceback, unless `mask_error_details=False`; the full error is logged with the same ID.
   - `Tool.from_procedure` and `Tool.from_function` turn existing procedures and UDFs, in any language, into tools.
   - `MCPServer` prints its specification (`to_yaml`), deploys it with its Python tools (`deploy`, which checks the definition first and has a `dry_run` option, with a suffix for dev and prod copies), calls deployed tools over a session (`call_tool`), and grants a role everything the tools need (`grant_usage`).
   - `Tool.builtin` adds the MCP server's built-in tool types (such as Cortex Agent, Cortex Analyst and Cortex Search) to a server.
 - Added `get_external_secret_json` to `snowflake.snowpark.secrets` (Private Preview) to read an external secret from AWS, Azure, or GCP. It returns JSON text with the secret value under the `value` key.
+- Added support for the following functions in `functions.py`:
+  - `vector_avg`
+  - `vector_cosine_similarity`
+  - `vector_l1_distance`
+  - `vector_max`
+  - `vector_min`
+  - `vector_normalize`
+  - `vector_sum`
+  - `vector_truncate`
 
 #### Improvements
 
@@ -27,7 +106,8 @@
   - Packages that are not free-threading safe, such as pandas 2.x, lxml and pyodbc, fail to load, and packages without free-threaded (`cp314t`) wheels, such as oracledb, fail to install. As a result, `DataFrameReader.xml` with the `rowTag` option, the `xpath` functions, and `DataFrameReader.dbapi` UDTF ingestion for SQL Server and Oracle are not supported from a free-threaded client.
   - `DataFrame.to_polars` does not work on a free-threaded client, because polars has no free-threaded build.
   - On a free-threaded client, the `pandas` extra installs pandas 2.x, which re-enables the GIL when imported; install pandas 3 instead. The `opentelemetry` extra fails to install because grpcio has no free-threaded build; install `opentelemetry-api`, `opentelemetry-sdk`, `opentelemetry-exporter-otlp-proto-http` and `requests` instead.
-- `to_timestamp`, `to_char`/`to_varchar`, `to_binary` and `try_to_binary` now accept the format as a `Column` or a literal `str`. `to_binary` and `try_to_binary` now pass an empty-string format to Snowflake instead of silently ignoring it.
+- `DataFrameReader.schema()` now also accepts a DDL string such as `"id INT, name STRING"`, which is converted to a `StructType` with Snowflake data types and identifier rules, like the names passed to `StructField`: a double-quoted name is case-sensitive, and an unquoted name is case-insensitive, except that JSON, Parquet and XML reads match it exactly as written.
+- Type strings now accept the Snowflake type synonyms `TINYINT`, `CHAR` and `CHARACTER` (with an optional length), `DEC`, `REAL`, `FLOAT4` and `FLOAT8`, and `COMMENT '...'`.
 - `trace_sql_errors_to_dataframe` of `Session.debug` (Experimental) now maps a SQL compilation error to the single DataFrame operation that caused it when the SQL simplifier merges several operations into one query.
 - `trace_sql_errors_to_dataframe` of `Session.debug` (Experimental) now maps SQL compilation errors that have no line number to the DataFrame operations that caused them, using up to 32 extra describe attempts on failure.
 
@@ -37,12 +117,12 @@
 - Fixed a bug where `Table.sample` and seeded `DataFrame.stat.sample_by` ignored time travel and Iceberg incremental reads and sampled the current table. For Iceberg incremental reads, `seed` and `SYSTEM`/`BLOCK` sampling are now ignored with a warning.
 - Fixed a bug where `Table.sample` and seeded `DataFrame.stat.sample_by` on a table embedded `seed` into the SQL without validating it. A `seed` that is not an integer between 0 and 2147483647 now raises `ValueError`.
 - Fixed a bug where `DataFrameReader.table` failed when a time travel reader option was set to `None`, e.g. `option("time_travel_mode", None)` together with `option("as-of-timestamp", ...)`. Time travel options set to `None` are now treated as unset.
+- Fixed a bug where `trace_sql_errors_to_dataframe` did not map SQL syntax errors, including unexpected end-of-input errors, to the Python operation that generated the failing SQL.
 - Fixed a bug where `trace_sql_errors_to_dataframe` of `Session.debug` (Experimental) removed empty lines inside string literals of raw SQL, which changed query results.
 - Fixed a bug in `DataFrameReader.jdbc` where a `query` that contained string literals, backslashes or newlines failed with a SQL compilation error during schema inference.
 - Fixed a bug in `DataFrameReader.jdbc` where reading failed when `DEFAULT_DDL_COLLATION` was set.
 - Fixed a bug in `DataFrameReader.jdbc` where a read with many partitions failed with `This connection has been closed`.
 - Fixed a bug in `DataFrameReader.jdbc` where JDBC connections were not closed when ingestion failed or a stream was closed before exhaustion.
-- Updated `DataFrameReader.jdbc` to remove recognized credential options from URL/properties before registration and reject unsupported or ambiguous connection syntax. Supported forms include simple PostgreSQL/MySQL network URLs, SQL Server braced properties, and unquoted Oracle thin URLs and credential-free descriptors. Credentials must come from the Snowflake secret; arbitrary query and session-initialization SQL is not sanitized. Generated Java literals now preserve special characters, and JDBC failures report static stage messages without driver messages or exception causes.
 
 ## 1.58.0 (2026-11-19)
 
@@ -54,8 +134,6 @@
 
 #### Improvements
 
-- `DataFrameReader.schema()` now also accepts a DDL string such as `"id INT, name STRING"`, which is converted to a `StructType` with Snowflake data types and identifier rules, like the names passed to `StructField`: a double-quoted name is case-sensitive, and an unquoted name is case-insensitive, except that JSON, Parquet and XML reads match it exactly as written.
-- Type strings now accept the Snowflake type synonyms `TINYINT`, `CHAR` and `CHARACTER` (with an optional length), `DEC`, `REAL`, `FLOAT4` and `FLOAT8`, and `COMMENT '...'`.
 - `to_timestamp`, `to_char`/`to_varchar`, `to_binary` and `try_to_binary` now accept the format as a `Column` or a literal `str`. `to_binary` and `try_to_binary` now pass an empty-string format to Snowflake instead of silently ignoring it.
 
 #### Bug Fixes

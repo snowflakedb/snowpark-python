@@ -164,6 +164,7 @@ from snowflake.snowpark.mock._snowflake_data_type import (
     get_coerce_result_type,
 )
 from snowflake.snowpark.mock._util import (
+    cast_decimal_column_to_float,
     convert_wildcard_to_regex,
     custom_comparator,
     fix_drift_between_column_sf_type_and_dtype,
@@ -173,6 +174,7 @@ from snowflake.snowpark.types import (
     BooleanType,
     ByteType,
     DateType,
+    DecFloatType,
     DecimalType,
     DoubleType,
     FloatType,
@@ -2397,6 +2399,13 @@ def calculate_expression(
             right = fix_drift_between_column_sf_type_and_dtype(
                 calculate_expression(exp.right, input_data, analyzer, expr_to_alias)
             )
+            # Snowflake computes NUMBER with FLOAT, and POWER, in floating point
+            if isinstance(exp, Pow) or any(
+                isinstance(c.sf_type.datatype, (FloatType, DoubleType, DecFloatType))
+                for c in (left, right)
+            ):
+                left = cast_decimal_column_to_float(left)
+                right = cast_decimal_column_to_float(right)
         else:
             # INTERVAL is syntactic sugar for DATEADD.
             right = exp.right
@@ -2731,6 +2740,7 @@ def calculate_expression(
             indexer = RowFrameIndexer(frame_spec=window_spec.frame_spec)
             res = res.rolling(indexer)
             res_index = list(res.count().index)
+            pd_index = res_index
             windows = [w for w in res]
 
         elif isinstance(window_spec.frame_spec.frame_type, RangeFrame):
@@ -2795,7 +2805,7 @@ def calculate_expression(
             )
             ignore_nulls = window_function.ignore_nulls
             res_cols = []
-            for current_row, w in zip(res_index, windows):
+            for current_row, w in zip(pd_index, windows):
                 row_idx = list(w.index).index(
                     current_row
                 )  # the row's 0-base index in the window
@@ -2930,7 +2940,7 @@ def calculate_expression(
             res_col = ColumnEmulator(
                 data=res_cols, dtype=object
             )  # dtype=object prevents implicit converting None to Nan
-            res_col.index = res_index
+            res_col.index = pd_index
             res_col.sf_type = (
                 calculated_sf_type
                 if calculated_sf_type

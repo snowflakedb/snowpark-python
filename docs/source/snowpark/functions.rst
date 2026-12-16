@@ -221,7 +221,7 @@ Functions
     first_value
     flatten
     floor
-    format_string_template
+    fl_filter_pages
     fl_get_content_type
     fl_get_etag
     fl_get_file_type
@@ -236,6 +236,7 @@ Functions
     fl_is_document
     fl_is_image
     fl_is_video
+    format_string_template
     from_unixtime
     from_utc_timestamp
     function
@@ -580,6 +581,7 @@ Functions
     try_to_decfloat
     try_to_decimal
     try_to_double
+    try_to_file
     try_to_number
     try_to_numeric
     try_to_time
@@ -602,8 +604,16 @@ Functions
     var_samp
     variance
     vectorized
+    vector_avg
+    vector_cosine_similarity
     vector_inner_product
+    vector_l1_distance
     vector_l2_distance
+    vector_max
+    vector_min
+    vector_normalize
+    vector_sum
+    vector_truncate
     weekofyear
     width_bucket
     when

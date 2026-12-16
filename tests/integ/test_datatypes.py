@@ -10,7 +10,8 @@ from unittest import mock
 import pytest
 
 from snowflake.snowpark import DataFrame, Row, context
-from snowflake.snowpark.functions import lit
+from snowflake.snowpark.exceptions import SnowparkSQLException
+from snowflake.snowpark.functions import col, lit, sum as sum_, to_decimal
 from snowflake.snowpark.types import (
     BooleanType,
     DecFloatType,
@@ -191,6 +192,103 @@ def test_div_decimal_double(session):
     df2 = session.create_dataframe([[11, 13]], schema=["a", "b"])
     df2 = df2.select([df2["a"] / df2["b"]])
     Utils.check_answer(df2, [Row(Decimal("0.846154"))])
+
+
+def test_decimal_arithmetic_is_exact(session):
+    schema = StructType(
+        [StructField("a", DecimalType(38, 2)), StructField("b", DecimalType(38, 2))]
+    )
+    df = session.create_dataframe(
+        [
+            [Decimal("12345678901234567.89"), Decimal("0.01")],
+            [Decimal("123456789012345678901234567890123456.78"), Decimal("0.01")],
+        ],
+        schema=schema,
+    )
+    Utils.check_answer(
+        df,
+        [
+            Row(Decimal("12345678901234567.89"), Decimal("0.01")),
+            Row(Decimal("123456789012345678901234567890123456.78"), Decimal("0.01")),
+        ],
+    )
+    Utils.check_answer(
+        df.select(col("a") + col("b"), col("a") - col("b"), col("a") * col("b")),
+        [
+            Row(
+                Decimal("12345678901234567.90"),
+                Decimal("12345678901234567.88"),
+                Decimal("123456789012345.6789"),
+            ),
+            Row(
+                Decimal("123456789012345678901234567890123456.79"),
+                Decimal("123456789012345678901234567890123456.77"),
+                Decimal("1234567890123456789012345678901234.5678"),
+            ),
+        ],
+    )
+    Utils.check_answer(
+        df.select(sum_("a")), [Row(Decimal("123456789012345678913580246791358024.67"))]
+    )
+
+    df = session.create_dataframe(
+        [[Decimal("12345678901234567.89"), Decimal("0.01")]], schema=schema
+    )
+    Utils.check_answer(
+        df.select(col("a") / col("b")), [Row(Decimal("1234567890123456789.00000000"))]
+    )
+    df = session.create_dataframe([[Decimal("0.10"), Decimal("0.20")]], schema=schema)
+    assert df.filter(col("a") + col("b") == lit(Decimal("0.30"))).count() == 1
+    df = session.create_dataframe([[1, 128]], schema=["a", "b"])
+    Utils.check_answer(df.select(col("a") / col("b")), [Row(Decimal("0.007813"))])
+
+
+def test_decimal_conversion_rounds_half_up(session):
+    df = session.create_dataframe(
+        [["1.25", Decimal("0.15")], ["-1.25", Decimal("-0.15")]],
+        schema=StructType(
+            [StructField("s", StringType()), StructField("d", DecimalType(10, 2))]
+        ),
+    )
+    Utils.check_answer(
+        df.select(to_decimal("s", 10, 1), col("d").cast(DecimalType(10, 1))),
+        [
+            Row(Decimal("1.3"), Decimal("0.2")),
+            Row(Decimal("-1.3"), Decimal("-0.2")),
+        ],
+    )
+
+
+def test_to_decimal_out_of_range(session):
+    df = session.create_dataframe([["100"]], schema=["s"])
+    with pytest.raises(SnowparkSQLException, match="out of range"):
+        df.select(to_decimal("s", 2, 0)).collect()
+
+
+def test_decimal_with_float_operands(session):
+    df = session.create_dataframe(
+        [[Decimal("1.10"), 1.1], [Decimal("1.50"), 2.25], [None, 2.25]],
+        schema=StructType(
+            [StructField("d", DecimalType(10, 2)), StructField("f", DoubleType())]
+        ),
+    )
+    added = df.select(col("d") + col("f"))
+    assert added.schema.fields[0].datatype == DoubleType()
+    Utils.check_answer(added, [Row(2.2), Row(3.75), Row(None)])
+
+    powered = df.filter(col("d").is_not_null()).select(col("d") ** 2)
+    assert powered.schema.fields[0].datatype == DoubleType()
+    Utils.check_answer(powered, [Row(1.2100000000000002), Row(2.25)])
+
+    assert df.filter(col("d") == col("f")).count() == 1
+
+
+def test_decimal_division_by_zero(session):
+    df = session.create_dataframe(
+        [[Decimal("1.50")]], schema=StructType([StructField("d", DecimalType(10, 2))])
+    )
+    with pytest.raises(SnowparkSQLException, match="Division by zero"):
+        df.select(col("d") / lit(0)).collect()
 
 
 def test_modulo_basic(session):

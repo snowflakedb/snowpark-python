@@ -7,6 +7,7 @@ import datetime
 import decimal
 import json
 import math
+import os
 import re
 from itertools import chain
 
@@ -17,6 +18,7 @@ from snowflake.snowpark.exceptions import SnowparkSQLException
 from snowflake.snowpark.functions import (
     _concat_ws_ignore_nulls,
     abs,
+    ai_parse_document,
     array_agg,
     format_string_template,
     array_append,
@@ -152,6 +154,8 @@ from snowflake.snowpark.functions import (
     to_decfloat,
     to_decimal,
     to_double,
+    fl_filter_pages,
+    to_file,
     to_json,
     to_object,
     to_timestamp,
@@ -169,6 +173,7 @@ from snowflake.snowpark.functions import (
     try_to_decfloat,
     try_to_decimal,
     try_to_double,
+    try_to_file,
     try_to_number,
     try_to_numeric,
     try_to_time,
@@ -178,9 +183,17 @@ from snowflake.snowpark.functions import (
     try_to_timestamp_tz,
     uniform,
     upper,
+    vector_avg,
     vector_cosine_distance,
+    vector_cosine_similarity,
     vector_inner_product,
+    vector_l1_distance,
     vector_l2_distance,
+    vector_max,
+    vector_min,
+    vector_normalize,
+    vector_sum,
+    vector_truncate,
     year,
 )
 import functools
@@ -1923,6 +1936,78 @@ def test_array_sort(session):
     Utils.check_answer(res, [Row(SORTED_A="[\n  null,\n  20,\n  10,\n  0\n]")])
 
 
+def _vector_to_list(value):
+    if isinstance(value, str):
+        value = json.loads(value)
+    return [float(x) for x in value]
+
+
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="vector functions are not supported in local testing",
+)
+@pytest.mark.parametrize("elem_type", ["int", "float"])
+def test_vector_similarity_and_manipulation(session, elem_type):
+    df = session.sql(
+        f"select [1,2,3]::vector({elem_type},3) as a, [2,4,6]::vector({elem_type},3) as b"
+    )
+    res = df.select(
+        vector_cosine_similarity(df.a, df.b).as_("cos"),
+        vector_l1_distance(df.a, df.b).as_("l1"),
+    ).collect()
+    assert res[0]["COS"] == pytest.approx(1.0, abs=1e-3)
+    assert res[0]["L1"] == pytest.approx(6.0, abs=1e-3)
+
+    res = df.select(vector_normalize(df.a).as_("n")).collect()
+    expected = [x / 14**0.5 for x in (1, 2, 3)]
+    assert _vector_to_list(res[0]["N"]) == pytest.approx(expected, abs=1e-3)
+
+    for dim in (2, lit(2)):
+        res = df.select(vector_truncate(df.a, dim).as_("t")).collect()
+        assert _vector_to_list(res[0]["T"]) == [1, 2]
+
+    # NULL input
+    null_df = session.sql(f"select null::vector({elem_type},3) as a")
+    assert null_df.select(vector_normalize("a")).collect()[0][0] is None
+
+
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="vector functions are not supported in local testing",
+)
+@pytest.mark.parametrize("elem_type", ["int", "float"])
+def test_vector_aggregates(session, elem_type):
+    df = session.sql(
+        f"""select 'x' as k, [1,4]::vector({elem_type},2) as v
+        union all select 'x', [3,2]::vector({elem_type},2)
+        union all select 'y', [5,6]::vector({elem_type},2)"""
+    )
+
+    to_list = _vector_to_list
+
+    res = (
+        df.group_by("k")
+        .agg(
+            vector_avg("v").as_("avg"),
+            vector_sum("v").as_("sum"),
+            vector_min("v").as_("min"),
+            vector_max("v").as_("max"),
+        )
+        .sort("k")
+        .collect()
+    )
+    assert to_list(res[0]["AVG"]) == pytest.approx([2, 3])
+    assert to_list(res[0]["SUM"]) == pytest.approx([4, 6])
+    assert to_list(res[0]["MIN"]) == pytest.approx([1, 2])
+    assert to_list(res[0]["MAX"]) == pytest.approx([3, 4])
+    assert to_list(res[1]["AVG"]) == pytest.approx([5, 6])
+    assert to_list(res[1]["SUM"]) == pytest.approx([5, 6])
+
+    # no group by
+    res = df.agg(vector_sum("v").as_("sum")).collect()
+    assert to_list(res[0]["SUM"]) == pytest.approx([9, 12])
+
+
 @pytest.mark.xfail(reason="SNOW-974852 vectors are not yet rolled out", strict=False)
 def test_vector_distances(session):
     df = session.sql("select [1,2,3]::vector(int,3) as a, [2,3,4]::vector(int,3) as b")
@@ -3206,3 +3291,101 @@ def test_try_to_double_decfloat(session, local_testing_mode):
                 df.select(f("a", "9.99")).collect()
             with pytest.raises(NotImplementedError):
                 df.select(f("a", col("fmt"))).collect()
+
+
+_NO_LOCAL_TESTING_FILE = pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="FILE type functions are not supported in local testing",
+)
+
+
+@pytest.fixture
+def file_stage(session, resources_path):
+    stage = Utils.random_stage_name()
+    session.sql(
+        f"create or replace temp stage {stage} ENCRYPTION = (TYPE = 'SNOWFLAKE_SSE')"
+    ).collect()
+    session.file.put(
+        os.path.join(resources_path, "doc.pdf"), f"@{stage}", auto_compress=False
+    )
+    yield stage
+
+
+@_NO_LOCAL_TESTING_FILE
+@pytest.mark.parametrize("func", [to_file, try_to_file])
+def test_to_file_forms(session, file_stage, func):
+
+    uri = f"@{file_stage}/doc.pdf"
+    df = session.create_dataframe(
+        [[f"@{file_stage}", "doc.pdf", uri]], schema=["s", "p", "u"]
+    )
+    row = df.select(
+        func(uri).alias("uri"),
+        func(f"@{file_stage}", "doc.pdf").alias("two_args"),
+        func(col("s"), col("p")).alias("cols"),
+        func(col("u")).alias("col_uri"),
+    ).collect()[0]
+    for v in row:
+        assert json.loads(v)["RELATIVE_PATH"] == "doc.pdf"
+
+    # metadata object form
+    meta = json.loads(row[0])
+    meta_row = df.select(func(parse_json(lit(json.dumps(meta)))).alias("f")).collect()[
+        0
+    ]
+    assert json.loads(meta_row[0])["RELATIVE_PATH"] == "doc.pdf"
+
+
+@_NO_LOCAL_TESTING_FILE
+def test_try_to_file_null_and_invalid(session, file_stage):
+    row = (
+        session.range(1)
+        .select(
+            try_to_file(f"@{file_stage}", "missing.pdf").alias("missing"),
+            try_to_file(f"@{file_stage}/missing.pdf").alias("missing_uri"),
+            try_to_file(lit(None).cast("string")).alias("null_input"),
+            try_to_file(parse_json(lit('{"STAGE": "x"}'))).alias("bad_metadata"),
+        )
+        .collect()[0]
+    )
+    assert all(v is None for v in row)
+
+    # to_file raises for the same invalid input
+    with pytest.raises(SnowparkSQLException):
+        session.range(1).select(to_file(f"@{file_stage}", "missing.pdf")).collect()
+
+
+@_NO_LOCAL_TESTING_FILE
+@pytest.mark.parametrize(
+    "pages, expected",
+    [
+        ([{"start": 0, "end": 1}], 1),
+        ([{"start": 1, "end": 3}], 2),
+        ([{"start": -1}], 1),
+        ([{"start": -2}], 2),
+        ([{"end": 2}], 2),
+        ([{"start": 1, "end": -1}], 1),
+        ([{"end": 1}, {"start": -1}], 2),
+        ([{}], 3),
+    ],
+)
+def test_fl_filter_pages(session, file_stage, pages, expected):
+
+    f = fl_filter_pages(to_file(f"@{file_stage}/doc.pdf"), pages)
+    result = (
+        session.range(1).select(ai_parse_document(f, mode="OCR").alias("r")).collect()
+    )
+    metadata = json.loads(result[0][0])["metadata"]
+    assert metadata["processedPageCount"] == expected
+
+
+@_NO_LOCAL_TESTING_FILE
+def test_fl_filter_pages_columns(session, file_stage):
+
+    df = session.create_dataframe(
+        [[f"@{file_stage}/doc.pdf", [{"start": 0, "end": 1}]]],
+        schema=["path", "pages"],
+    )
+    f = fl_filter_pages(to_file(col("path")), col("pages"))
+    result = df.select(ai_parse_document(f, mode="OCR").alias("r")).collect()
+    assert json.loads(result[0][0])["metadata"]["processedPageCount"] == 1

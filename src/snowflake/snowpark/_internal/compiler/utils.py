@@ -3,11 +3,12 @@
 # Copyright (c) 2012-2025 Snowflake Computing Inc. All rights reserved.
 #
 import copy
+from dataclasses import replace
 import logging
 import tempfile
 from typing import Dict, List, Optional, Set, Union
 
-from snowflake.snowpark._internal import debug_config
+import snowflake.snowpark.context as context
 from snowflake.snowpark._internal.analyzer.binary_plan_node import BinaryNode
 from snowflake.snowpark._internal.analyzer.query_plan_analysis_utils import (
     get_complexity_score,
@@ -101,6 +102,21 @@ def resolve_and_update_snowflake_plan(
 
     # copy over the newly resolved fields to make it an in-place update
     node.queries = new_snowflake_plan.queries
+    if context._enable_trace_sql_errors_to_dataframe:
+        # Re-resolution gives the new plan a fresh UUID, but its queries are
+        # installed on the existing node. Rebind only the new plan's own lines;
+        # child UUIDs must still identify the same descendants.
+        node.queries = list(node.queries)
+        node.queries[-1] = copy.copy(node.queries[-1])
+        node.queries[-1].query_line_intervals = [
+            replace(
+                interval,
+                uuid=node.uuid
+                if interval.uuid == new_snowflake_plan.uuid
+                else interval.uuid,
+            )
+            for interval in node.queries[-1].query_line_intervals
+        ]
     node.post_actions = new_snowflake_plan.post_actions
     node.expr_to_alias = new_snowflake_plan.expr_to_alias
     node.is_ddl_on_temp_object = new_snowflake_plan.is_ddl_on_temp_object
@@ -227,6 +243,10 @@ def update_resolvable_node(
     if not isinstance(node, (SnowflakePlan, Selectable)):
         raise ValueError(f"It is not valid to update node with type {type(node)}.")
 
+    # Retained copy diagnostics describe the old SQL, not a regenerated node.
+    if isinstance(node, Selectable):
+        node._sql_error_plan = None
+
     # reset the cumulative_node_complexity for all nodes
     node.reset_cumulative_node_complexity()
 
@@ -351,6 +371,7 @@ def get_snowflake_plan_queries(
         # make a copy of the original query to avoid any update to the
         # original query object
         plan_queries = copy.copy(plan.queries)
+        plan_queries[-1] = copy.copy(plan_queries[-1])
         post_action_queries = copy.copy(plan.post_actions)
         table_names = []
         definition_queries = []
@@ -365,8 +386,9 @@ def get_snowflake_plan_queries(
                 final_query_params.extend(definition_query.params)
         with_query = cte_statement(definition_queries, table_names)
         cte_segments = None
-        if resolved_with_query_block_plans is not None and debug_config.enabled(
-            plan.session, "trace_sql_errors_to_dataframe"
+        if (
+            resolved_with_query_block_plans is not None
+            and context._enable_trace_sql_errors_to_dataframe
         ):
             # Record which plan generated each part of the compiled query, so that a SQL
             # error line can be mapped back with the line intervals of that plan.

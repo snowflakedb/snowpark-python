@@ -28,6 +28,8 @@ from snowflake.snowpark.functions import (
     desc,
     get,
     is_null,
+    lag,
+    lead,
     lit,
     max,
     min,
@@ -36,6 +38,7 @@ from snowflake.snowpark.functions import (
     sum,
     to_char,
     to_date,
+    to_decimal,
 )
 from snowflake.snowpark.mock._functions import MockedFunctionRegistry, patch
 from snowflake.snowpark.mock._snowflake_data_type import ColumnEmulator, ColumnType
@@ -681,6 +684,102 @@ def test_window_indexing(session):
     )
 
 
+LAG_LEAD_MULTI_PARTITION_DATA = [
+    [1, 1, 2, "a"],
+    [2, 1, 2, "b"],
+    [3, 1, 3, "c"],
+    [4, 1, 1, "d"],
+    [5, 1, 1, "e"],
+    [6, 1, 1, "f"],
+    [7, 1, 2, "g"],
+    [8, 1, 2, "h"],
+    [9, 1, 3, "i"],
+    [10, 1, 2, "j"],
+    [11, 2, 1, "k"],
+    [12, 1, 1, "l"],
+    [13, 2, 3, "m"],
+]
+
+
+def test_lag_with_multiple_partition_columns(session):
+    df = session.create_dataframe(
+        LAG_LEAD_MULTI_PARTITION_DATA, ["ID", "GROUP_ONE", "GROUP_TWO", "LETTER"]
+    )
+    window = Window.partition_by("GROUP_ONE", "GROUP_TWO").order_by("ID")
+    Utils.check_answer(
+        df.select("ID", lag("LETTER").over(window)),
+        [
+            Row(1, None),
+            Row(2, "a"),
+            Row(3, None),
+            Row(4, None),
+            Row(5, "d"),
+            Row(6, "e"),
+            Row(7, "b"),
+            Row(8, "g"),
+            Row(9, "c"),
+            Row(10, "h"),
+            Row(11, None),
+            Row(12, "f"),
+            Row(13, None),
+        ],
+    )
+
+
+def test_lead_with_multiple_partition_columns(session):
+    df = session.create_dataframe(
+        LAG_LEAD_MULTI_PARTITION_DATA, ["ID", "GROUP_ONE", "GROUP_TWO", "LETTER"]
+    )
+    window = Window.partition_by("GROUP_ONE", "GROUP_TWO").order_by("ID")
+    Utils.check_answer(
+        df.select("ID", lead("LETTER").over(window)),
+        [
+            Row(1, "b"),
+            Row(2, "g"),
+            Row(3, "i"),
+            Row(4, "e"),
+            Row(5, "f"),
+            Row(6, "l"),
+            Row(7, "h"),
+            Row(8, "j"),
+            Row(9, None),
+            Row(10, None),
+            Row(11, None),
+            Row(12, None),
+            Row(13, None),
+        ],
+    )
+
+
+def test_rows_between_with_multiple_partition_columns(session):
+    df = session.create_dataframe(
+        LAG_LEAD_MULTI_PARTITION_DATA, ["ID", "GROUP_ONE", "GROUP_TWO", "LETTER"]
+    )
+    window = (
+        Window.partition_by("GROUP_ONE", "GROUP_TWO")
+        .order_by("ID")
+        .rows_between(Window.UNBOUNDED_PRECEDING, Window.CURRENT_ROW)
+    )
+    Utils.check_answer(
+        df.select("ID", sum("ID").over(window)),
+        [
+            Row(1, 1),
+            Row(2, 3),
+            Row(3, 3),
+            Row(4, 4),
+            Row(5, 9),
+            Row(6, 15),
+            Row(7, 10),
+            Row(8, 18),
+            Row(9, 12),
+            Row(10, 28),
+            Row(11, 11),
+            Row(12, 27),
+            Row(13, 13),
+        ],
+    )
+
+
 def test_get(session):
     data = [
         Row(101, 1, "cat"),
@@ -884,3 +983,10 @@ def test_save_as_table_column_order_name_array_type(session):
     assert len(result) == 1
     assert result[0]["ID"] == 1
     assert result[0]["TAGS"] is None
+
+
+@pytest.mark.parametrize("value", ["inf", "NaN"])
+def test_to_decimal_rejects_non_finite_string(session, value):
+    df = session.create_dataframe([[value]], schema=["s"])
+    with pytest.raises(SnowparkLocalTestingException, match="infinity and NaN"):
+        df.select(to_decimal("s", 10, 0)).collect()

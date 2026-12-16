@@ -71,8 +71,10 @@ from snowflake.snowpark._internal.utils import (
 )
 
 if IS_V5_DRIVER:
+    from snowflake.connector._internal.errorcode import ER_NO_PYARROW
     from snowflake.connector.errors import ReauthenticationRequest
 else:
+    from snowflake.connector.errorcode import ER_NO_PYARROW
     from snowflake.connector.network import ReauthenticationRequest
 from snowflake.snowpark import context
 from snowflake.snowpark.async_job import AsyncJob, _AsyncResultType
@@ -96,6 +98,14 @@ PARAM_INTERNAL_APPLICATION_NAME = "internal_application_name"
 PARAM_INTERNAL_APPLICATION_VERSION = "internal_application_version"
 DEFAULT_STRING_SIZE = 16777216
 MAX_STRING_SIZE = 134217728
+
+
+def _missing_pandas_packages() -> List[str]:
+    return [
+        package
+        for package in ("pandas", "pyarrow")
+        if importlib.util.find_spec(package) is None
+    ]
 
 
 def _build_target_path(stage_location: str, dest_prefix: str = "") -> str:
@@ -525,6 +535,7 @@ class ServerConnection:
         num_statements: Optional[int] = None,
         ignore_results: bool = False,
         async_post_actions: Optional[List[Query]] = None,
+        async_error_context: Optional[SnowflakePlan] = None,
         to_arrow: bool = False,
         **kwargs,
     ) -> Union[Dict[str, Any], AsyncJob]:
@@ -578,6 +589,7 @@ class ServerConnection:
                 log_on_exception,
                 case_sensitive=case_sensitive,
                 num_statements=num_statements,
+                _error_context=async_error_context,
                 **kwargs,
             )
 
@@ -630,8 +642,21 @@ class ServerConnection:
             except KeyboardInterrupt:
                 raise
             except BaseException as ex:
+                message = str(ex)
+                missing_packages = (
+                    _missing_pandas_packages()
+                    if getattr(ex, "errno", None) == ER_NO_PYARROW
+                    else []
+                )
+                if missing_packages:
+                    # Connectors before v5 report a missing pyarrow as a missing pandas.
+                    message = (
+                        f"Required packages are not installed: {', '.join(missing_packages)}. "
+                        'Install them with `pip install "snowflake-snowpark-python[pandas]"`, '
+                        "or add them to the packages of your stored procedure."
+                    )
                 raise SnowparkClientExceptionMessages.SERVER_FAILED_FETCH_PANDAS(
-                    str(ex)
+                    message
                 )
         elif to_pandas:
             data_or_iter = _json_fallback(results_cursor, to_iter)
@@ -858,6 +883,17 @@ class ServerConnection:
             main_queries = plan_queries[PlanQueryType.QUERIES]
             post_actions = plan_queries[PlanQueryType.POST_ACTIONS]
             placeholders = {}
+            async_error_context = None
+            if not block:
+                from snowflake.snowpark._internal.df_trace import is_tracing_enabled
+                from snowflake.snowpark._internal.debug_utils import snapshot_async_plan
+
+                if is_tracing_enabled(plan.session):
+                    try:
+                        async_error_context = snapshot_async_plan(plan, plan_queries)
+                    except Exception:
+                        # Optional diagnostics must not prevent query submission.
+                        pass
             is_batch_insert = False
             for q in main_queries:
                 if isinstance(q, BatchInsertQuery):
@@ -877,6 +913,14 @@ class ServerConnection:
                     last_place_holder = q.query_id_place_holder
                     params.extend(q.params)
 
+                if async_error_context is not None:
+                    for captured, sql in zip(
+                        async_error_context._last_execution_queries[
+                            PlanQueryType.QUERIES
+                        ],
+                        final_queries,
+                    ):
+                        captured.sql = sql
                 result = self.run_query(
                     ";".join(final_queries),
                     to_pandas,
@@ -891,6 +935,7 @@ class ServerConnection:
                     params=params,
                     ignore_results=ignore_results,
                     async_post_actions=post_actions,
+                    async_error_context=async_error_context,
                     to_arrow=to_arrow,
                     **kwargs,
                 )
@@ -932,6 +977,7 @@ class ServerConnection:
                             params=query.params,
                             ignore_results=ignore_results,
                             async_post_actions=post_actions,
+                            async_error_context=async_error_context,
                             to_arrow=to_arrow and is_final_query,
                             **kwargs,
                         )

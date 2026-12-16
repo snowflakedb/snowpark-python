@@ -244,16 +244,16 @@ def fix_drift_between_column_sf_type_and_dtype(col: ColumnEmulator):
         ArrayType: object,
         BinaryType: object,
         BooleanType: bool,
-        ByteType: numpy.int8 if not col.sf_type.nullable else "Int8",
+        ByteType: numpy.int64 if not col.sf_type.nullable else "Int64",
         DateType: object,
         DecFloatType: numpy.float64,
-        DecimalType: numpy.float64,
+        DecimalType: object,
         DoubleType: numpy.float64,
         FloatType: numpy.float64,
         IntegerType: numpy.int64 if not col.sf_type.nullable else "Int64",
         LongType: numpy.int64 if not col.sf_type.nullable else "Int64",
         NullType: object,
-        ShortType: numpy.int8 if not col.sf_type.nullable else "Int8",
+        ShortType: numpy.int64 if not col.sf_type.nullable else "Int64",
         StringType: object,
         TimestampType: object,  # "datetime64[us]", not working on Python3.8 pandas 2.0.8 + numpy 1.24.4
         TimeType: object,
@@ -263,6 +263,19 @@ def fix_drift_between_column_sf_type_and_dtype(col: ColumnEmulator):
     fixed_type = sf_type_to_dtype.get(type(col.sf_type.datatype), object)
     col = col.astype(fixed_type, errors="ignore")
     return col
+
+
+def cast_decimal_column_to_float(col: ColumnEmulator) -> ColumnEmulator:
+    if not isinstance(col.sf_type.datatype, DecimalType):
+        return col
+    if not col.apply(lambda x: x is None).any():
+        return col.astype(float)
+    # keep None, reset_nan_to_none_if_necessary needs it to tell NULL apart from NaN
+    result = ColumnEmulator(
+        [None if x is None else float(x) for x in col], index=col.index, dtype=object
+    )
+    result.sf_type = col.sf_type
+    return result
 
 
 def get_fully_qualified_name(

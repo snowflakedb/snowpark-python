@@ -1,6 +1,8 @@
 #
 # Copyright (c) 2012-2025 Snowflake Computing Inc. All rights reserved.
 #
+import math
+from decimal import ROUND_HALF_UP, Context, Decimal, InvalidOperation, localcontext
 from typing import Any, Dict, Iterable, NamedTuple, Optional, Union
 
 from snowflake.snowpark.mock._options import (
@@ -48,6 +50,9 @@ _TIMESTAMP_TYPE_TIMEZONE_MAPPING = {
     "TIMESTAMP_LTZ": TimestampTimeZone.LTZ,
     "TIMESTAMP_TZ": TimestampTimeZone.TZ,
 }
+
+# the default decimal context keeps only 28 digits, SF NUMBER keeps up to 38
+NUMBER_CONTEXT = Context(prec=38, rounding=ROUND_HALF_UP)
 
 
 def infer_sp_type_from_python_type(p: Any) -> DataType:
@@ -227,6 +232,44 @@ def replace_pd_na_with_nan(res_col):
     )
     restored._sf_type = res_col._sf_type
     return restored
+
+
+def to_truncated_remainder(dividend, divisor, floor_remainder):
+    """Snowflake's MOD takes the sign of the dividend; pandas' takes the sign of the divisor."""
+    positions, values = [], []
+    for idx, (a, b, r) in enumerate(zip(dividend, divisor, floor_remainder)):
+        if isinstance(b, float) and math.isinf(b):
+            # Snowflake returns NaN for an infinite divisor; IEEE remainder returns the dividend
+            positions.append(idx)
+            values.append(float("nan"))
+            continue
+        if pd.isna(r) or r == 0 or (r < 0) == (a < 0):
+            continue
+        magnitude = abs(a) % abs(b)
+        if hasattr(magnitude, "item"):
+            # numpy scalar -> python scalar, so object columns keep python ints/floats
+            magnitude = magnitude.item()
+        positions.append(idx)
+        values.append(-magnitude if a < 0 else magnitude)
+    if positions:
+        floor_remainder.iloc[positions] = values
+    return floor_remainder
+
+
+def divide_as_decimal(dividend, divisor, scale: int) -> Optional[Decimal]:
+    if isna_helper(dividend) or isna_helper(divisor):
+        return None
+    divisor = Decimal(str(divisor))
+    if divisor == 0:
+        raise SnowparkLocalTestingException("Division by zero")
+    with localcontext(NUMBER_CONTEXT):
+        quotient = Decimal(str(dividend)) / divisor
+        try:
+            return quotient.quantize(Decimal(1).scaleb(-scale))
+        except InvalidOperation:
+            raise SnowparkLocalTestingException(
+                f"Numeric value '{quotient}' is out of range"
+            )
 
 
 def infer_column_type_from_python_object(obj: Any) -> ColumnType:
@@ -599,7 +642,8 @@ class ColumnEmulator(PandasSeriesType):
             other.sf_type.datatype, DateType
         ):
             return add_date_and_number(self, other)
-        result = super().__add__(other)
+        with localcontext(NUMBER_CONTEXT):
+            result = super().__add__(other)
         if self.sf_type:
             result.sf_type = calculate_type(self.sf_type, other.sf_type, op="+")
         result = reset_nan_to_none_if_necessary(self, other, result)
@@ -611,7 +655,8 @@ class ColumnEmulator(PandasSeriesType):
         ):
             return add_date_and_number(self, other)
         other = broadcast_value(other, len(self))
-        result = super().__radd__(other)
+        with localcontext(NUMBER_CONTEXT):
+            result = super().__radd__(other)
         result.sf_type = calculate_type(other.sf_type, self.sf_type, op="+")
         result = reset_nan_to_none_if_necessary(self, other, result)
         return result
@@ -622,28 +667,32 @@ class ColumnEmulator(PandasSeriesType):
         ):
             return add_date_and_number(self, -other)
         other = broadcast_value(other, len(self))
-        result = super().__sub__(other)
+        with localcontext(NUMBER_CONTEXT):
+            result = super().__sub__(other)
         result.sf_type = calculate_type(self.sf_type, other.sf_type, op="-")
         result = reset_nan_to_none_if_necessary(self, other, result)
         return result
 
     def __rsub__(self, other):
         other = broadcast_value(other, len(self))
-        result = super().__rsub__(other)
+        with localcontext(NUMBER_CONTEXT):
+            result = super().__rsub__(other)
         result.sf_type = calculate_type(other.sf_type, self.sf_type, op="-")
         result = reset_nan_to_none_if_necessary(self, other, result)
         return result
 
     def __mul__(self, other):
         other = broadcast_value(other, len(self))
-        result = super().__mul__(other)
+        with localcontext(NUMBER_CONTEXT):
+            result = super().__mul__(other)
         result.sf_type = calculate_type(self.sf_type, other.sf_type, op="*")
         result = reset_nan_to_none_if_necessary(self, other, result)
         return result
 
     def __rmul__(self, other):
         other = broadcast_value(other, len(self))
-        result = super().__rmul__(other)
+        with localcontext(NUMBER_CONTEXT):
+            result = super().__rmul__(other)
         result.sf_type = calculate_type(other.sf_type, self.sf_type, op="*")
         result = reset_nan_to_none_if_necessary(self, other, result)
         return result
@@ -732,13 +781,15 @@ class ColumnEmulator(PandasSeriesType):
 
     def __mod__(self, other):
         other = broadcast_value(other, len(self))
-        result = replace_pd_na_with_nan(super().__mod__(other))
+        result = to_truncated_remainder(self, other, super().__mod__(other))
+        result = replace_pd_na_with_nan(result)
         result.sf_type = calculate_type(self.sf_type, other.sf_type, op="%")
         return result
 
     def __rmod__(self, other):
         other = broadcast_value(other, len(self))
-        result = replace_pd_na_with_nan(super().__mod__(other))
+        result = to_truncated_remainder(other, self, super().__rmod__(other))
+        result = replace_pd_na_with_nan(result)
         result.sf_type = calculate_type(other.sf_type, self.sf_type, op="%")
         return result
 
@@ -776,12 +827,20 @@ class ColumnEmulator(PandasSeriesType):
 
     def __truediv__(self, other):
         other = broadcast_value(other, len(self))
-        result = replace_pd_na_with_nan(super().__truediv__(other))
         sf_type = calculate_type(self.sf_type, other.sf_type, op="/")
         if isinstance(sf_type.datatype, DecimalType):
-            result = result.astype("double").round(sf_type.datatype.scale)
-        elif isinstance(sf_type.datatype, (FloatType, DoubleType)):
-            result = result.astype("double").round(16)
+            result = ColumnEmulator(
+                [
+                    divide_as_decimal(x, y, sf_type.datatype.scale)
+                    for x, y in zip(self, other)
+                ],
+                index=self.index,
+                dtype=object,
+            )
+        else:
+            result = replace_pd_na_with_nan(super().__truediv__(other))
+            if isinstance(sf_type.datatype, (FloatType, DoubleType)):
+                result = result.astype("double").round(16)
         result._sf_type = sf_type
         result = reset_nan_to_none_if_necessary(self, other, result)
         return result

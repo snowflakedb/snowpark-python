@@ -21,8 +21,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional
 
-from snowflake.snowpark._internal import debug_config
-
 SNOWPARK_LIB_PATH = Path(__file__).parent.parent.resolve()
 # The path of the package as Python imported it, which is what the code objects of its frames
 # report: it differs from the resolved path when the package is installed under a symlink (e.g.
@@ -95,9 +93,10 @@ def capture_user_src_position(
 ) -> Optional[SrcPosition]:
     """Returns the position of the code of interest in the user's code.
 
-    The frame walk is the one of ``ast.utils.with_src_position``: it steps out of the Snowpark
-    package (or back ``caller_frame_depth`` frames) from the caller's caller. Returns None if the
-    frame cannot be determined.
+    Like ``ast.utils.with_src_position``, starts at the caller's caller and steps out of the
+    Snowpark package. Also skips loaded Modin package frames used by pandas conversions, but
+    stops at user callbacks and unrelated libraries. An explicit ``caller_frame_depth`` bypasses
+    filtering. Returns None if the frame cannot be determined.
     """
     frame = inspect.currentframe()
     try:
@@ -105,9 +104,23 @@ def capture_user_src_position(
             return None
         if caller_frame_depth is None:
             frame = frame.f_back.f_back  # type: ignore[union-attr]
-            while frame is not None and not SNOWPARK_LIB_PATHS.isdisjoint(
-                Path(frame.f_code.co_filename).parents
-            ):
+            while frame is not None:
+                parents = Path(frame.f_code.co_filename).parents
+                if SNOWPARK_LIB_PATHS.isdisjoint(parents):
+                    module_name = frame.f_globals.get("__name__", "")
+                    # Do not import the optional dependency, or hide user files merely named
+                    # modin. Both the module namespace and the loaded package path must match.
+                    if not (
+                        isinstance(module_name, str)
+                        and (module_name == "modin" or module_name.startswith("modin."))
+                        and any(
+                            Path(root) in parents
+                            for root in getattr(
+                                sys.modules.get("modin"), "__path__", ()
+                            )
+                        )
+                    ):
+                        break
                 frame = frame.f_back
         else:
             depth = 0
@@ -144,18 +157,23 @@ def capture_user_src_position(
 
 
 def is_tracing_enabled(session=None) -> bool:
-    """Whether a debug feature that needs the DataFrame trace is on for ``session``.
+    """Whether a debug feature that needs the DataFrame trace is on.
 
     The trace is not supported for local testing sessions.
     """
+    from snowflake.snowpark import context
+
     if not (
-        debug_config.enabled(session, "dataframe_trace_on_error")
-        or debug_config.enabled(session, "trace_sql_errors_to_dataframe")
+        context._enable_dataframe_trace_on_error
+        or context._enable_trace_sql_errors_to_dataframe
     ):
         return False
-    from snowflake.snowpark.mock._connection import MockServerConnection
+    if session is not None:
+        from snowflake.snowpark.mock._connection import MockServerConnection
 
-    return not isinstance(getattr(session, "_conn", None), MockServerConnection)
+        if isinstance(getattr(session, "_conn", None), MockServerConnection):
+            return False
+    return True
 
 
 @dataclass(frozen=True)
@@ -165,6 +183,7 @@ class ObjectCreation:
     kind: str  # "table", "view" or "sql"
     name_or_query: str
     src: Optional[SrcPosition]
+    trace_call_id: Optional[int] = None
 
 
 class ObjectCreationRegistry:
@@ -175,11 +194,17 @@ class ObjectCreationRegistry:
         self._items: List[ObjectCreation] = []
         self._lock = threading.Lock()
 
-    def add(self, kind: str, name_or_query: str, src: Optional[SrcPosition]) -> None:
+    def add(
+        self,
+        kind: str,
+        name_or_query: str,
+        src: Optional[SrcPosition],
+        trace_call_id: Optional[int] = None,
+    ) -> None:
         with self._lock:
             if len(self._items) >= self._max_size:
                 del self._items[0]
-            self._items.append(ObjectCreation(kind, name_or_query, src))
+            self._items.append(ObjectCreation(kind, name_or_query, src, trace_call_id))
 
     def items(self) -> List[ObjectCreation]:
         with self._lock:
@@ -196,12 +221,13 @@ def record_object_creation(session, kind: str, name_or_query) -> None:
     try:
         value = name_or_query
         if kind != "sql" and not isinstance(value, str):
-            # The 'already exists' context compares the last part of a structured name.
-            try:
-                value = list(value)[-1]
-            except Exception:  # pragma: no cover
-                value = str(value)
-        registry.add(kind, value, capture_user_src_position())
+            # Preserve qualifiers without consuming a caller's one-shot iterator.
+            if not isinstance(value, (list, tuple)):
+                return
+            value = ".".join(value)
+        registry.add(
+            kind, value, capture_user_src_position(), current_trace_call(session)
+        )
     except Exception:
         # The trace is only debug information: never fail the user's call because of it.
         _logger.debug("Failed to record the object creation", exc_info=True)
@@ -325,10 +351,20 @@ def current_trace_call(session=None) -> Optional[int]:
 _MAX_EXPRESSION_NODES = 10000
 
 
+_context_module = None
+
+
 def tracing_flags_on() -> bool:
-    """Fast check for the public API wrapper, which has no session: whether any session has a
-    debug feature on that records the DataFrame trace."""
-    return debug_config._tracing_sessions > 0
+    """Fast check of the tracing flags for the public API wrapper."""
+    global _context_module
+    if _context_module is None:
+        from snowflake.snowpark import context
+
+        _context_module = context
+    return (
+        _context_module._enable_dataframe_trace_on_error
+        or _context_module._enable_trace_sql_errors_to_dataframe
+    )
 
 
 # The attribute names of each expression class, read once per class by the public API wrapper:

@@ -8,7 +8,18 @@ import time
 from collections import defaultdict
 from collections.abc import Iterable
 from logging import getLogger
-from typing import Any, Dict, List, Literal, Optional, Tuple, Union, Callable
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Dict,
+    List,
+    Literal,
+    Optional,
+    Tuple,
+    Type,
+    Union,
+    Callable,
+)
 from datetime import datetime
 
 import snowflake.snowpark
@@ -100,6 +111,9 @@ from snowflake.snowpark.types import (
     VariantType,
     StructField,
 )
+
+if TYPE_CHECKING:
+    from snowflake.snowpark.datasource import DataSourceLike
 
 logger = getLogger(__name__)
 
@@ -663,6 +677,9 @@ class DataFrameReader:
         self._infer_schema_target_columns: Optional[List[str]] = None
         self.__format: Optional[str] = None
         self._data_source_format = ["jdbc", "dbapi"]
+        # options as set by the user, without upper-casing or aliasing, for custom data sources
+        self._raw_options: Dict[str, Any] = {}
+        self._custom_data_source_cls: Optional[Type["DataSourceLike"]] = None
         self._xml_inferred_schema: Optional[StructType] = None
 
         self._ast = None
@@ -974,7 +991,8 @@ class DataFrameReader:
     def schema(
         self, schema: Union[StructType, str], _emit_ast: bool = True
     ) -> "DataFrameReader":
-        """Define the schema for CSV, JSON, Parquet, or XML files that you want to read.
+        """Define the schema for CSV, JSON, Parquet, or XML files that you want to read,
+        or for a custom data source.
 
         Args:
             schema: Schema configuration for the file to be read. A DDL string such as
@@ -1061,17 +1079,31 @@ class DataFrameReader:
             "xml",
         ]
         allowed_formats.extend(self._data_source_format)
-        if canon_format not in allowed_formats:
+        if canon_format in allowed_formats:
+            self._custom_data_source_cls = None
+            self.__format = canon_format
+            return
+        custom_data_source_cls = self._session.datasource._get(canon_format)
+        if custom_data_source_cls is None:
+            registered = self._session.datasource.registered_names()
             raise ValueError(
-                f"Invalid format '{value}'. Supported formats are {allowed_formats}."
+                f"Invalid format '{value}'. Supported formats are {allowed_formats}"
+                + (
+                    f", and the registered custom data sources {registered}."
+                    if registered
+                    else ". Register a custom data source with session.datasource.register()."
+                )
             )
+        self._custom_data_source_cls = custom_data_source_cls
         self.__format = canon_format
 
     @publicapi
     def format(
         self,
-        format: Literal[
-            "csv", "json", "avro", "parquet", "orc", "xml", "dbapi", "jdbc"
+        format: Union[
+            Literal["csv", "json", "avro", "parquet", "orc", "xml", "dbapi", "jdbc"],
+            str,
+            Type["DataSourceLike"],
         ],
         _emit_ast: bool = True,
     ) -> "DataFrameReader":
@@ -1080,11 +1112,21 @@ class DataFrameReader:
         Args:
             format: The format of the file(s) to load. Supported formats are csv, json, avro, parquet, orc, and xml.
                 Snowpark data source type is also supported, currently support dbapi and jdbc.
+                It can also be the name of a custom data source registered with
+                :attr:`Session.datasource <snowflake.snowpark.Session.datasource>`, or a
+                subclass of :class:`~snowflake.snowpark.datasource.DataSource`. See
+                :mod:`snowflake.snowpark.datasource` for details.
 
         Returns:
             a :class:`DataFrameReader` instance that is set up to load data from the specified file format in a Snowflake stage.
         """
-        self._format = format
+        if isinstance(format, type):
+            from snowflake.snowpark.datasource import _validate_data_source_class
+
+            self.__format = _validate_data_source_class(format, allow_reserved=True)
+            self._custom_data_source_cls = format
+        else:
+            self._format = format
         # AST.
         if _emit_ast and self._ast is not None:
             self._ast.dataframe_reader.format.value = self._format
@@ -1096,7 +1138,9 @@ class DataFrameReader:
 
         Args:
             path: The stage location of a file, or a stage location that has files.
-             This parameter is required for all formats except dbapi.
+             This parameter is required for all formats except dbapi and custom data sources.
+             For a custom data source, it is optional and is passed to the data source as the ``path`` option.
+             Custom data sources are not supported in local testing, where this method raises ``NotImplementedError``.
 
         Returns:
             a :class:`DataFrame` that is set up to load data from the specified file(s) in a Snowflake stage.
@@ -1105,6 +1149,9 @@ class DataFrameReader:
             raise ValueError(
                 "Please specify the format of the file(s) to load using the format() method."
             )
+
+        if self._custom_data_source_cls is not None:
+            return self._load_custom_data_source(path, _emit_ast=_emit_ast)
 
         format_str = self._format.lower()
         if format_str in self._data_source_format and path is not None:
@@ -1518,6 +1565,18 @@ class DataFrameReader:
         or, with a ``schema`` or a ``prompt``, structured values or an answer are
         extracted from it.
 
+        One call turns a folder of documents into a DataFrame, with one row per
+        document. The reader takes care of the pipeline steps:
+
+            - With a ``schema``, it splits long PDFs into page ranges that fit the
+              model's limits and puts the results back together.
+            - It processes the files in parallel.
+            - It records a failed document in its own row instead of failing the whole
+              read.
+
+        The result is a Snowpark DataFrame, so you can join it with other tables or save
+        it with :meth:`DataFrameWriter.save_as_table`.
+
         Options set with :meth:`option` or :meth:`options` (names are case-insensitive,
         any other option is ignored):
 
@@ -1529,20 +1588,27 @@ class DataFrameReader:
               how the fields are extracted. Without one, the answer to the prompt is
               returned as text.
 
-        The returned DataFrame has one row per document, with these columns:
+        The returned DataFrame has one row per document. Its columns, in order, depend on
+        whether the read parses or extracts:
 
-            - no ``schema`` or ``prompt``: ``SOURCE_FILE``, ``TOTAL_PAGES`` and
-              ``CONTENT`` (the text of the whole document).
-            - ``schema``: ``SOURCE_FILE``, one column per schema field, and
-              ``EXTRACTION_SCORES``. ``EXTRACTION_SCORES`` is an object that maps each
-              top-level schema field to a confidence score between 0 and 1 for its
-              extracted value (one score for a whole array or object field). The
-              scores are not calibrated probabilities, and a field without a score is
-              left out.
-            - ``prompt`` only: ``SOURCE_FILE`` and ``RESPONSE``.
+            - Parsing (no ``schema`` or ``prompt``): ``SOURCE_FILE`` (``FileType``),
+              ``TOTAL_PAGES`` (``LongType``), ``CONTENT`` (``StringType``, the text of
+              the whole document) and ``"_document_error"``.
+            - Extraction (``schema``): ``SOURCE_FILE`` (``FileType``), one column per
+              top-level schema field, ``EXTRACTION_SCORES`` (``VariantType``),
+              ``INPUT_TOKENS`` and ``OUTPUT_TOKENS`` (``LongType``) and
+              ``"_document_error"``. A field's column is typed by its ``type``:
+              ``"string"`` is ``StringType``, ``"number"`` is ``DoubleType``,
+              ``"integer"`` is ``LongType`` and ``"boolean"`` is ``BooleanType``;
+              arrays, objects and fields without a type are ``VariantType``.
+              ``EXTRACTION_SCORES`` maps each top-level field to a confidence score
+              between 0 and 1 for its extracted value (one score for a whole array or
+              object field). With a ``prompt`` and no ``schema``, ``RESPONSE``
+              (``StringType``), the model's answer, takes the place of the field
+              columns and ``EXTRACTION_SCORES``.
 
-        A read with a ``schema`` or a ``prompt`` also has ``INPUT_TOKENS`` and
-        ``OUTPUT_TOKENS``: the token usage AI_COMPLETE reports for the document. Input
+        ``INPUT_TOKENS`` and ``OUTPUT_TOKENS`` are the token usage AI_COMPLETE reports
+        for the document. Input
         tokens cover everything sent to the model for it (the document, the prompt and
         the schema). Use them as a cost estimate: billing can be higher, for example when
         Snowflake retries a model call internally, and the billed usage is in
@@ -1551,12 +1617,12 @@ class DataFrameReader:
         type is not supported. Parsing is billed per page, which ``TOTAL_PAGES``
         reports. A schema field cannot be named like one of these columns.
 
-        Every read also has a case-sensitive ``"_document_error"`` column (quote the name
-        when you select it). A document that fails does not fail the read: its row holds
-        an array of ``{stage, message}`` entries describing what went wrong, and
-        ``NULL`` when the document succeeded. A read stops early with an error when most
-        of its documents fail, or when document extraction is not available to the
-        account.
+        Every read also has a case-sensitive ``"_document_error"`` column
+        (``ArrayType``; quote the name when you select it). A document that fails does
+        not fail the read: its row holds an array of ``{stage, message}`` entries
+        describing what went wrong, and ``NULL`` when the document succeeded. A read
+        stops early with an error when most of its documents fail, or when document
+        extraction is not available to the account.
 
         Note:
             When ``documents()`` is called from inside a stored procedure, that
@@ -1569,15 +1635,39 @@ class DataFrameReader:
             DataFrame to a table first.
 
         Note:
+            We recommend raising the warehouse's ``MAX_CONCURRENCY_LEVEL`` so that more
+            document reads run at the same time. Each file extraction results in one or
+            more calls, and a higher concurrency level lets more of those calls run in
+            parallel.
+            Increasing the warehouse size doesn't help throughput, since the model runs
+            remotely and the warehouse only issues calls and waits for them. The default
+            is 8; see `MAX_CONCURRENCY_LEVEL
+            <https://docs.snowflake.com/en/sql-reference/parameters#max_concurrency_level>`_.
+            To raise it, run this with a role that can modify the warehouse::
+
+                session.sql("ALTER WAREHOUSE my_wh SET MAX_CONCURRENCY_LEVEL = 32").collect()
+
+        Note:
             With a ``schema``, the supported file types are ``.txt``, ``.md``, ``.pdf``,
             ``.doc``, ``.docx``, ``.xls``, ``.xlsx``, ``.csv`` and ``.xhtml``, and the
-            images ``.jpg``, ``.jpeg``, ``.png``, ``.gif`` and ``.webp``. Other files
-            in the path are not read; each gets an error in its ``_document_error``. A
+            images ``.jpg``, ``.jpeg``, ``.png``, ``.gif``, ``.webp``, ``.heic`` and
+            ``.heif``. A HEIC or HEIF image, the format phones save photos in, is
+            converted to a JPEG on the session stage first, since the model does not
+            read HEIC, and the JPEG is shrunk to fit the model's image size limit.
+            Other files in the path are not read; each gets an error in its
+            ``_document_error``. A
             very large file of a type other than PDF can fail as a whole, and an image
             over the model's size limit gets an error. With a ``prompt`` only, or with
             neither, every file in the path is read, and a file that cannot be read gets
             an error in its ``_document_error``. A read with neither also parses
             ``.jpg``, ``.jpeg``, ``.png`` and ``.tiff`` images.
+
+        Note:
+            The documents must be on a stage. Files from other systems, such as
+            SharePoint, have to be copied to a stage first. A stage path ending in
+            ``/`` reads every file under that path. Without a trailing ``/``, the path
+            is matched as a prefix, so ``@mystage/doc`` also reads ``doc2.pdf`` and the
+            files under ``docs/``.
 
         Args:
             path: The stage location of a document, or a stage location that has documents.
@@ -1588,16 +1678,38 @@ class DataFrameReader:
             >>> df = session.read.documents("@mystage/docs/")  # doctest: +SKIP
             >>> df.select("SOURCE_FILE", "TOTAL_PAGES", "CONTENT").show()  # doctest: +SKIP
 
-            >>> # Extract fields from every document in a stage.
+            >>> # Extract the same fields from every call transcript and save them to a
+            >>> # table. Each field's description is its question to the model. The
+            >>> # prompt gives context that applies to every field.
             >>> schema = {  # doctest: +SKIP
             ...     "type": "object",
             ...     "properties": {
-            ...         "invoice_number": {"type": "string"},
-            ...         "total": {"type": "number"},
+            ...         "call_type": {
+            ...             "type": "string",
+            ...             "enum": ["billing", "service", "outage", "other"],
+            ...             "description": "Why the customer called.",
+            ...         },
+            ...         "sentiment": {
+            ...             "type": "string",
+            ...             "enum": ["positive", "neutral", "negative"],
+            ...             "description": "The customer's sentiment at the end of the call.",
+            ...         },
+            ...         "resolved": {
+            ...             "type": "boolean",
+            ...             "description": "Whether the customer's issue was resolved during the call.",
+            ...         },
             ...     },
             ... }
-            >>> df = session.read.option("schema", schema).documents("@mystage/invoices/")  # doctest: +SKIP
-            >>> df.select("SOURCE_FILE", "INVOICE_NUMBER", "TOTAL", '"_document_error"').show()  # doctest: +SKIP
+            >>> df = (  # doctest: +SKIP
+            ...     session.read.option("schema", schema)
+            ...     .option("prompt", "Each file is a transcript of a call between a representative and a customer.")
+            ...     .documents("@mystage/transcripts/")
+            ... )
+            >>> df.write.save_as_table("calls_extracted", mode="overwrite")  # doctest: +SKIP
+            >>> session.table("calls_extracted").select(  # doctest: +SKIP
+            ...     "SOURCE_FILE", "CALL_TYPE", "SENTIMENT", "RESOLVED",
+            ...     "INPUT_TOKENS", "OUTPUT_TOKENS", '"_document_error"',
+            ... ).show()
         """
         if isinstance(self._session._conn, MockServerConnection):
             self._session._conn.log_not_supported_error(
@@ -1608,6 +1720,8 @@ class DataFrameReader:
         options = document_reader.DocumentReaderOptions.from_reader_options(
             self._cur_options,
             token_usage=getattr(self._session, "_documents_token_usage", True),
+            external_stages=getattr(self._session, "_documents_external_stages", True),
+            heic_conversion=getattr(self._session, "_documents_heic_conversion", True),
         )
         df = document_reader.read_documents(self._session, path, options)
 
@@ -1652,6 +1766,9 @@ class DataFrameReader:
             - ``as-of-timestamp``: Automatically sets ``time_travel_mode`` to "at" and uses the
               provided timestamp. Cannot be used with ``time_travel_mode="before"``.
 
+        For a custom data source, all options are passed to the data source (case-insensitive),
+        except options starting with ``snowpark.``, which configure the read.
+
         Args:
             key: Name of the option (e.g. ``compression``, ``skip_header``, ``time_travel_mode``, etc.).
             value: Value of the option.
@@ -1667,7 +1784,33 @@ class DataFrameReader:
 
         aliased_key = get_aliased_option_name(key, READER_OPTIONS_ALIAS_MAP)
         self._cur_options[aliased_key] = value
+        # custom data source options are case-insensitive, so the last value of a name wins
+        for existing in [k for k in self._raw_options if k.lower() == key.lower()]:
+            del self._raw_options[existing]
+        self._raw_options[key] = value
         return self
+
+    def _load_custom_data_source(
+        self, path: Optional[str], _emit_ast: bool = True
+    ) -> DataFrame:
+        from snowflake.snowpark._internal.data_source.custom.ingestion import (
+            read_custom_data_source,
+        )
+
+        options = dict(self._raw_options)
+        if path is not None:
+            # follows PySpark, which passes the path to the data source as the "path" option
+            options["path"] = path
+        return read_custom_data_source(
+            self._session,
+            self._custom_data_source_cls,
+            options,
+            self._user_schema,
+            # Like for session.read.dbapi, the AST is a session.table call on the temporary table
+            # that the data was ingested into, because the custom data source is not known to the
+            # server.
+            _emit_ast=_emit_ast,
+        )
 
     @publicapi
     def options(
@@ -2356,6 +2499,9 @@ class DataFrameReader:
         Reads data from a database table or query into a DataFrame using a JDBC connection string,
         with support for optional partitioning, parallel processing, and query customization.
 
+        The result may contain at most 500 columns (the Snowflake UDTF limit).
+        For wider tables, use ``query`` to select fewer columns.
+
         There are multiple methods to partition data and accelerate ingestion.
         These methods can be combined to achieve optimal performance:
 
@@ -2407,8 +2553,9 @@ class DataFrameReader:
                 This parameter does not filter out data. It must be provided when `column` is specified.
             num_partitions: number of partitions to create when reading in parallel from multiple processes and threads.
                 It must be provided when `column` is specified.
-            query_timeout: The timeout (in seconds) for each query execution. A default value of `0` means
-                the query will never time out. The timeout behavior can also be configured within
+            query_timeout: The timeout (in seconds) for each query execution. Must be a non-boolean
+                integer between 0 and 2147483647, or ``None``. A value of ``0`` (the default) or
+                ``None`` means the query will never time out. The timeout behavior can also be configured within
                 the `create_connection` method when establishing the database connection, depending on the capabilities
                 of the DBMS and its driver.
             fetch_size: The number of rows to fetch per batch from the external data source.
@@ -2466,21 +2613,40 @@ class DataFrameReader:
             "external_access_integration", None
         )
         imports = udtf_configs.get("imports", None)
+        # JDBC copies the list before adding the required Snowpark package.
         packages = udtf_configs.get("packages", ["com.snowflake:snowpark:latest"])
         java_version = udtf_configs.get("java_version", 17)
         secret = udtf_configs.get("secret", None)
-
-        telemetry_json_string = defaultdict()
-        telemetry_json_string["function_name"] = DATA_SOURCE_JDBC_SIGNATURE
-        telemetry_json_string["ingestion_mode"] = "udtf_ingestion"
-        telemetry_json_string["dbms_type"] = get_jdbc_dbms(url)
-        telemetry_json_string["imports"] = udtf_configs["imports"]
-        statements_params_for_telemetry = {STATEMENT_PARAMS_DATA_SOURCE_JDBC: "1"}
 
         if external_access_integration is None or imports is None or secret is None:
             raise ValueError(
                 "external_access_integration, secret and imports must be specified in udtf configs"
             )
+        partition_options = (column, lower_bound, upper_bound, num_partitions)
+        if any(value is not None for value in partition_options) and any(
+            value is None for value in partition_options
+        ):
+            raise ValueError(
+                "column, lower_bound, upper_bound and num_partitions must be specified together"
+            )
+        if query_timeout is None:
+            query_timeout = 0
+        if (
+            isinstance(query_timeout, bool)
+            or not isinstance(query_timeout, int)
+            or not 0 <= query_timeout <= 2147483647
+        ):
+            raise ValueError(
+                "query_timeout must be an integer between 0 and 2147483647, or None"
+            )
+        query_timeout = int(query_timeout)
+
+        telemetry_json_string = defaultdict()
+        telemetry_json_string["function_name"] = DATA_SOURCE_JDBC_SIGNATURE
+        telemetry_json_string["ingestion_mode"] = "udtf_ingestion"
+        telemetry_json_string["dbms_type"] = get_jdbc_dbms(url)
+        telemetry_json_string["imports"] = imports
+        statements_params_for_telemetry = {STATEMENT_PARAMS_DATA_SOURCE_JDBC: "1"}
 
         start_time = time.perf_counter()
         logger.debug(f"ingestion start at: {start_time}")
@@ -2888,8 +3054,8 @@ class DataFrameReader:
 
         local_ingestion(
             session=self._session,
-            partitioner=partitioner,
-            partitioned_queries=partitioned_queries,
+            create_reader=partitioner.reader,
+            partitions=partitioned_queries,
             max_workers=max_workers,
             fetch_with_process=fetch_with_process,
             snowflake_stage_name=snowflake_stage_name,

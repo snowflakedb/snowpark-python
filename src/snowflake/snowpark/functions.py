@@ -8149,6 +8149,141 @@ def vector_inner_product(
 
 
 @publicapi
+def vector_cosine_similarity(
+    v1: ColumnOrName, v2: ColumnOrName, _emit_ast: bool = True
+) -> Column:
+    """Returns the cosine similarity between two vectors of equal dimension and element type.
+    The result is a FLOAT in the range [-1, 1].
+
+    Example::
+        >>> from snowflake.snowpark.functions import vector_cosine_similarity, round as round_
+        >>> df = session.sql("select [1,2,3]::vector(int,3) as a, [2,3,4]::vector(int,3) as b")
+        >>> df.select(round_(vector_cosine_similarity(df.a, df.b), 3).as_("sim")).collect()
+        [Row(SIM=0.993)]
+    """
+    v1 = _to_col_if_str(v1, "vector_cosine_similarity")
+    v2 = _to_col_if_str(v2, "vector_cosine_similarity")
+    return _call_function("vector_cosine_similarity", v1, v2, _emit_ast=_emit_ast)
+
+
+@publicapi
+def vector_l1_distance(
+    v1: ColumnOrName, v2: ColumnOrName, _emit_ast: bool = True
+) -> Column:
+    """Returns the L1 (Manhattan) distance between two vectors of equal dimension and element type.
+
+    Example::
+        >>> from snowflake.snowpark.functions import vector_l1_distance, round as round_
+        >>> df = session.sql("select [1,2,3]::vector(int,3) as a, [2,4,6]::vector(int,3) as b")
+        >>> df.select(round_(vector_l1_distance(df.a, df.b), 1).as_("dist")).collect()
+        [Row(DIST=6.0)]
+    """
+    v1 = _to_col_if_str(v1, "vector_l1_distance")
+    v2 = _to_col_if_str(v2, "vector_l1_distance")
+    return _call_function("vector_l1_distance", v1, v2, _emit_ast=_emit_ast)
+
+
+@publicapi
+def vector_normalize(v: ColumnOrName, _emit_ast: bool = True) -> Column:
+    """Normalizes a vector to unit length in the L2 space. The result is a vector
+    with FLOAT elements. Returns NULL if the input is NULL.
+
+    Example::
+        >>> df = session.sql("select [3,4]::vector(int,2) as a")
+        >>> df.select(vector_normalize(df.a).as_("n")).collect()  # doctest: +SKIP
+        [Row(N=[0.6, 0.8])]
+    """
+    v = _to_col_if_str(v, "vector_normalize")
+    return _call_function("vector_normalize", v, _emit_ast=_emit_ast)
+
+
+@publicapi
+def vector_truncate(
+    v: ColumnOrName, dimension: Union[ColumnOrName, int], _emit_ast: bool = True
+) -> Column:
+    """Truncates a vector to the first ``dimension`` elements. The element type is
+    preserved and the result is not normalized (see :func:`vector_normalize`).
+    Returns NULL if any input is NULL; a ``dimension`` larger than the dimension
+    of the vector causes an error.
+
+    Example::
+        >>> df = session.sql("select [1,2,3]::vector(int,3) as a")
+        >>> df.select(vector_truncate(df.a, 2).as_("t")).collect()  # doctest: +SKIP
+        [Row(T=[1, 2])]
+    """
+    ast = build_function_expr("vector_truncate", [v, dimension]) if _emit_ast else None
+    v_col = _to_col_if_str(v, "vector_truncate")
+    dim_col = (
+        lit(dimension, _emit_ast=False)
+        if isinstance(dimension, int)
+        else _to_col_if_str(dimension, "vector_truncate")
+    )
+    return _call_function(
+        "vector_truncate", v_col, dim_col, _ast=ast, _emit_ast=_emit_ast
+    )
+
+
+@publicapi
+def vector_avg(e: ColumnOrName, _emit_ast: bool = True) -> Column:
+    """Aggregate function. Returns the element-wise average of the vectors in a group.
+    The result is always a vector with FLOAT elements. NULL values are ignored; if
+    all values are NULL, the result is NULL.
+
+    Example::
+        >>> df = session.sql("select [1,3]::vector(int,2) as a union all select [2,4]::vector(int,2)")
+        >>> df.select(vector_avg("a").as_("r")).collect()  # doctest: +SKIP
+        [Row(R=[1.5, 3.5])]
+    """
+    c = _to_col_if_str(e, "vector_avg")
+    return _call_function("vector_avg", c, _emit_ast=_emit_ast)
+
+
+@publicapi
+def vector_sum(e: ColumnOrName, _emit_ast: bool = True) -> Column:
+    """Aggregate function. Returns the element-wise sum of the vectors in a group,
+    with the same element type and dimension as the input. NULL values are ignored;
+    if all values are NULL, the result is NULL.
+
+    Example::
+        >>> df = session.sql("select [1,3]::vector(int,2) as a union all select [2,4]::vector(int,2)")
+        >>> df.select(vector_sum("a").as_("r")).collect()  # doctest: +SKIP
+        [Row(R=[3, 7])]
+    """
+    c = _to_col_if_str(e, "vector_sum")
+    return _call_function("vector_sum", c, _emit_ast=_emit_ast)
+
+
+@publicapi
+def vector_min(e: ColumnOrName, _emit_ast: bool = True) -> Column:
+    """Aggregate function. Returns the element-wise minimum of the vectors in a group,
+    with the same element type and dimension as the input. NULL values are ignored;
+    if all values are NULL, the result is NULL.
+
+    Example::
+        >>> df = session.sql("select [1,4]::vector(int,2) as a union all select [2,3]::vector(int,2)")
+        >>> df.select(vector_min("a").as_("r")).collect()  # doctest: +SKIP
+        [Row(R=[1, 3])]
+    """
+    c = _to_col_if_str(e, "vector_min")
+    return _call_function("vector_min", c, _emit_ast=_emit_ast)
+
+
+@publicapi
+def vector_max(e: ColumnOrName, _emit_ast: bool = True) -> Column:
+    """Aggregate function. Returns the element-wise maximum of the vectors in a group,
+    with the same element type and dimension as the input. NULL values are ignored;
+    if all values are NULL, the result is NULL.
+
+    Example::
+        >>> df = session.sql("select [1,4]::vector(int,2) as a union all select [2,3]::vector(int,2)")
+        >>> df.select(vector_max("a").as_("r")).collect()  # doctest: +SKIP
+        [Row(R=[2, 4])]
+    """
+    c = _to_col_if_str(e, "vector_max")
+    return _call_function("vector_max", c, _emit_ast=_emit_ast)
+
+
+@publicapi
 def ln(c: ColumnOrLiteral, _emit_ast: bool = True) -> Column:
     """Returns the natrual logarithm of given column expression.
 
@@ -12931,15 +13066,30 @@ def build_stage_file_url(
 
 
 @publicapi
-def to_file(stage_file_uri: ColumnOrLiteral, _emit_ast: bool = True) -> Column:
+def to_file(
+    stage_file_uri: ColumnOrLiteral,
+    relative_path: Optional[ColumnOrLiteral] = None,
+    _emit_ast: bool = True,
+) -> Column:
     """
-    Converts a stage file URI to a FILE value or NULL (if input is NULL), with the
-    `metadata <https://docs.snowflake.com/LIMITEDACCESS/sql-reference/data-types-unstructured#file-data-type>`_
-    related to the file.
+    Converts a stage file location or a metadata object to a FILE value or NULL (if input is NULL),
+    with the `metadata <https://docs.snowflake.com/LIMITEDACCESS/sql-reference/data-types-unstructured#file-data-type>`_
+    related to the file. Raises an error if the input is invalid; use :func:`try_to_file` to get NULL instead.
+
+    The file can be specified in one of three ways:
+
+    - ``to_file(stage_name, relative_path)``: the stage name (e.g., ``@mystage``, without a trailing slash)
+      and the path of the file relative to the stage.
+    - ``to_file(file_url)``: a stage file URI such as ``@mystage/myfile.txt``, or a stage file URL or scoped file URL.
+    - ``to_file(metadata)``: an OBJECT with the keys ``CONTENT_TYPE``, ``SIZE``, ``ETAG`` and ``LAST_MODIFIED``,
+      and the file location as ``STAGE`` and ``RELATIVE_PATH``, or ``STAGE_FILE_URL``, or ``SCOPED_FILE_URL``.
 
     Args:
-        stage_file_uri: The stage file URI to convert to a FILE value, e.g., ``@mystage/myfile.txt``.
-            It has to be a constant instead of a column expression.
+        stage_file_uri: The stage name (when ``relative_path`` is given), or the stage file URI / URL, or the
+            metadata object (a :class:`Column`, or a ``dict`` literal) to convert to a FILE value.
+            A ``str`` is treated as a literal value, not a column name; pass a :class:`Column` to refer to a column.
+        relative_path: The path of the file relative to the stage given in ``stage_file_uri``. A ``str`` is treated
+            as a literal value; pass a :class:`Column` to refer to a column. Default is ``None``.
 
     Example::
 
@@ -12954,10 +13104,75 @@ def to_file(stage_file_uri: ColumnOrLiteral, _emit_ast: bool = True) -> Column:
         'testCSV.csv'
         >>> result["CONTENT_TYPE"]
         'text/csv'
+        >>> df = session.range(1).select(to_file("@mystage", "testCSV.csv").alias("file"))
+        >>> result = json.loads(df.collect()[0][0])
+        >>> result["RELATIVE_PATH"]
+        'testCSV.csv'
     """
-    ast = build_function_expr("to_file", [stage_file_uri]) if _emit_ast else None
-    c = _to_col_if_lit(stage_file_uri, "to_file")
-    return _call_function("to_file", c, _ast=ast, _emit_ast=_emit_ast)
+    return _to_file_impl("to_file", stage_file_uri, relative_path, _emit_ast)
+
+
+@publicapi
+def try_to_file(
+    stage_file_uri: ColumnOrLiteral,
+    relative_path: Optional[ColumnOrLiteral] = None,
+    _emit_ast: bool = True,
+) -> Column:
+    """
+    Like :func:`to_file`, but returns NULL instead of raising an error when the input is invalid
+    (for example, an invalid URL, a file on a stage the user cannot access, or metadata with missing fields).
+
+    The file can be specified in one of three ways:
+
+    - ``try_to_file(stage_name, relative_path)``
+    - ``try_to_file(file_url)``: a stage file URI such as ``@mystage/myfile.txt``, or a stage file URL or scoped file URL.
+    - ``try_to_file(metadata)``: an OBJECT with the FILE metadata keys, see :func:`to_file`.
+
+    Args:
+        stage_file_uri: The stage name (when ``relative_path`` is given), or the stage file URI / URL, or the
+            metadata object (a :class:`Column`, or a ``dict`` literal) to convert to a FILE value.
+            A ``str`` is treated as a literal value, not a column name; pass a :class:`Column` to refer to a column.
+        relative_path: The path of the file relative to the stage given in ``stage_file_uri``. A ``str`` is treated
+            as a literal value; pass a :class:`Column` to refer to a column. Default is ``None``.
+
+    Example::
+
+        >>> import json
+        >>> # Create a temp stage.
+        >>> _ = session.sql("create or replace temp stage mystage").collect()
+        >>> # Upload a file to a stage.
+        >>> r = session.file.put("tests/resources/testCSV.csv", "@mystage", auto_compress=False, overwrite=True)
+        >>> df = session.range(1).select(
+        ...     try_to_file("@mystage/testCSV.csv").alias("f1"),
+        ...     try_to_file("@mystage", "testCSV.csv").alias("f2"),
+        ...     try_to_file("@mystage", "missing.csv").alias("f3"),
+        ... )
+        >>> row = df.collect()[0]
+        >>> json.loads(row[0])["RELATIVE_PATH"]
+        'testCSV.csv'
+        >>> json.loads(row[1])["RELATIVE_PATH"]
+        'testCSV.csv'
+        >>> row[2] is None
+        True
+    """
+    return _to_file_impl("try_to_file", stage_file_uri, relative_path, _emit_ast)
+
+
+def _to_file_impl(
+    name: str,
+    stage_file_uri: ColumnOrLiteral,
+    relative_path: Optional[ColumnOrLiteral],
+    _emit_ast: bool,
+) -> Column:
+    args = [stage_file_uri]
+    if relative_path is not None:
+        args.append(relative_path)
+    ast = build_function_expr(name, args) if _emit_ast else None
+    cols = [
+        lit(a, _emit_ast=False) if isinstance(a, dict) else _to_col_if_lit(a, name)
+        for a in args
+    ]
+    return _call_function(name, *cols, _ast=ast, _emit_ast=_emit_ast)
 
 
 @publicapi
@@ -13262,6 +13477,48 @@ def fl_is_image(e: ColumnOrName, _emit_ast: bool = True) -> Column:
     function_name = "fl_is_image"
     col_input = _to_col_if_str(e, function_name)
     return _call_function(function_name, col_input, _emit_ast=_emit_ast)
+
+
+@publicapi
+def fl_filter_pages(
+    file: ColumnOrName,
+    pages: Union[ColumnOrName, List[Dict[str, int]]],
+    _emit_ast: bool = True,
+) -> Column:
+    """
+    Selects pages of a multi-page FILE (such as a PDF). The result is a FILE value that carries the page
+    selection. It is valid only as the file argument of ``AI_EXTRACT`` or ``AI_PARSE_DOCUMENT``
+    (see :func:`ai_parse_document`), which then process only the selected pages.
+
+    Args:
+        file: A FILE column (or column name) that refers to a multi-page document.
+        pages: An array of 1 to 4,096 objects, each with a ``start`` field, an ``end`` field, or both,
+            as signed integers. A ``list`` of ``dict`` is used as a literal; a :class:`Column` or a ``str``
+            column name can be passed to select different pages for each row. Page indexes are zero-based,
+            ``start`` is inclusive, ``end`` is exclusive, an omitted ``start`` means the first page, an omitted
+            ``end`` means through the last page, and negative values count back from the end (``-1`` is the last page).
+
+    Example::
+
+        >>> import json
+        >>> # Create a temp stage.
+        >>> _ = session.sql("create or replace temp stage mystage").collect()
+        >>> # Upload a file to a stage.
+        >>> r = session.file.put("tests/resources/testCSV.csv", "@mystage", auto_compress=False, overwrite=True)
+        >>> f = fl_filter_pages(to_file("@mystage/testCSV.csv"), [{"start": 0, "end": 3}, {"start": -1}])
+        >>> df = session.range(1).select(ai_parse_document(f, mode="OCR").alias("parsed"))  # doctest: +SKIP
+    """
+    function_name = "fl_filter_pages"
+    ast = build_function_expr(function_name, [file, pages]) if _emit_ast else None
+    file_col = _to_col_if_str(file, function_name)
+    pages_col = (
+        lit(pages, _emit_ast=False)
+        if isinstance(pages, (list, tuple))
+        else _to_col_if_str(pages, function_name)
+    )
+    return _call_function(
+        function_name, file_col, pages_col, _ast=ast, _emit_ast=_emit_ast
+    )
 
 
 @publicapi
