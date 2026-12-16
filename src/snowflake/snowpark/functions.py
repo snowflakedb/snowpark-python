@@ -174,6 +174,10 @@ from snowflake.snowpark._functions.general_functions import (
     _check_column_parameters,
 )
 import snowflake.snowpark.table_function
+from snowflake.snowpark._internal.analyzer.match_recognize_expression import (
+    MatchRecognizeFunction,
+    MatchRecognizeSymbolColumn,
+)
 from snowflake.snowpark._internal.analyzer.expression import (
     CaseWhen,
     FunctionExpression,
@@ -219,7 +223,9 @@ from snowflake.snowpark._internal.utils import (
     check_create_map_parameter,
     deprecated,
     private_preview,
+    quote_name,
 )
+from snowflake.snowpark._internal.match_recognize_utils import is_valid_symbol
 from snowflake.snowpark._functions.scalar_functions import *  # noqa: F403,F401
 from snowflake.snowpark.column import (
     CaseExpr,
@@ -15296,3 +15302,278 @@ def ai_redact(
         )
 
     return _call_function(sql_func_name, *call_args, _ast=ast, _emit_ast=_emit_ast)
+
+
+class Symbol:
+    """A pattern variable of :meth:`DataFrame.match_recognize`, created with :func:`symbol`.
+    ``symbol("A")["price"]`` refers to column ``price`` of the rows that are classified as ``A``.
+    """
+
+    def __init__(self, name: str) -> None:
+        if not is_valid_symbol(name):
+            raise ValueError(
+                f"symbol name {name!r} is not a valid identifier. It must start with a "
+                "letter or underscore, and contain only letters, digits and underscores."
+            )
+        self.name = name.upper()
+
+    def __getitem__(self, col_name: str) -> Column:
+        if not isinstance(col_name, str):
+            raise TypeError(f"Symbol column name must be a str, got: {type(col_name)}")
+        return Column(
+            MatchRecognizeSymbolColumn(self.name, quote_name(col_name)),
+            _emit_ast=False,
+        )
+
+    def col(self, col_name: str) -> Column:
+        """Same as ``symbol[col_name]``."""
+        return self[col_name]
+
+    def __repr__(self) -> str:
+        return f"Symbol({self.name!r})"
+
+
+def _match_recognize_offset(offset: int, func_name: str) -> int:
+    if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+        raise ValueError(
+            f"'{func_name.upper()}' offset must be a non-negative integer, got: {offset!r}"
+        )
+    return offset
+
+
+def _match_recognize_navigation(
+    name: str, e: ColumnOrName, offset: Optional[int]
+) -> Column:
+    c = _to_col_if_str(e, name)
+    if offset is not None:
+        offset = _match_recognize_offset(offset, name)
+    return Column(
+        MatchRecognizeFunction(name.upper(), [c._expression], offset),
+        _emit_ast=False,
+    )
+
+
+@publicapi
+def symbol(name: str) -> Symbol:
+    """Returns a pattern variable (symbol) that was named in the ``pattern`` of
+    :meth:`DataFrame.match_recognize`. Index the symbol with a column name to refer to that
+    column of the rows classified as the symbol, e.g. ``symbol("A")["price"]`` is ``A."PRICE"``.
+    Symbols are not case sensitive.
+
+    This can only be used in the ``measures`` and ``define`` arguments of
+    :meth:`DataFrame.match_recognize`. Note that Snowflake does not accept symbol-qualified
+    columns as arguments of :func:`first` in ``define``, nor of :func:`prev` and :func:`next`.
+
+    Example::
+
+        >>> df = session.create_dataframe([(1, 10), (2, 12), (3, 9)], schema=["id", "price"])
+        >>> df.match_recognize(
+        ...     pattern="A B",
+        ...     order_by="id",
+        ...     measures={"a_price": symbol("A")["price"], "b_price": symbol("B")["price"]},
+        ...     define={"A": col("price") < 11, "B": col("price") > 11},
+        ... ).show()
+        -------------------------
+        |"A_PRICE"  |"B_PRICE"  |
+        -------------------------
+        |10         |12         |
+        -------------------------
+        <BLANKLINE>
+    """
+    return Symbol(name)
+
+
+@publicapi
+def match_number() -> Column:
+    """Returns the sequential number (starting at 1) of the match that the current row belongs to,
+    within its partition. This can only be used in the ``measures`` argument of
+    :meth:`DataFrame.match_recognize`.
+
+    Example::
+
+        >>> df = session.create_dataframe([(1, 5), (2, 7), (3, 1), (4, 2)], schema=["id", "v"])
+        >>> df.match_recognize(
+        ...     pattern="A",
+        ...     order_by="id",
+        ...     measures={"m": match_number()},
+        ...     define={"A": col("v") > 0},
+        ...     rows_per_match="all",
+        ... ).sort("id").show()
+        --------------------
+        |"ID"  |"V"  |"M"  |
+        --------------------
+        |1     |5    |1    |
+        |2     |7    |2    |
+        |3     |1    |3    |
+        |4     |2    |4    |
+        --------------------
+        <BLANKLINE>
+    """
+    return Column(MatchRecognizeFunction("MATCH_NUMBER"), _emit_ast=False)
+
+
+@publicapi
+def match_sequence_number() -> Column:
+    """Returns the sequential number (starting at 1) of the row within the match that it belongs to.
+    This can only be used in the ``measures`` argument of :meth:`DataFrame.match_recognize`.
+
+    Example::
+
+        >>> df = session.create_dataframe([(1, 5), (2, 7), (3, 1), (4, 2)], schema=["id", "v"])
+        >>> df.match_recognize(
+        ...     pattern="A+",
+        ...     order_by="id",
+        ...     measures={"s": match_sequence_number()},
+        ...     define={"A": col("v") > 0},
+        ...     rows_per_match="all",
+        ... ).sort("id").show()
+        --------------------
+        |"ID"  |"V"  |"S"  |
+        --------------------
+        |1     |5    |1    |
+        |2     |7    |2    |
+        |3     |1    |3    |
+        |4     |2    |4    |
+        --------------------
+        <BLANKLINE>
+    """
+    return Column(MatchRecognizeFunction("MATCH_SEQUENCE_NUMBER"), _emit_ast=False)
+
+
+@publicapi
+def classifier() -> Column:
+    """Returns the name (upper case) of the symbol that the current row was matched to. This can
+    only be used in the ``measures`` argument of :meth:`DataFrame.match_recognize`.
+
+    Example::
+
+        >>> df = session.create_dataframe([(1, 5), (2, 7), (3, 1), (4, 2)], schema=["id", "v"])
+        >>> df.match_recognize(
+        ...     pattern="UP+ DOWN",
+        ...     order_by="id",
+        ...     measures={"sym": classifier()},
+        ...     define={"UP": col("v") > lag("v"), "DOWN": col("v") < lag("v")},
+        ...     rows_per_match="all",
+        ... ).sort("id").show()
+        ----------------------
+        |"ID"  |"V"  |"SYM"  |
+        ----------------------
+        |2     |7    |UP     |
+        |3     |1    |DOWN   |
+        ----------------------
+        <BLANKLINE>
+    """
+    return Column(MatchRecognizeFunction("CLASSIFIER"), _emit_ast=False)
+
+
+@publicapi
+def first(e: ColumnOrName) -> Column:
+    """Returns the value of ``e`` in the first row of the match.
+    This can only be used in the ``measures`` argument of :meth:`DataFrame.match_recognize`
+    and, with an unqualified column, in ``define``. Snowflake does not accept a symbol-qualified
+    column, such as ``symbol("A")["price"]``, as the argument of ``first`` in ``define``.
+
+    Example::
+
+        >>> df = session.create_dataframe([(1, 10), (2, 8), (3, 12)], schema=["id", "price"])
+        >>> df.match_recognize(
+        ...     pattern="A+",
+        ...     order_by="id",
+        ...     measures={"first_price": first(symbol("A")["price"])},
+        ...     define={"A": col("price") > 0},
+        ... ).show()
+        -----------------
+        |"FIRST_PRICE"  |
+        -----------------
+        |10             |
+        -----------------
+        <BLANKLINE>
+    """
+    return _match_recognize_navigation("first", e, None)
+
+
+@publicapi
+def last(e: ColumnOrName) -> Column:
+    """Returns the value of ``e`` in the last row of the match so far.
+    This can only be used in the ``measures`` argument of :meth:`DataFrame.match_recognize`
+    and, with an unqualified column, in ``define``.
+
+    Example::
+
+        >>> df = session.create_dataframe([(1, 10), (2, 8), (3, 12)], schema=["id", "price"])
+        >>> df.match_recognize(
+        ...     pattern="A+",
+        ...     order_by="id",
+        ...     measures={"last_price": last(symbol("A")["price"])},
+        ...     define={"A": col("price") > 0},
+        ... ).show()
+        ----------------
+        |"LAST_PRICE"  |
+        ----------------
+        |12            |
+        ----------------
+        <BLANKLINE>
+    """
+    return _match_recognize_navigation("last", e, None)
+
+
+@publicapi
+def prev(e: ColumnOrName, offset: int = 1) -> Column:
+    """Returns the value of ``e`` in the row ``offset`` rows before the current row of the match.
+    This can only be used in the ``measures`` argument of :meth:`DataFrame.match_recognize`,
+    with an unqualified column: Snowflake rejects symbol-qualified columns here. In ``define``,
+    use :func:`lag` and :func:`lead` instead.
+
+    Example::
+
+        >>> df = session.create_dataframe([(1, 10), (2, 8), (3, 12)], schema=["id", "price"])
+        >>> df.match_recognize(
+        ...     pattern="A+",
+        ...     order_by="id",
+        ...     measures={"prev_price": prev("price")},
+        ...     define={"A": col("price") > 0},
+        ...     rows_per_match="all",
+        ... ).sort("id").show()
+        ---------------------------------
+        |"ID"  |"PRICE"  |"PREV_PRICE"  |
+        ---------------------------------
+        |1     |10       |NULL          |
+        |2     |8        |10            |
+        |3     |12       |8             |
+        ---------------------------------
+        <BLANKLINE>
+    """
+    return _match_recognize_navigation("prev", e, offset)
+
+
+@publicapi
+def next(e: ColumnOrName, offset: int = 1) -> Column:  # noqa: A001
+    """Returns the value of ``e`` in the row ``offset`` rows after the current row of the match.
+    This can only be used in the ``measures`` argument of :meth:`DataFrame.match_recognize`,
+    with an unqualified column: Snowflake rejects symbol-qualified columns here. In ``define``,
+    use :func:`lag` and :func:`lead` instead.
+
+    This function shadows the Python builtin ``next``. Prefer
+    ``import snowflake.snowpark.functions as F`` and ``F.next(...)``.
+
+    Example::
+
+        >>> import snowflake.snowpark.functions as F
+        >>> df = session.create_dataframe([(1, 10), (2, 8), (3, 12)], schema=["id", "price"])
+        >>> df.match_recognize(
+        ...     pattern="A+",
+        ...     order_by="id",
+        ...     measures={"next_price": F.next("price")},
+        ...     define={"A": col("price") > 0},
+        ...     rows_per_match="all",
+        ... ).sort("id").show()
+        ---------------------------------
+        |"ID"  |"PRICE"  |"NEXT_PRICE"  |
+        ---------------------------------
+        |1     |10       |8             |
+        |2     |8        |12            |
+        |3     |12       |NULL          |
+        ---------------------------------
+        <BLANKLINE>
+    """
+    return _match_recognize_navigation("next", e, offset)

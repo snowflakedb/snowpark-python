@@ -50,9 +50,11 @@ Column
     Column.isin
     Column.like
     Column.name
+    Column.final
     Column.over
     Column.regexp
     Column.rlike
+    Column.running
     Column.startswith
     Column.substr
     Column.substring

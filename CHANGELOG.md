@@ -6,6 +6,7 @@
 
 #### New Features
 
+- Added `DataFrame.match_recognize` to find sequences of rows that match a pattern with the `MATCH_RECOGNIZE` clause (`PARTITION BY`, `ORDER BY`, `MEASURES`, `ROWS PER MATCH`, `AFTER MATCH SKIP`, `PATTERN` and `DEFINE`), together with the helpers `symbol`, `match_number`, `match_sequence_number`, `classifier`, `first`, `last`, `prev` and `next` in `snowflake.snowpark.functions` and `Column.running` and `Column.final`. It is not supported in local testing, and no AST is emitted for it yet.
 - Added support for the following functions in `functions.py`:
   - `try_to_file`
   - `fl_filter_pages`

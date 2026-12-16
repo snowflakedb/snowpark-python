@@ -28,6 +28,9 @@ from snowflake.snowpark._internal.analyzer.binary_expression import (
     Remainder,
     Subtract,
 )
+from snowflake.snowpark._internal.analyzer.match_recognize_expression import (
+    MatchRecognizeSemantics,
+)
 from snowflake.snowpark._internal.analyzer.expression import (
     CaseWhen,
     Collate,
@@ -1374,6 +1377,69 @@ class Column:
             window = Window._spec()
 
         return window._with_aggregate(self._expression, ast=ast, _emit_ast=_emit_ast)
+
+    def running(self) -> "Column":
+        """Returns a Column expression that evaluates this expression with ``RUNNING``
+        semantics, i.e. over the rows of the match that have been seen up to the current row.
+        ``RUNNING`` is the default for ``rows_per_match="all"`` and is rejected by Snowflake
+        for ``rows_per_match="one"``.
+
+        It can only be used in the ``measures`` argument of :meth:`DataFrame.match_recognize`.
+
+        Example::
+
+            >>> from snowflake.snowpark.functions import col, last
+            >>> df = session.create_dataframe([(1, 10), (2, 12), (3, 15)], schema=["id", "price"])
+            >>> df.match_recognize(
+            ...     pattern="A+",
+            ...     define={"A": col("price") > 0},
+            ...     order_by="id",
+            ...     measures={"running_last": last("price").running()},
+            ...     rows_per_match="all",
+            ... ).sort("id").show()
+            -----------------------------------
+            |"ID"  |"PRICE"  |"RUNNING_LAST"  |
+            -----------------------------------
+            |1     |10       |10              |
+            |2     |12       |12              |
+            |3     |15       |15              |
+            -----------------------------------
+            <BLANKLINE>
+        """
+        return Column(
+            MatchRecognizeSemantics("RUNNING", self._expression), _emit_ast=False
+        )
+
+    def final(self) -> "Column":
+        """Returns a Column expression that evaluates this expression with ``FINAL``
+        semantics, i.e. over all the rows of the match, also when it is evaluated on an
+        earlier row of the match (with ``rows_per_match="all"``).
+
+        It can only be used in the ``measures`` argument of :meth:`DataFrame.match_recognize`.
+
+        Example::
+
+            >>> from snowflake.snowpark.functions import col, last
+            >>> df = session.create_dataframe([(1, 10), (2, 12), (3, 15)], schema=["id", "price"])
+            >>> df.match_recognize(
+            ...     pattern="A+",
+            ...     define={"A": col("price") > 0},
+            ...     order_by="id",
+            ...     measures={"final_last": last("price").final()},
+            ...     rows_per_match="all",
+            ... ).sort("id").show()
+            ---------------------------------
+            |"ID"  |"PRICE"  |"FINAL_LAST"  |
+            ---------------------------------
+            |1     |10       |15            |
+            |2     |12       |15            |
+            |3     |15       |15            |
+            ---------------------------------
+            <BLANKLINE>
+        """
+        return Column(
+            MatchRecognizeSemantics("FINAL", self._expression), _emit_ast=False
+        )
 
     @publicapi
     def within_group(

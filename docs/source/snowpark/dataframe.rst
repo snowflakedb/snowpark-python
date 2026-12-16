@@ -63,6 +63,7 @@ DataFrame
     DataFrame.join_table_function
     DataFrame.lateral_join
     DataFrame.limit
+    DataFrame.match_recognize
     DataFrame.minus
     DataFrame.natural_join
     DataFrame.orderBy

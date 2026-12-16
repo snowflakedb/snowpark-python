@@ -1728,6 +1728,49 @@ def unpivot_statement(
     )
 
 
+def match_recognize_statement(
+    partition_by: List[str],
+    order_by: List[str],
+    measures: List[str],
+    rows_per_match: str,
+    after_match_skip: str,
+    pattern: str,
+    define: List[str],
+    child: str,
+    child_uuid: Optional[str] = None,
+) -> str:
+    UUID = format_uuid(child_uuid)
+    clauses = []
+    if partition_by:
+        clauses.append("PARTITION BY " + COMMA.join(partition_by))
+    if order_by:
+        clauses.append("ORDER BY " + COMMA.join(order_by))
+    if measures:
+        clauses.append("MEASURES " + COMMA.join(measures))
+    clauses.append(rows_per_match)
+    clauses.append(after_match_skip)
+    clauses.append("PATTERN (" + pattern + ")")
+    clauses.append("DEFINE " + COMMA.join(define))
+    return (
+        SELECT
+        + STAR
+        + FROM
+        + LEFT_PARENTHESIS
+        + NEW_LINE
+        + UUID
+        + child
+        + NEW_LINE
+        + UUID
+        + RIGHT_PARENTHESIS
+        + NEW_LINE
+        + "MATCH_RECOGNIZE"
+        + LEFT_PARENTHESIS
+        + (NEW_LINE + TAB).join(["", *clauses])
+        + NEW_LINE
+        + RIGHT_PARENTHESIS
+    )
+
+
 def rename_statement(column_map: Dict[str, str], child: str) -> str:
     return (
         SELECT
