@@ -49,6 +49,9 @@ except ImportError:
 
 
 pytestmark = [
+    pytest.mark.skip(
+        reason="CASEC-11000: Oracle test database temporarily unavailable"
+    ),
     pytest.mark.skipif(
         "config.getoption('local_testing_mode', default=False)",
         reason="feature not available in local testing",
