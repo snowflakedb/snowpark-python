@@ -9648,6 +9648,7 @@ def udf(
     artifact_repository: Optional[str] = None,
     resource_constraint: Optional[Dict[str, str]] = None,
     preserve_parameter_names: bool = False,
+    copy_grants: bool = False,
     _emit_ast: bool = True,
     **kwargs,
 ) -> Union[UserDefinedFunction, functools.partial]:
@@ -9736,6 +9737,8 @@ def udf(
         immutable: Whether the UDF result is deterministic or not for the same input.
         comment: Adds a comment for the created object. See
             `COMMENT <https://docs.snowflake.com/en/sql-reference/sql/comment>`_
+        copy_grants: Specifies to retain the access privileges from the original function when a new function is created
+            using CREATE OR REPLACE.
         artifact_repository: The name of an artifact_repository that packages are found in. If unspecified, packages are
             pulled from Anaconda.
         resource_constraint: A dictionary containing a resource properties of a warehouse and then
@@ -9848,6 +9851,7 @@ def udf(
             artifact_repository=artifact_repository,
             resource_constraint=resource_constraint,
             preserve_parameter_names=preserve_parameter_names,
+            copy_grants=copy_grants,
             _emit_ast=_emit_ast,
             **kwargs,
         )
@@ -9876,6 +9880,7 @@ def udf(
             artifact_repository=artifact_repository,
             resource_constraint=resource_constraint,
             preserve_parameter_names=preserve_parameter_names,
+            copy_grants=copy_grants,
             _emit_ast=_emit_ast,
             **kwargs,
         )
@@ -9906,6 +9911,7 @@ def udtf(
     artifact_repository: Optional[str] = None,
     resource_constraint: Optional[Dict[str, str]] = None,
     preserve_parameter_names: bool = False,
+    copy_grants: bool = False,
     _emit_ast: bool = True,
     **kwargs,
 ) -> Union[UserDefinedTableFunction, functools.partial]:
@@ -9980,6 +9986,8 @@ def udtf(
         immutable: Whether the UDTF result is deterministic or not for the same input.
         comment: Adds a comment for the created object. See
             `COMMENT <https://docs.snowflake.com/en/sql-reference/sql/comment>`_
+        copy_grants: Specifies to retain the access privileges from the original function when a new function is created
+            using CREATE OR REPLACE.
         artifact_repository: The name of an artifact_repository that packages are found in. If unspecified, packages are
             pulled from Anaconda.
         resource_constraint: A dictionary containing a resource properties of a warehouse and then
@@ -10101,6 +10109,7 @@ def udtf(
             artifact_repository=artifact_repository,
             resource_constraint=resource_constraint,
             preserve_parameter_names=preserve_parameter_names,
+            copy_grants=copy_grants,
             _emit_ast=_emit_ast,
             **kwargs,
         )
@@ -10127,6 +10136,7 @@ def udtf(
             artifact_repository=artifact_repository,
             resource_constraint=resource_constraint,
             preserve_parameter_names=preserve_parameter_names,
+            copy_grants=copy_grants,
             _emit_ast=_emit_ast,
             **kwargs,
         )
@@ -10149,12 +10159,15 @@ def udaf(
     parallel: int = 4,
     statement_params: Optional[Dict[str, str]] = None,
     immutable: bool = False,
+    strict: bool = False,
+    secure: bool = False,
     external_access_integrations: Optional[List[str]] = None,
     secrets: Optional[Dict[str, str]] = None,
     comment: Optional[str] = None,
     artifact_repository: Optional[str] = None,
     resource_constraint: Optional[Dict[str, str]] = None,
     preserve_parameter_names: bool = False,
+    copy_grants: bool = False,
     _emit_ast: bool = True,
     **kwargs,
 ) -> Union[UserDefinedAggregateFunction, functools.partial]:
@@ -10220,6 +10233,11 @@ def udaf(
             large UDAF files.
         statement_params: Dictionary of statement level parameters to be set while executing this action.
         immutable: Whether the UDAF result is deterministic or not for the same input.
+        strict: Whether the created UDAF is strict. A strict UDAF will not invoke the UDAF if any input is
+            null. Instead, a null value will always be returned for that row. Note that the UDAF might
+            still return null for non-null inputs.
+        secure: Whether the created UDAF is secure. For more information about secure functions,
+            see `Secure UDFs <https://docs.snowflake.com/en/sql-reference/udf-secure.html>`_.
         external_access_integrations: The names of one or more external access integrations. Each
             integration you specify allows access to the external network locations and secrets
             the integration specifies.
@@ -10229,6 +10247,8 @@ def udaf(
             retrieve the secrets using secret API.
         comment: Adds a comment for the created object. See
             `COMMENT <https://docs.snowflake.com/en/sql-reference/sql/comment>`_
+        copy_grants: Specifies to retain the access privileges from the original function when a new function is created
+            using CREATE OR REPLACE.
         artifact_repository: The name of an artifact_repository that packages are found in. If unspecified, packages are
             pulled from Anaconda.
         resource_constraint: A dictionary containing a resource properties of a warehouse and then
@@ -10350,12 +10370,15 @@ def udaf(
             parallel=parallel,
             statement_params=statement_params,
             immutable=immutable,
+            strict=strict,
+            secure=secure,
             external_access_integrations=external_access_integrations,
             secrets=secrets,
             comment=comment,
             artifact_repository=artifact_repository,
             resource_constraint=resource_constraint,
             preserve_parameter_names=preserve_parameter_names,
+            copy_grants=copy_grants,
             _emit_ast=_emit_ast,
             **kwargs,
         )
@@ -10374,12 +10397,15 @@ def udaf(
             parallel=parallel,
             statement_params=statement_params,
             immutable=immutable,
+            strict=strict,
+            secure=secure,
             external_access_integrations=external_access_integrations,
             secrets=secrets,
             comment=comment,
             artifact_repository=artifact_repository,
             resource_constraint=resource_constraint,
             preserve_parameter_names=preserve_parameter_names,
+            copy_grants=copy_grants,
             _emit_ast=_emit_ast,
             **kwargs,
         )
@@ -10940,6 +10966,8 @@ def sproc(
     artifact_repository: Optional[str] = None,
     resource_constraint: Optional[Dict[str, str]] = None,
     preserve_parameter_names: bool = False,
+    copy_grants: bool = False,
+    secure: bool = False,
     **kwargs,
 ) -> Union[StoredProcedure, functools.partial]:
     """Registers a Python function as a Snowflake Python stored procedure and returns the stored procedure.
@@ -11020,6 +11048,11 @@ def sproc(
             retrieve the secrets using secret API.
         comment: Adds a comment for the created object. See
             `COMMENT <https://docs.snowflake.com/en/sql-reference/sql/comment>`_
+        copy_grants: Specifies to retain the access privileges from the original procedure when a new procedure is created
+            using CREATE OR REPLACE.
+        secure: Whether the created stored procedure is secure. For more information about secure
+            objects, see `Secure UDFs and stored procedures
+            <https://docs.snowflake.com/en/developer-guide/secure-udf-procedure>`_.
         artifact_repository: The name of an artifact_repository that packages are found in. If unspecified, packages are
             pulled from Anaconda.
         resource_constraint: A dictionary containing a resource properties of a warehouse and then
@@ -11119,6 +11152,8 @@ def sproc(
             artifact_repository=artifact_repository,
             resource_constraint=resource_constraint,
             preserve_parameter_names=preserve_parameter_names,
+            copy_grants=copy_grants,
+            secure=secure,
             _emit_ast=_emit_ast,
             **kwargs,
         )
@@ -11145,6 +11180,8 @@ def sproc(
             artifact_repository=artifact_repository,
             resource_constraint=resource_constraint,
             preserve_parameter_names=preserve_parameter_names,
+            copy_grants=copy_grants,
+            secure=secure,
             _emit_ast=_emit_ast,
             **kwargs,
         )

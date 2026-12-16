@@ -693,3 +693,19 @@ def test_generate_anonymous_python_sp_sql_free_threaded_runtime_version(
         raw_imports=None,
     )
     assert f"RUNTIME_VERSION='{free_threaded_runtime_version}'" in sql
+
+
+def test_get_opt_arg_defaults_udaf_from_accumulate():
+    from snowflake.snowpark._internal.udf_utils import get_opt_arg_defaults
+    from snowflake.snowpark._internal.utils import TempObjectType
+    from snowflake.snowpark.types import IntegerType, StringType
+
+    class Handler:
+        def accumulate(self, a, b=5, c="x"):
+            pass
+
+    assert get_opt_arg_defaults(
+        Handler,
+        TempObjectType.AGGREGATE_FUNCTION,
+        [IntegerType(), IntegerType(), StringType()],
+    ) == [None, "5", "'x'"]

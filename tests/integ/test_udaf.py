@@ -16,7 +16,7 @@ from snowflake.snowpark._internal.utils import (
     TempObjectType,
 )
 from snowflake.snowpark.exceptions import SnowparkSQLException
-from snowflake.snowpark.functions import udaf
+from snowflake.snowpark.functions import call_function, col, lit, udaf
 from snowflake.snowpark.types import IntegerType, Variant, StringType
 from tests.integ.session_parameters import create_session_for_test
 from tests.utils import IS_IN_STORED_PROC, IS_NOT_ON_GITHUB, TestFiles, Utils
@@ -785,3 +785,75 @@ def test_register_udaf_with_preserve_parameter_names(session, resources_path):
     )
     describe_udaf = session.sql(f"describe function {my_udaf_name}(int)").collect()
     assert describe_udaf[0][1] == "(INPUT_VALUE NUMBER)"
+
+
+def test_udaf_secure_strict_and_defaults(session):
+    class SumWithDefaultHandler:
+        def __init__(self) -> None:
+            self._sum = 0
+
+        @property
+        def aggregate_state(self):
+            return self._sum
+
+        def accumulate(self, input_value, increment=10):
+            self._sum += input_value + increment
+
+        def merge(self, other_sum):
+            self._sum += other_sum
+
+        def finish(self):
+            return self._sum
+
+    sum_udaf_name = Utils.random_name_for_temp_object(TempObjectType.AGGREGATE_FUNCTION)
+    sum_udaf = udaf(
+        SumWithDefaultHandler,
+        name=sum_udaf_name,
+        return_type=IntegerType(),
+        input_types=[IntegerType(), IntegerType()],
+        secure=True,
+        strict=True,
+    )
+    df = session.create_dataframe([[1], [2]]).to_df("a")
+    # the default of ``increment`` is applied when only one argument is passed
+    Utils.check_answer(df.agg(call_function(sum_udaf_name, col("a"))), [Row(23)])
+    Utils.check_answer(df.agg(sum_udaf("a", lit(0))), [Row(3)])
+
+    ddl = session.sql(
+        f"select get_ddl('FUNCTION', '{sum_udaf_name}(number, number)')"
+    ).collect()[0][0]
+    assert "SECURE" in ddl.upper()
+    assert "STRICT" in ddl.upper()
+    assert "DEFAULT" in ddl.upper()
+    # a strict UDAF skips rows with null inputs
+    df_null = session.create_dataframe([[1], [None]]).to_df("a")
+    Utils.check_answer(df_null.agg(sum_udaf("a", lit(0))), [Row(1)])
+
+
+def test_udaf_copy_grants_decorator(session):
+    @udaf(
+        return_type=IntegerType(),
+        input_types=[IntegerType()],
+        name=Utils.random_name_for_temp_object(TempObjectType.AGGREGATE_FUNCTION),
+        copy_grants=True,
+        replace=True,
+    )
+    class SumHandler:
+        def __init__(self) -> None:
+            self._sum = 0
+
+        @property
+        def aggregate_state(self):
+            return self._sum
+
+        def accumulate(self, input_value):
+            self._sum += input_value
+
+        def merge(self, other_sum):
+            self._sum += other_sum
+
+        def finish(self):
+            return self._sum
+
+    df = session.create_dataframe([[1], [2]]).to_df("a")
+    Utils.check_answer(df.agg(SumHandler("a")), [Row(3)])

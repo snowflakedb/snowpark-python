@@ -517,6 +517,7 @@ class StoredProcedureRegistration:
         statement_params: Optional[Dict[str, str]] = None,
         source_code_display: bool = True,
         preserve_parameter_names: bool = False,
+        secure: bool = False,
         _emit_ast: bool = True,
         **kwargs,
     ) -> StoredProcedure:
@@ -576,6 +577,10 @@ class StoredProcedureRegistration:
             strict: Whether the created stored procedure is strict. A strict stored procedure will not invoke
                 the stored procedure if any input is null. Instead, a null value will always be returned. Note
                 that the stored procedure might still return null for non-null inputs.
+            secure: Whether the created stored procedure is secure. For more information about secure
+                objects, see `Secure UDFs and stored procedures
+                <https://docs.snowflake.com/en/developer-guide/secure-udf-procedure>`_. Not supported for
+                anonymous stored procedures.
             statement_params: Dictionary of statement level parameters to be set while executing this action.
             source_code_display: Display the source code of the stored procedure `func` as comments in the generated script.
                 The source code is dynamically generated therefore it may not be identical to how the
@@ -633,6 +638,7 @@ class StoredProcedureRegistration:
                 secrets=secrets,
                 comment=comment,
                 copy_grants=copy_grants,
+                secure=secure,
                 statement_params=statement_params,
                 execute_as=execute_as,
                 api_call_source="StoredProcedureRegistration.register",
@@ -679,6 +685,7 @@ class StoredProcedureRegistration:
         source_code_display: bool = True,
         skip_upload_on_content_match: bool = False,
         preserve_parameter_names: bool = False,
+        secure: bool = False,
         _emit_ast: bool = True,
         **kwargs,
     ) -> StoredProcedure:
@@ -744,6 +751,10 @@ class StoredProcedureRegistration:
             strict: Whether the created stored procedure is strict. A strict stored procedure will not invoke
                 the stored procedure if any input is null. Instead, a null value will always be returned. Note
                 that the stored procedure might still return null for non-null inputs.
+            secure: Whether the created stored procedure is secure. For more information about secure
+                objects, see `Secure UDFs and stored procedures
+                <https://docs.snowflake.com/en/developer-guide/secure-udf-procedure>`_. Not supported for
+                anonymous stored procedures.
             statement_params: Dictionary of statement level parameters to be set while executing this action.
             source_code_display: Display the source code of the stored procedure `func` as comments in the generated script.
                 The source code is dynamically generated therefore it may not be identical to how the
@@ -807,6 +818,7 @@ class StoredProcedureRegistration:
                 secrets=secrets,
                 comment=comment,
                 copy_grants=copy_grants,
+                secure=secure,
                 statement_params=statement_params,
                 execute_as=execute_as,
                 api_call_source="StoredProcedureRegistration.register_from_file",
@@ -850,6 +862,7 @@ class StoredProcedureRegistration:
         artifact_repository: Optional[str] = None,
         resource_constraint: Optional[Dict[str, str]] = None,
         preserve_parameter_names: bool = False,
+        secure: bool = False,
         _emit_ast: bool = True,
         **kwargs,
     ) -> StoredProcedure:
@@ -871,6 +884,9 @@ class StoredProcedureRegistration:
                 _ast_id=ast_id,
                 _ast_stmt=stmt,
             )
+
+        if secure and anonymous:
+            raise ValueError("secure is not supported for anonymous stored procedures")
 
         check_imports_type(imports, "stored-proc-level")
 
@@ -920,7 +936,8 @@ class StoredProcedureRegistration:
                 preserve_parameter_names=preserve_parameter_names,
                 session=self._session,
                 _registered_object_name=sproc_name,
-                **kwargs,
+                # The stored procedure AST has no secure field; record it as a kwarg when set.
+                **{**({"secure": True} if secure else {}), **kwargs},
             )
 
         if is_pandas_udf:
@@ -1035,6 +1052,7 @@ class StoredProcedureRegistration:
                     comment=comment,
                     native_app_params=native_app_params,
                     copy_grants=copy_grants,
+                    secure=secure,
                     runtime_version=runtime_version_from_requirement,
                     artifact_repository=artifact_repository,
                     resource_constraint=resource_constraint,

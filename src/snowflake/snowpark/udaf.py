@@ -340,7 +340,6 @@ class UDAFRegistration:
             _emit_ast=False,
         )
 
-    # TODO: Support strict/secure once the server side supports these keywords in Python UDAF
     @publicapi
     def register(
         self,
@@ -363,6 +362,8 @@ class UDAFRegistration:
         statement_params: Optional[Dict[str, str]] = None,
         source_code_display: bool = True,
         immutable: bool = False,
+        strict: bool = False,
+        secure: bool = False,
         artifact_repository: Optional[str] = None,
         resource_constraint: Optional[Dict[str, str]] = None,
         preserve_parameter_names: bool = False,
@@ -433,6 +434,11 @@ class UDAFRegistration:
                 `func` is originally defined. The default is ``True``.
                 If it is ``False``, source code will not be generated or displayed.
             immutable: Whether the UDAF result is deterministic or not for the same input.
+            strict: Whether the created UDAF is strict. A strict UDAF will not invoke the UDAF if any input is
+                null. Instead, a null value will always be returned for that row. Note that the UDAF might
+                still return null for non-null inputs.
+            secure: Whether the created UDAF is secure. For more information about secure functions,
+                see `Secure UDFs <https://docs.snowflake.com/en/sql-reference/udf-secure.html>`_.
             external_access_integrations: The names of one or more external access integrations. Each
                 integration you specify allows access to the external network locations and secrets
                 the integration specifies.
@@ -494,6 +500,8 @@ class UDAFRegistration:
                 api_call_source="UDAFRegistration.register",
                 is_permanent=is_permanent,
                 immutable=immutable,
+                strict=strict,
+                secure=secure,
                 external_access_integrations=external_access_integrations,
                 secrets=secrets,
                 comment=comment,
@@ -530,6 +538,8 @@ class UDAFRegistration:
         source_code_display: bool = True,
         skip_upload_on_content_match: bool = False,
         immutable: bool = False,
+        strict: bool = False,
+        secure: bool = False,
         artifact_repository: Optional[str] = None,
         resource_constraint: Optional[Dict[str, str]] = None,
         preserve_parameter_names: bool = False,
@@ -609,6 +619,11 @@ class UDAFRegistration:
                 file will be uploaded to stage only if the contents of the current file differ from the remote file on stage. Defaults
                 to ``False``.
             immutable: Whether the UDAF result is deterministic or not for the same input.
+            strict: Whether the created UDAF is strict. A strict UDAF will not invoke the UDAF if any input is
+                null. Instead, a null value will always be returned for that row. Note that the UDAF might
+                still return null for non-null inputs.
+            secure: Whether the created UDAF is secure. For more information about secure functions,
+                see `Secure UDFs <https://docs.snowflake.com/en/sql-reference/udf-secure.html>`_.
             external_access_integrations: The names of one or more external access integrations. Each
                 integration you specify allows access to the external network locations and secrets
                 the integration specifies.
@@ -673,6 +688,8 @@ class UDAFRegistration:
                 skip_upload_on_content_match=skip_upload_on_content_match,
                 is_permanent=is_permanent,
                 immutable=immutable,
+                strict=strict,
+                secure=secure,
                 comment=comment,
                 copy_grants=copy_grants,
                 artifact_repository=artifact_repository,
@@ -705,6 +722,8 @@ class UDAFRegistration:
         skip_upload_on_content_match: bool = False,
         is_permanent: bool = False,
         immutable: bool = False,
+        strict: bool = False,
+        secure: bool = False,
         copy_grants: bool = False,
         artifact_repository: Optional[str] = None,
         resource_constraint: Optional[Dict[str, str]] = None,
@@ -779,7 +798,12 @@ class UDAFRegistration:
                 preserve_parameter_names=preserve_parameter_names,
                 session=self._session,
                 _registered_object_name=udaf_name,
-                **kwargs,
+                # The UDAF AST has no strict/secure fields; record them as kwargs when set.
+                **{
+                    **({"strict": True} if strict else {}),
+                    **({"secure": True} if secure else {}),
+                    **kwargs,
+                },
             )
 
         arg_names = get_func_arg_names(
@@ -850,6 +874,8 @@ class UDAFRegistration:
                 inline_python_code=code,
                 api_call_source=api_call_source,
                 immutable=immutable,
+                strict=strict,
+                secure=secure,
                 external_access_integrations=external_access_integrations,
                 secrets=secrets,
                 statement_params=statement_params,
