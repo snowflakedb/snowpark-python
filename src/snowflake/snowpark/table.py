@@ -14,10 +14,12 @@ from snowflake.snowpark._internal.df_trace import traces_inputs
 from snowflake.snowpark._internal.analyzer.snowflake_plan_node import SnowflakeTable
 from snowflake.snowpark._internal.analyzer.table_merge_expression import (
     DeleteMergeExpression,
+    InsertAllByNameMergeExpression,
     InsertMergeExpression,
     TableDelete,
     TableMerge,
     TableUpdate,
+    UpdateAllByNameMergeExpression,
     UpdateMergeExpression,
 )
 from snowflake.snowpark._internal.analyzer.unary_plan_node import Sample
@@ -70,6 +72,9 @@ class MergeResult(NamedTuple):
     rows_inserted: int  #: The number of rows inserted.
     rows_updated: int  #: The number of rows updated.
     rows_deleted: int  #: The number of rows deleted.
+
+
+_MERGE_SOURCE_ALIAS = "SNOWPARK_MERGE_SOURCE"
 
 
 class WhenMatchedClause:
@@ -126,11 +131,55 @@ class WhenMatchedClause:
         if self._clause:
             raise SnowparkClientExceptionMessages.MERGE_TABLE_ACTION_ALREADY_SPECIFIED(
                 "update"
-                if isinstance(self._clause, UpdateMergeExpression)
+                if isinstance(
+                    self._clause,
+                    (UpdateMergeExpression, UpdateAllByNameMergeExpression),
+                )
                 else "delete",
                 "WhenMatchedClause",
             )
         self._clause = UpdateMergeExpression(self._condition_expr, assignments)
+        return self
+
+    def update_all_by_name(self) -> "WhenMatchedClause":
+        """
+        Defines an ``UPDATE ALL BY NAME`` action for the matched clause and
+        returns an updated :class:`WhenMatchedClause` with the new
+        update action added. Every column of the target :class:`Table` is set to the
+        value of the column with the same name (case-insensitive) in the source,
+        so the source must have the same number of columns as the target, in any order.
+
+        Example::
+
+            >>> from snowflake.snowpark.functions import when_matched
+            >>> from snowflake.snowpark.types import IntegerType, StringType, StructField, StructType
+            >>> schema = StructType([StructField("key", IntegerType()), StructField("value", StringType()), StructField("extra", IntegerType())])
+            >>> target_df = session.create_dataframe([(10, "old", 1), (11, "old", 2)], schema=schema)
+            >>> target_df.write.save_as_table("my_table", mode="overwrite", table_type="temporary")
+            >>> target = session.table("my_table")
+            >>> source = session.create_dataframe([(1, "new", 10)], schema=["extra", "value", "key"])
+            >>> target.merge(source, target["key"] == source["key"], [when_matched().update_all_by_name()])
+            MergeResult(rows_inserted=0, rows_updated=1, rows_deleted=0)
+            >>> target.sort("key").collect()
+            [Row(KEY=10, VALUE='new', EXTRA=1), Row(KEY=11, VALUE='old', EXTRA=2)]
+
+        Note:
+            An exception will be raised if this method, :meth:`WhenMatchedClause.update` or
+            :meth:`WhenMatchedClause.delete` is called more than once on the same
+            :class:`WhenMatchedClause` object. This action is not supported in local testing,
+            nor when ``session.ast_enabled`` is set.
+        """
+        if self._clause:
+            raise SnowparkClientExceptionMessages.MERGE_TABLE_ACTION_ALREADY_SPECIFIED(
+                "update"
+                if isinstance(
+                    self._clause,
+                    (UpdateMergeExpression, UpdateAllByNameMergeExpression),
+                )
+                else "delete",
+                "WhenMatchedClause",
+            )
+        self._clause = UpdateAllByNameMergeExpression(self._condition_expr)
         return self
 
     def delete(self):
@@ -161,7 +210,10 @@ class WhenMatchedClause:
         if self._clause:
             raise SnowparkClientExceptionMessages.MERGE_TABLE_ACTION_ALREADY_SPECIFIED(
                 "update"
-                if isinstance(self._clause, UpdateMergeExpression)
+                if isinstance(
+                    self._clause,
+                    (UpdateMergeExpression, UpdateAllByNameMergeExpression),
+                )
                 else "delete",
                 "WhenMatchedClause",
             )
@@ -244,6 +296,40 @@ class WhenNotMatchedClause:
             keys = []
             values = list(assignments)
         self._clause = InsertMergeExpression(self._condition_expr, keys, values)
+        return self
+
+    def insert_all_by_name(self) -> "WhenNotMatchedClause":
+        """
+        Defines an ``INSERT ALL BY NAME`` action for the not-matched clause and
+        returns an updated :class:`WhenNotMatchedClause` with the new
+        insert action added. Each column of the target :class:`Table` is filled with
+        the value of the column with the same name (case-insensitive) in the source,
+        so the source must have the same number of columns as the target, in any order.
+
+        Example::
+
+            >>> from snowflake.snowpark.functions import when_not_matched
+            >>> from snowflake.snowpark.types import IntegerType, StringType, StructField, StructType
+            >>> schema = StructType([StructField("key", IntegerType()), StructField("value", StringType()), StructField("extra", IntegerType())])
+            >>> target_df = session.create_dataframe([(10, "old", 1)], schema=schema)
+            >>> target_df.write.save_as_table("my_table", mode="overwrite", table_type="temporary")
+            >>> target = session.table("my_table")
+            >>> source = session.create_dataframe([(5, "new", 12)], schema=["extra", "value", "key"])
+            >>> target.merge(source, target["key"] == source["key"], [when_not_matched().insert_all_by_name()])
+            MergeResult(rows_inserted=1, rows_updated=0, rows_deleted=0)
+            >>> target.sort("key").collect()
+            [Row(KEY=10, VALUE='old', EXTRA=1), Row(KEY=12, VALUE='new', EXTRA=5)]
+
+        Note:
+            An exception will be raised if this method or :meth:`WhenNotMatchedClause.insert`
+            is called more than once on the same :class:`WhenNotMatchedClause` object.
+            This action is not supported in local testing, nor when ``session.ast_enabled`` is set.
+        """
+        if self._clause:
+            raise SnowparkClientExceptionMessages.MERGE_TABLE_ACTION_ALREADY_SPECIFIED(
+                "insert", "WhenNotMatchedClause"
+            )
+        self._clause = InsertAllByNameMergeExpression(self._condition_expr)
         return self
 
 
@@ -957,10 +1043,14 @@ class Table(DataFrame):
             [Row(KEY=10, VALUE='new'), Row(KEY=10, VALUE='old'), Row(KEY=11, VALUE='old'), Row(KEY=12, VALUE=None), Row(KEY=13, VALUE=None)]
         """
         inserted, updated, deleted = False, False, False
+        by_name = False
         merge_exprs = []
         for c in clauses:
             if isinstance(c, WhenMatchedClause):
-                if isinstance(c._clause, UpdateMergeExpression):
+                if isinstance(
+                    c._clause,
+                    (UpdateMergeExpression, UpdateAllByNameMergeExpression),
+                ):
                     updated = True
                 else:
                     deleted = True
@@ -970,6 +1060,23 @@ class Table(DataFrame):
                 raise TypeError(
                     "clauses only accepts WhenMatchedClause or WhenNotMatchedClause instances"
                 )
+            if isinstance(
+                c._clause,
+                (UpdateAllByNameMergeExpression, InsertAllByNameMergeExpression),
+            ):
+                by_name = True
+                if self._session.ast_enabled:
+                    raise NotImplementedError(
+                        "UPDATE ALL BY NAME and INSERT ALL BY NAME are not supported yet "
+                        "when AST collection is enabled (session.ast_enabled)."
+                    )
+                from snowflake.snowpark.mock._connection import MockServerConnection
+
+                if isinstance(self._session._conn, MockServerConnection):
+                    self._session._conn.log_not_supported_error(
+                        external_feature_name="Table.merge with UPDATE/INSERT ALL BY NAME",
+                        raise_error=NotImplementedError,
+                    )
             merge_exprs.append(c._clause)
 
         kwargs = {}
@@ -1046,15 +1153,28 @@ class Table(DataFrame):
             # Flush AST and encode it as part of the query.
             _, kwargs[DATAFRAME_AST_PARAMETER] = self._session._ast_batch.flush(stmt)
 
-        new_df = self._with_plan(
-            TableMerge(
+        if by_name:
+            # ALL BY NAME needs the source columns to keep their names, so the source is
+            # not disambiguated by renaming. Instead the columns of both sides are
+            # qualified in the ON clause and the clauses.
+            qualifiers = {a.expr_id: self.table_name for a in self._output}
+            qualifiers.update({a.expr_id: _MERGE_SOURCE_ALIAS for a in source._output})
+            table_merge = TableMerge(
+                self.table_name,
+                source._plan,
+                join_expr._expression,
+                merge_exprs,
+                _MERGE_SOURCE_ALIAS,
+                qualifiers,
+            )
+        else:
+            table_merge = TableMerge(
                 self.table_name,
                 _disambiguate(self, source, create_join_type("left"), [])[1]._plan,
                 join_expr._expression,
                 merge_exprs,
-            ),
-            _ast_stmt=stmt,
-        )
+            )
+        new_df = self._with_plan(table_merge, _ast_stmt=stmt)
         add_api_call(new_df, "Table.update")
         result = new_df._internal_collect_with_tag(
             statement_params=statement_params,

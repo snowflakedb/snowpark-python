@@ -809,3 +809,109 @@ def test_merge_into_empty_table(session):
         )
     finally:
         Utils.drop_table(session, table_name)
+
+
+@pytest.mark.skipif(
+    "config.getoption('enable_ast', default=False)",
+    reason="MERGE ... BY NAME doesn't support AST yet",
+)
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="MERGE ... BY NAME is not supported in local testing",
+)
+def test_merge_update_and_insert_all_by_name(session):
+    target_df = session.create_dataframe(
+        [(10, "old", 1), (11, "old", 2)],
+        schema=StructType(
+            [
+                StructField("id", IntegerType()),
+                StructField("desc", StringType()),
+                StructField("extra", IntegerType()),
+            ]
+        ),
+    )
+    target_df.write.save_as_table(table_name, mode="overwrite", table_type="temporary")
+    target = session.table(table_name)
+    # source columns are matched by name, not by position
+    source = session.create_dataframe(
+        [(5, "new", 10), (6, "added", 12)], schema=["extra", "desc", "id"]
+    )
+
+    assert target.merge(
+        source,
+        target["id"] == source["id"],
+        [when_matched().update_all_by_name(), when_not_matched().insert_all_by_name()],
+    ) == MergeResult(1, 1, 0)
+    Utils.check_answer(
+        target,
+        [Row(10, "new", 5), Row(11, "old", 2), Row(12, "added", 6)],
+    )
+
+    # with conditions
+    target_df.write.save_as_table(table_name, mode="overwrite", table_type="temporary")
+    assert target.merge(
+        source,
+        target["id"] == source["id"],
+        [
+            when_matched(source["desc"] == "nope").update_all_by_name(),
+            when_not_matched(source["id"] > 100).insert_all_by_name(),
+        ],
+    ) == MergeResult(0, 0, 0)
+    Utils.check_answer(target, [Row(10, "old", 1), Row(11, "old", 2)])
+
+
+@pytest.mark.skipif(
+    "config.getoption('enable_ast', default=False)",
+    reason="MERGE ... BY NAME doesn't support AST yet",
+)
+def test_merge_all_by_name_clause_negative(session):
+    clause = when_matched().update_all_by_name()
+    with pytest.raises(SnowparkTableException):
+        clause.update_all_by_name()
+    with pytest.raises(SnowparkTableException):
+        clause.delete()
+    with pytest.raises(SnowparkTableException):
+        when_matched().delete().update_all_by_name()
+    clause = when_not_matched().insert_all_by_name()
+    with pytest.raises(SnowparkTableException):
+        clause.insert_all_by_name()
+    with pytest.raises(SnowparkTableException):
+        when_not_matched().insert([1]).insert_all_by_name()
+
+
+@pytest.mark.skipif(
+    "not config.getoption('local_testing_mode', default=False)",
+    reason="local testing only",
+)
+def test_merge_all_by_name_not_supported_in_local_testing(session):
+    target = session.create_dataframe([(1, 2)], schema=["a", "b"])
+    target.write.save_as_table(table_name, mode="overwrite", table_type="temporary")
+    target = session.table(table_name)
+    with pytest.raises(NotImplementedError):
+        target.merge(
+            target,
+            target["a"] == target["a"],
+            [when_matched().update_all_by_name()],
+        )
+
+
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="ast_enabled is not supported in local testing",
+)
+def test_merge_all_by_name_not_supported_with_ast(session):
+    session.create_dataframe([(1, 2)], schema=["a", "b"]).write.save_as_table(
+        table_name, mode="overwrite", table_type="temporary"
+    )
+    target = session.table(table_name)
+    original = session.ast_enabled
+    session.ast_enabled = True
+    try:
+        with pytest.raises(NotImplementedError, match="AST"):
+            target.merge(
+                target,
+                target["a"] == target["a"],
+                [when_not_matched().insert_all_by_name()],
+            )
+    finally:
+        session.ast_enabled = original
