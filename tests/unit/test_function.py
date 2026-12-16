@@ -612,3 +612,32 @@ def test_strtok_split_to_table_call():
     assert tf.name == "strtok_split_to_table"
     assert len(tf.arguments) == 2
     assert len(strtok_split_to_table("a").arguments) == 1
+
+
+def test_stage_path_and_url_functions_sql_generation():
+    from snowflake.snowpark.functions import (
+        build_scoped_file_url,
+        build_stage_file_url,
+        get_absolute_path,
+        get_presigned_url,
+        get_relative_path,
+        get_stage_location,
+    )
+
+    for fn, name in (
+        (build_stage_file_url, "build_stage_file_url"),
+        (build_scoped_file_url, "build_scoped_file_url"),
+        (get_presigned_url, "get_presigned_url"),
+        (get_relative_path, "get_relative_path"),
+        (get_absolute_path, "get_absolute_path"),
+    ):
+        e = fn("@s", "f")._expression
+        assert e.name == name and len(e.children) == 2
+        e = fn("@s", col("p"))._expression
+        assert e.name == name and len(e.children) == 2
+
+    assert len(build_scoped_file_url("@s", "f", True)._expression.children) == 3
+    assert len(build_scoped_file_url("@s", "f", False)._expression.children) == 3
+    assert len(get_presigned_url("@s", "f", 60)._expression.children) == 3
+    e = get_stage_location("@s")._expression
+    assert e.name == "get_stage_location" and len(e.children) == 1
