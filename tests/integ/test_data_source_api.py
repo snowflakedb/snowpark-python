@@ -500,6 +500,7 @@ def test_telemetry_tracking(caplog, session, fetch_with_process):
     RUNNING_ON_JENKINS,
     reason="SNOW-2089683: oracledb real connection test failed on jenkins",
 )
+@pytest.mark.skip(reason="CASEC-11000: Oracle test database temporarily unavailable")
 @pytest.mark.udf
 def test_telemetry_tracking_for_udtf(caplog, session, ast_enabled):
 
