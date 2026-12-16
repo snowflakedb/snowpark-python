@@ -16,12 +16,18 @@ pytestmark = [
     ),
 ]
 
+skip_if_ast = pytest.mark.skipif(
+    "config.getoption('enable_ast', default=False)",
+    reason="DataFrame.scalar() and DataFrame.exists() don't support AST yet",
+)
+
 
 @pytest.fixture(scope="module")
 def df(session):
     return session.create_dataframe([[1, "a"], [2, "b"], [3, "c"]], schema=["a", "b"])
 
 
+@skip_if_ast
 def test_scalar_in_select(session, df):
     max_a = df.agg({"a": "max"}).scalar()
     Utils.check_answer(
@@ -30,6 +36,7 @@ def test_scalar_in_select(session, df):
     )
 
 
+@skip_if_ast
 def test_scalar_in_filter_and_arithmetic(session, df):
     avg_a = df.agg({"a": "avg"}).scalar()
     Utils.check_answer(df.filter(col("a") > avg_a), [Row(3, "c")])
@@ -38,23 +45,27 @@ def test_scalar_in_filter_and_arithmetic(session, df):
     )
 
 
+@skip_if_ast
 def test_scalar_multiple_rows_fails(session, df):
     with pytest.raises(SnowparkSQLException):
         df.select(df.select("a").scalar()).collect()
 
 
+@skip_if_ast
 def test_exists_in_filter(session, df):
     other = session.create_dataframe([[2]], schema=["b"])
     assert df.filter(other.filter(col("b") > 1).exists()).count() == 3
     assert df.filter(other.filter(col("b") > 5).exists()).count() == 0
 
 
+@skip_if_ast
 def test_not_exists(session, df):
     other = session.create_dataframe([[2]], schema=["b"])
     assert df.filter(~other.filter(col("b") > 5).exists()).count() == 3
     assert df.filter(~other.filter(col("b") > 1).exists()).count() == 0
 
 
+@skip_if_ast
 def test_exists_as_column_and_in_conditions(session, df):
     other = session.create_dataframe([[2]], schema=["b"])
     has_rows = other.exists()
@@ -77,3 +88,16 @@ def test_exists_as_column_and_in_conditions(session, df):
         df.filter(no_rows | (col("a") < 2)),
         [Row(1, "a")],
     )
+
+
+def test_not_supported_with_ast(session):
+    original = session.ast_enabled
+    session.ast_enabled = True
+    try:
+        df = session.create_dataframe([[1]], schema=["a"])
+        with pytest.raises(NotImplementedError, match="scalar"):
+            df.scalar()
+        with pytest.raises(NotImplementedError, match="exists"):
+            df.exists()
+    finally:
+        session.ast_enabled = original
