@@ -812,6 +812,10 @@ def test_merge_into_empty_table(session):
 
 
 @pytest.mark.skipif(
+    "config.getoption('enable_ast', default=False)",
+    reason="MERGE ... BY NAME doesn't support AST yet",
+)
+@pytest.mark.skipif(
     "config.getoption('local_testing_mode', default=False)",
     reason="MERGE ... BY NAME is not supported in local testing",
 )
@@ -856,6 +860,10 @@ def test_merge_update_and_insert_all_by_name(session):
     Utils.check_answer(target, [Row(10, "old", 1), Row(11, "old", 2)])
 
 
+@pytest.mark.skipif(
+    "config.getoption('enable_ast', default=False)",
+    reason="MERGE ... BY NAME doesn't support AST yet",
+)
 def test_merge_all_by_name_clause_negative(session):
     clause = when_matched().update_all_by_name()
     with pytest.raises(SnowparkTableException):
