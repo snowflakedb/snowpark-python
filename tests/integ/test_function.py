@@ -3238,3 +3238,65 @@ def test_fl_filter_pages_columns(session, file_stage):
     f = fl_filter_pages(to_file(col("path")), col("pages"))
     result = df.select(ai_parse_document(f, mode="OCR").alias("r")).collect()
     assert json.loads(result[0][0])["metadata"]["processedPageCount"] == 1
+
+
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="context functions are not supported in local testing",
+)
+def test_sys_context_functions(session):
+    from snowflake.snowpark.functions import (
+        is_instance_role_in_session,
+        is_organization_user_group_in_session,
+        set_sys_context,
+        sys_context,
+    )
+
+    df = session.create_dataframe([1])
+    # property, function with argument and cast
+    res = df.select(
+        sys_context("SNOWFLAKE$ENVIRONMENT", "REGION").alias("region"),
+        sys_context("SNOWFLAKE$SESSION", "IS_ROLE_ACTIVATED", "PUBLIC")
+        .cast("boolean")
+        .alias("public"),
+        sys_context("SNOWFLAKE$SESSION", "IS_ROLE_ACTIVATED", lit("NO_SUCH_ROLE_X"))
+        .cast("boolean")
+        .alias("missing"),
+    ).collect()
+    assert res[0]["REGION"]
+    assert res[0]["PUBLIC"] is True
+    assert res[0]["MISSING"] is False
+
+    # session variables return the previous value
+    namespace = f"snowpark_ns_{Utils.random_alphanumeric_str(6)}"
+    first = df.select(set_sys_context(namespace, "k", "v1")).collect()
+    assert first[0][0] is None
+    second = df.select(set_sys_context(namespace, "k", lit("v2"))).collect()
+    assert second[0][0] == "v1"
+    assert df.select(sys_context(namespace, "k")).collect()[0][0] == "v2"
+
+    # immutable session attributes
+    attr = f"a_{Utils.random_alphanumeric_str(6)}"
+    assert (
+        df.select(set_sys_context("SNOWFLAKE$SESSION_ATTRIBUTES", attr, "x")).collect()[
+            0
+        ][0]
+        is None
+    )
+    assert (
+        df.select(sys_context("SNOWFLAKE$SESSION_ATTRIBUTES", attr)).collect()[0][0]
+        == "x"
+    )
+    with pytest.raises(SnowparkSQLException):
+        df.select(set_sys_context("SNOWFLAKE$SESSION_ATTRIBUTES", attr, "y")).collect()
+
+    assert (
+        df.select(is_organization_user_group_in_session("PUBLIC")).collect()[0][0]
+        is False
+    )
+
+    # an instance that does not exist is an error, which shows the call is generated correctly
+    with pytest.raises(SnowparkSQLException, match="does not exist"):
+        df.select(
+            is_instance_role_in_session(lit("no_db.no_schema.inst"), lit("user"))
+        ).collect()
