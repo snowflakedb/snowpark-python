@@ -288,6 +288,53 @@ class SnowflakeCreateTable(LogicalPlan):
         return complexity
 
 
+class MultiTableInsertTarget:
+    """One ``INTO table [(columns)] [VALUES (values)]`` target of a multi-table insert."""
+
+    def __init__(
+        self,
+        table_name: str,
+        columns: Optional[List[str]] = None,
+        values: Optional[List[Expression]] = None,
+    ) -> None:
+        self.table_name = table_name
+        self.columns = columns
+        self.values = values
+
+
+class MultiTableInsert(LogicalPlan):
+    def __init__(
+        self,
+        child: LogicalPlan,
+        overwrite: bool,
+        first: bool,
+        branches: List[Tuple[Optional[Expression], List[MultiTableInsertTarget]]],
+        else_targets: Optional[List[MultiTableInsertTarget]] = None,
+    ) -> None:
+        super().__init__()
+        self.child = child
+        self.children.append(child)
+        self.overwrite = overwrite
+        self.first = first
+        # (condition, targets); the condition is None for an unconditional insert
+        self.branches = branches
+        self.else_targets = else_targets or []
+
+    @property
+    def individual_node_complexity(self) -> Dict[PlanNodeCategory, int]:
+        # INSERT [OVERWRITE] ALL|FIRST [WHEN condition THEN] INTO table [(columns) VALUES (values)] ... [ELSE INTO ...] query
+        complexity = {PlanNodeCategory.OTHERS: 1}
+        exprs = [cond for cond, _ in self.branches if cond is not None]
+        for _, targets in self.branches:
+            for target in targets:
+                exprs.extend(target.values or [])
+        for target in self.else_targets:
+            exprs.extend(target.values or [])
+        return sum_node_complexities(
+            complexity, *(expr.cumulative_node_complexity for expr in exprs)
+        )
+
+
 class Limit(LogicalPlan):
     def __init__(
         self,

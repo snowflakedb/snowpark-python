@@ -77,6 +77,7 @@ from snowflake.snowpark._internal.analyzer.analyzer_utils import (
     lateral_statement,
     limit_statement,
     merge_statement,
+    multi_table_insert_statement,
     pivot_statement,
     project_statement,
     rename_statement,
@@ -2428,6 +2429,23 @@ class SnowflakePlanBuilder:
                 ),
                 source_plan,
             )
+
+    def multi_table_insert(
+        self,
+        child: SnowflakePlan,
+        overwrite: bool,
+        first: bool,
+        branches: List,
+        else_targets: List,
+        source_plan: Optional[LogicalPlan],
+    ) -> SnowflakePlan:
+        return self.build(
+            lambda x: multi_table_insert_statement(
+                overwrite, first, branches, else_targets, x
+            ),
+            child,
+            source_plan,
+        )
 
     def merge(
         self,

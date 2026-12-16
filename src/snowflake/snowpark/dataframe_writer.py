@@ -4,12 +4,14 @@
 
 from collections.abc import Iterable
 from logging import getLogger
-from typing import Any, Dict, List, Literal, Optional, Union, overload
+from typing import Any, Dict, List, Literal, Optional, Tuple, Union, overload
 
 import snowflake.snowpark  # for forward references of type hints
 import snowflake.snowpark._internal.proto.generated.ast_pb2 as proto
 from snowflake.snowpark._internal.analyzer.snowflake_plan_node import (
     CopyIntoLocationNode,
+    MultiTableInsert,
+    MultiTableInsertTarget,
     SaveMode,
     SnowflakeCreateTable,
     TableCreationSource,
@@ -35,7 +37,11 @@ from snowflake.snowpark._internal.telemetry import (
     add_api_call,
     dfw_collect_api_telemetry,
 )
-from snowflake.snowpark._internal.type_utils import ColumnOrName, ColumnOrSqlExpr
+from snowflake.snowpark._internal.type_utils import (
+    ColumnOrLiteral,
+    ColumnOrName,
+    ColumnOrSqlExpr,
+)
 from snowflake.snowpark._internal.utils import (
     SUPPORTED_TABLE_TYPES,
     get_aliased_option_name,
@@ -1176,6 +1182,221 @@ class DataFrameWriter:
             mode="truncate" if overwrite else "append",
             _emit_ast=False,
             **kwargs,
+        )
+
+    @staticmethod
+    def _to_multi_table_insert_target(target: Any) -> MultiTableInsertTarget:
+        if isinstance(target, str):
+            table_name, assignments = target, None
+        elif (
+            isinstance(target, tuple)
+            and len(target) == 2
+            and isinstance(target[0], str)
+            and isinstance(target[1], dict)
+        ):
+            table_name, assignments = target
+        else:
+            raise TypeError(
+                "Each target must be a table name or a tuple of a table name and a dict "
+                f"that maps column names to values, got: {target!r}"
+            )
+        validate_object_name(table_name)
+        if assignments is None:
+            return MultiTableInsertTarget(table_name)
+        if not assignments:
+            raise ValueError(
+                f"The column mapping for table {table_name} must not be empty."
+            )
+        return MultiTableInsertTarget(
+            table_name,
+            list(assignments.keys()),
+            [Column._to_expr(v) for v in assignments.values()],
+        )
+
+    def _multi_table_insert(
+        self,
+        first: bool,
+        targets: List[Any],
+        else_targets: Optional[List[Any]],
+        overwrite: bool,
+        statement_params: Optional[Dict[str, str]],
+    ) -> List[Row]:
+        session = self._dataframe._session
+        if session.ast_enabled:
+            raise NotImplementedError(
+                "Multi-table insert is not supported yet when AST collection is enabled "
+                "(session.ast_enabled)."
+            )
+        if isinstance(session._conn, MockServerConnection):
+            session._conn.log_not_supported_error(
+                external_feature_name="DataFrameWriter.insert_all and insert_first",
+                raise_error=NotImplementedError,
+            )
+        if isinstance(targets, (str, dict)) or not isinstance(targets, Iterable):
+            raise TypeError(f"targets must be a list, got: {type(targets)}")
+        targets = list(targets)
+        if not targets:
+            raise ValueError("targets must not be empty.")
+
+        def is_conditional(entry: Any) -> bool:
+            return (
+                isinstance(entry, tuple)
+                and len(entry) == 2
+                and isinstance(entry[0], Column)
+            )
+
+        conditional = is_conditional(targets[0])
+        if first and not conditional:
+            raise ValueError("insert_first requires a condition for every target.")
+        if not conditional and else_targets:
+            raise ValueError("else_targets requires conditional targets.")
+        branches = []
+        for entry in targets:
+            if is_conditional(entry) != conditional:
+                raise ValueError(
+                    "targets must either all have a condition or all have none."
+                )
+            if conditional:
+                condition, branch_targets = entry
+                if not isinstance(branch_targets, list):
+                    branch_targets = [branch_targets]
+                if not branch_targets:
+                    raise ValueError("The targets of a condition must not be empty.")
+                branches.append(
+                    (
+                        condition._expression,
+                        [self._to_multi_table_insert_target(t) for t in branch_targets],
+                    )
+                )
+            else:
+                if not branches:
+                    branches.append((None, []))
+                branches[0][1].append(self._to_multi_table_insert_target(entry))
+        if else_targets is not None and not isinstance(else_targets, list):
+            else_targets = [else_targets]
+        plan = MultiTableInsert(
+            self._dataframe._plan,
+            overwrite,
+            first,
+            branches,
+            [self._to_multi_table_insert_target(t) for t in else_targets or []],
+        )
+        with open_telemetry_context_manager(self.insert_all, self._dataframe):
+            return session._conn.execute(
+                session._analyzer.resolve(plan),
+                _statement_params=statement_params,
+            )
+
+    @publicapi
+    def insert_all(
+        self,
+        targets: List[
+            Union[
+                str,
+                Tuple[str, Dict[str, ColumnOrLiteral]],
+                Tuple[Column, Union[Any, List[Any]]],
+            ]
+        ],
+        else_targets: Optional[Union[Any, List[Any]]] = None,
+        overwrite: bool = False,
+        statement_params: Optional[Dict[str, str]] = None,
+        _emit_ast: bool = True,
+    ) -> List[Row]:
+        """
+        Inserts the rows of the DataFrame into multiple tables with a single
+        ``INSERT ALL`` statement, and returns a list with one :class:`Row` that holds the
+        number of rows inserted into each table. See
+        `multi-table INSERT <https://docs.snowflake.com/en/sql-reference/sql/insert-multi-table>`_
+        for details.
+
+        Args:
+            targets: The tables to insert into. A target is either a table name, which
+                inserts all the columns of the DataFrame by position, or a tuple of a table
+                name and a ``dict`` that maps the names of the columns of the table to
+                the values to insert, which can be a literal or a :class:`Column` of the DataFrame.
+                For an unconditional insert, this is a list of targets.
+                For a conditional insert, this is a list of tuples of a :class:`Column` condition
+                and a target (or a list of targets), and every condition that is true
+                for a row inserts the row into its targets.
+            else_targets: A target or a list of targets that receive the rows for which no
+                condition is true. It requires a conditional insert.
+            overwrite: If ``True``, the existing rows of all the tables are truncated before the
+                insert. Default is ``False``.
+            statement_params: Dictionary of statement level parameters to be set while executing this action.
+
+        Example::
+
+            >>> from snowflake.snowpark.functions import col
+            >>> session.sql("create or replace temp table t1 (a int, b int)").collect()
+            [Row(status='Table T1 successfully created.')]
+            >>> session.sql("create or replace temp table t2 (a int, b int)").collect()
+            [Row(status='Table T2 successfully created.')]
+            >>> df = session.create_dataframe([[1, 10], [2, 20], [3, 30]], schema=["a", "b"])
+            >>> # Unconditional: all rows go to both tables, "t2" gets only column "b".
+            >>> df.write.insert_all(["t1", ("t2", {"b": col("b")})])
+            [Row(number of rows inserted into T1=3, number of rows inserted into T2=3)]
+            >>> # Conditional: a row goes to every table whose condition is true.
+            >>> df.write.insert_all([(col("a") > 1, "t1"), (col("a") > 2, ["t1", "t2"])], overwrite=True)
+            [Row(number of rows inserted into T1=3, number of rows inserted into T2=1)]
+            >>> session.table("t1").sort("a", "b").collect()
+            [Row(A=2, B=20), Row(A=3, B=30), Row(A=3, B=30)]
+
+        Note:
+            This method is not supported in local testing, nor when ``session.ast_enabled`` is set.
+        """
+        return self._multi_table_insert(
+            False, targets, else_targets, overwrite, statement_params
+        )
+
+    @publicapi
+    def insert_first(
+        self,
+        targets: List[
+            Tuple[
+                Column,
+                Union[Union[str, Tuple[str, Dict[str, ColumnOrLiteral]]], List[Any]],
+            ]
+        ],
+        else_targets: Optional[Union[Any, List[Any]]] = None,
+        overwrite: bool = False,
+        statement_params: Optional[Dict[str, str]] = None,
+        _emit_ast: bool = True,
+    ) -> List[Row]:
+        """
+        Inserts the rows of the DataFrame into multiple tables with a single
+        ``INSERT FIRST`` statement, and returns a list with one :class:`Row` that holds the
+        number of rows inserted into each table. Unlike :meth:`insert_all`, each row is inserted
+        only into the targets of the first condition that is true for it. See
+        `multi-table INSERT <https://docs.snowflake.com/en/sql-reference/sql/insert-multi-table>`_
+        for details.
+
+        Args:
+            targets: A list of tuples of a :class:`Column` condition and a target (or a list of targets),
+                evaluated in order. A target is either a table name, which inserts all the columns
+                of the DataFrame by position, or a tuple of a table name and a ``dict`` that maps the
+                names of the columns of the table to the values to insert.
+            else_targets: A target or a list of targets that receive the rows for which no
+                condition is true.
+            overwrite: If ``True``, the existing rows of all the tables are truncated before the
+                insert. Default is ``False``.
+            statement_params: Dictionary of statement level parameters to be set while executing this action.
+
+        Example::
+
+            >>> from snowflake.snowpark.functions import col
+            >>> for name in ["t1", "t2", "t3"]:
+            ...     _ = session.sql(f"create or replace temp table {name} (a int, b int)").collect()
+            >>> df = session.create_dataframe([[1, 10], [2, 20], [3, 30]], schema=["a", "b"])
+            >>> df.write.insert_first([(col("a") > 1, "t1"), (col("a") > 2, "t2")], else_targets="t3")
+            [Row(number of rows inserted into T1=2, number of rows inserted into T2=0, number of rows inserted into T3=1)]
+            >>> session.table("t3").collect()
+            [Row(A=1, B=10)]
+
+        Note:
+            This method is not supported in local testing, nor when ``session.ast_enabled`` is set.
+        """
+        return self._multi_table_insert(
+            True, targets, else_targets, overwrite, statement_params
         )
 
     insertInto = insert_into
