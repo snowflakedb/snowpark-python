@@ -10,6 +10,7 @@
   - `try_to_file`
   - `fl_filter_pages`
 - `to_file` now accepts an optional second argument `relative_path` for the `(stage_name, relative_path)` form, and a `dict` literal for the metadata-object form.
+- `Session.call`, `Session.call_nowait` and `StoredProcedure.__call__` now accept keyword arguments, which are sent as named arguments (`CALL proc(a => 1, c => 3)`). This lets you skip optional arguments that have default values. Positional and named arguments cannot be mixed, and named arguments are not supported in local testing mode.
 - Added Python custom data sources (private preview), following PySpark's Python Data Source API. Implement `snowflake.snowpark.datasource.DataSource` and `DataSourceReader`, register the data source with `Session.datasource.register()`, and read it with `session.read.format(...).load()`. `read()` runs on the client, and the data is loaded into a temporary table. Reads inside Snowflake are not supported yet, and custom data sources are not supported in local testing.
 
 #### Improvements

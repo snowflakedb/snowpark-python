@@ -7,6 +7,7 @@ import inspect
 import io
 import os
 import pickle
+import re
 import typing
 import zipfile
 from copy import deepcopy
@@ -49,6 +50,8 @@ from snowflake.snowpark._internal.type_utils import (
     retrieve_func_type_hints_from_source,
 )
 from snowflake.snowpark._internal.utils import (
+    SNOWFLAKE_QUOTED_ID_PATTERN,
+    SNOWFLAKE_UNQUOTED_ID_PATTERN,
     STAGE_PREFIX,
     TempObjectType,
     escape_single_quotes,
@@ -1757,17 +1760,58 @@ HANDLER='{handler}'
     return sql
 
 
-def generate_call_python_sp_sql(
-    session: "snowflake.snowpark.Session", sproc_name: str, *args: Any
+def _sp_arg_to_sql(
+    session: "snowflake.snowpark.Session", sproc_name: str, arg: Any
 ) -> str:
-    sql_args = []
-    for arg in args:
-        if isinstance(arg, snowflake.snowpark.Column):
-            sql_args.append(session._analyzer.analyze(arg._expression, {}))
-        elif "system$" in sproc_name.lower():
-            sql_args.append(to_sql_no_cast(arg, infer_type(arg)))
-        elif isinstance(arg, datetime.timedelta):
-            sql_args.append(to_sql(arg, DayTimeIntervalType()))
-        else:
-            sql_args.append(to_sql(arg, infer_type(arg)))
+    if isinstance(arg, snowflake.snowpark.Column):
+        return session._analyzer.analyze(arg._expression, {})
+    elif "system$" in sproc_name.lower():
+        return to_sql_no_cast(arg, infer_type(arg))
+    elif isinstance(arg, datetime.timedelta):
+        return to_sql(arg, DayTimeIntervalType())
+    return to_sql(arg, infer_type(arg))
+
+
+def format_sp_named_arg_name(name: str) -> str:
+    """Validates an argument name used in ``name => value`` and returns it as SQL.
+
+    An unquoted identifier is case-insensitive, like the argument names Snowpark
+    generates when registering a stored procedure. Use a double-quoted name for a
+    case-sensitive one.
+    """
+    if not isinstance(name, str) or not (
+        re.fullmatch(SNOWFLAKE_UNQUOTED_ID_PATTERN, name)
+        or re.fullmatch(SNOWFLAKE_QUOTED_ID_PATTERN, name)
+    ):
+        raise ValueError(
+            f"Invalid stored procedure argument name {name!r}. It must be a valid "
+            "unquoted identifier or a double-quoted identifier."
+        )
+    return name
+
+
+def generate_call_python_sp_sql(
+    session: "snowflake.snowpark.Session",
+    sproc_name: str,
+    *args: Any,
+    named_args: Optional[Dict[str, Any]] = None,
+) -> str:
+    if named_args:
+        if args:
+            raise ValueError(
+                "Positional and named arguments cannot be mixed when calling a stored procedure."
+            )
+        seen = set()
+        sql_named_args = []
+        for name, value in named_args.items():
+            sql_name = format_sp_named_arg_name(name)
+            key = sql_name if sql_name.startswith('"') else sql_name.upper()
+            if key in seen:
+                raise ValueError(f"Duplicate stored procedure argument name {name}.")
+            seen.add(key)
+            sql_named_args.append(
+                f"{sql_name} => {_sp_arg_to_sql(session, sproc_name, value)}"
+            )
+        return f"CALL {sproc_name}({', '.join(sql_named_args)})"
+    sql_args = [_sp_arg_to_sql(session, sproc_name, arg) for arg in args]
     return f"CALL {sproc_name}({', '.join(sql_args)})"
