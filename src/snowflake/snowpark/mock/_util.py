@@ -217,9 +217,9 @@ def fix_drift_between_column_sf_type_and_dtype(col: ColumnEmulator):
     import numpy
 
     if (
-        isinstance(col.sf_type.datatype, _NumericType)
+        isinstance(col.sf_type.datatype, (_NumericType, BooleanType))
         and col.apply(lambda x: x is None).any()
-    ):  # non-object dtype converts None to NaN for numeric columns
+    ):  # Non-object dtypes can convert None to NaN or False.
         return col
     """
     notes for the timestamp object type drift here, ideally datetime64[us] should be used here because:
