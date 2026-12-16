@@ -160,7 +160,8 @@ The return type is always ``Column``. The input types tell you the acceptable va
 import functools
 import inspect
 import typing
-from functools import reduce
+import uuid
+from functools import reduce as _functools_reduce
 import json  # noqa: F401  (only referenced by doctests in this module)
 from random import randint
 from types import ModuleType
@@ -178,6 +179,8 @@ from snowflake.snowpark._internal.analyzer.expression import (
     CaseWhen,
     FunctionExpression,
     Interval,
+    LambdaExpression,
+    LambdaParameter,
     ListAgg,
     Literal,
     ModelExpression,
@@ -3855,11 +3858,8 @@ def _concat_ws_ignore_nulls(
 
     def array_remove_nulls(col: Column) -> Column:
         """Expects an array and returns an array with nulls removed."""
-        return _call_function(
-            "filter",
-            col,
-            sql_expr("x -> NOT IS_NULL_VALUE(x)", _emit_ast=False),
-            _emit_ast=False,
+        return array_filter(
+            col, lambda x: ~is_null_value(x, _emit_ast=False), _emit_ast=False
         )
 
     res = array_to_string(
@@ -5256,6 +5256,143 @@ def array_reverse(col: ColumnOrName, _emit_ast: bool = True) -> Column:
     """
     array = _to_col_if_str(col, "array_reverse")
     return _call_function("array_reverse", array, _emit_ast=_emit_ast)
+
+
+def _build_lambda(func: Callable, num_params: int, func_name: str) -> Column:
+    """Builds a SQL lambda expression from the Python callable ``func``.
+
+    ``func`` is called with ``num_params`` placeholder Columns and must return a Column (or a
+    value convertible to one). The placeholders get generated names so that they can never
+    shadow a column that the lambda body refers to.
+    """
+    if not callable(func):
+        raise TypeError(
+            f"{func_name}() expects a callable that takes {num_params} Column "
+            f"argument(s), got {type(func).__name__}."
+        )
+    try:
+        inspect.signature(func).bind(*range(num_params))
+    except TypeError:
+        raise ValueError(
+            f"The function passed to {func_name}() must take exactly {num_params} "
+            f"argument(s)."
+        ) from None
+    lambda_id = uuid.uuid4().hex[:8]
+    parameters = [
+        LambdaParameter(f"SP_LAMBDA_ARG{i}_{lambda_id}") for i in range(num_params)
+    ]
+    body = func(*[Column(p, _emit_ast=False) for p in parameters])
+    return Column(LambdaExpression(parameters, Column._to_expr(body)), _emit_ast=False)
+
+
+def _raise_if_ast_unsupported(func_name: str, _emit_ast: bool) -> None:
+    if _emit_ast:
+        raise NotImplementedError(
+            f"{func_name}() with a lambda is not supported when AST is enabled."
+        )
+
+
+@publicapi
+def transform(
+    array: ColumnOrName,
+    func: Callable[[Column], Union[Column, int, float, str, bool, None]],
+    _emit_ast: bool = True,
+) -> Column:
+    """Applies ``func`` to every element of an ARRAY and returns an ARRAY of the results.
+
+    Args:
+        array: The ARRAY column (or column name) to transform.
+        func: A Python function (or lambda) that takes a :class:`Column` representing one
+            element of the array and returns a :class:`Column`. It is called once, when this
+            function is called, to build the SQL lambda expression. The lambda may reference
+            other columns of the DataFrame.
+
+    Example::
+        >>> df = session.create_dataframe([[[1, 2, 3], 10], [[4, 5], 20]], schema=["a", "b"])
+        >>> df.select(to_json(transform("a", lambda x: x.cast("int") + 1)).alias("r")).collect()
+        [Row(R='[2,3,4]'), Row(R='[5,6]')]
+        >>> df.select(to_json(transform("a", lambda x: x.cast("int") * col("b"))).alias("r")).collect()
+        [Row(R='[10,20,30]'), Row(R='[80,100]')]
+    """
+    _raise_if_ast_unsupported("transform", _emit_ast)
+    a = _to_col_if_str(array, "transform")
+    return _call_function(
+        "transform", a, _build_lambda(func, 1, "transform"), _emit_ast=False
+    )
+
+
+@publicapi
+def array_filter(
+    array: ColumnOrName,
+    func: Callable[[Column], Union[Column, bool]],
+    _emit_ast: bool = True,
+) -> Column:
+    """Returns an ARRAY with only the elements of ``array`` for which ``func`` returns true
+    (the SQL function ``FILTER``). It is not named ``filter`` to avoid shadowing the Python
+    built-in.
+
+    Args:
+        array: The ARRAY column (or column name) to filter.
+        func: A Python function (or lambda) that takes a :class:`Column` representing one
+            element of the array and returns a boolean :class:`Column`. It is called once,
+            when this function is called, to build the SQL lambda expression. The lambda may
+            reference other columns of the DataFrame.
+
+    Example::
+        >>> df = session.create_dataframe([[[1, 2, 3], 1], [[4, 5], 4]], schema=["a", "b"])
+        >>> df.select(to_json(array_filter("a", lambda x: x.cast("int") > col("b"))).alias("r")).collect()
+        [Row(R='[2,3]'), Row(R='[5]')]
+    """
+    _raise_if_ast_unsupported("array_filter", _emit_ast)
+    a = _to_col_if_str(array, "array_filter")
+    return _call_function(
+        "filter", a, _build_lambda(func, 1, "array_filter"), _emit_ast=False
+    )
+
+
+@publicapi
+def reduce(
+    array: ColumnOrName,
+    initial: ColumnOrLiteral,
+    merge: Callable[[Column, Column], Union[Column, int, float, str, bool, None]],
+    finish: Optional[Callable[[Column], Union[Column, int, float, str, bool]]] = None,
+    _emit_ast: bool = True,
+) -> Column:
+    """Reduces an ARRAY to a single value: starting from ``initial``, ``merge`` is applied to
+    the accumulator and each element in order. If ``finish`` is given, it is applied to the
+    final accumulator (this is done outside of the SQL lambda, as ``REDUCE`` has no finish
+    step).
+
+    Args:
+        array: The ARRAY column (or column name) to reduce.
+        initial: The initial accumulator value (a Column or a literal).
+        merge: A Python function (or lambda) taking the accumulator and an element, both as
+            :class:`Column`, and returning the new accumulator as a :class:`Column`.
+        finish: An optional function that takes the final accumulator as a :class:`Column`
+            and returns the result.
+
+    Example::
+        >>> df = session.create_dataframe([[[1, 2, 3]], [[4, 5]]], schema=["a"])
+        >>> df.select(reduce("a", 0, lambda acc, x: acc + x.cast("int")).alias("r")).collect()
+        [Row(R=6), Row(R=9)]
+        >>> df.select(reduce("a", 0, lambda acc, x: acc + x.cast("int"), lambda acc: acc * 10).alias("r")).collect()
+        [Row(R=60), Row(R=90)]
+    """
+    _raise_if_ast_unsupported("reduce", _emit_ast)
+    a = _to_col_if_str(array, "reduce")
+    init = initial if isinstance(initial, Column) else lit(initial, _emit_ast=False)
+    result = _call_function(
+        "reduce", a, init, _build_lambda(merge, 2, "reduce"), _emit_ast=False
+    )
+    if finish is not None:
+        if not callable(finish):
+            raise TypeError(
+                f"reduce() expects finish to be a callable, got {type(finish).__name__}."
+            )
+        result = finish(result)
+        if not isinstance(result, Column):
+            result = lit(result, _emit_ast=False)
+    return result
 
 
 @publicapi
@@ -7616,7 +7753,7 @@ def map_cat(
     for c in cols:
         cols_to_concat.append(_to_col_if_str(c, "map_cat"))
 
-    ans = reduce(map_cat_two_maps, cols_to_concat)
+    ans = _functools_reduce(map_cat_two_maps, cols_to_concat)
     ans._ast = ast
     return ans
 

@@ -85,6 +85,8 @@ from snowflake.snowpark._internal.analyzer.expression import (
     Star,
     SubfieldInt,
     SubfieldString,
+    LambdaExpression,
+    LambdaParameter,
     UnresolvedAttribute,
     WithinGroup,
 )
@@ -424,6 +426,15 @@ class Analyzer:
                         expr.df_alias
                     )
             return expr.name
+
+        if isinstance(expr, LambdaParameter):
+            return expr.name
+
+        if isinstance(expr, LambdaExpression):
+            body_sql = self.to_sql_try_avoid_cast(
+                expr.body, df_aliased_col_name_to_real_col_name
+            )
+            return f"{expr.parameters_sql} -> {body_sql}"
 
         if isinstance(expr, ModelExpression):
             return model_expression(

@@ -49,6 +49,7 @@ Functions
     array_construct_compact
     array_contains
     array_distinct
+    array_filter
     array_except
     array_flatten
     array_generate_range
@@ -408,6 +409,7 @@ Functions
     randn
     random
     rank
+    reduce
     regexp_count
     regexp_extract
     regexp_replace
@@ -564,6 +566,7 @@ Functions
     to_timestamp
     to_utc_timestamp
     to_varchar
+    transform
     to_variant
     to_xml
     translate
