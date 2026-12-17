@@ -133,8 +133,9 @@ def staging_schema(schema: StructType) -> StructType:
 
 def udtf_output_schema(schema: StructType) -> StructType:
     """The output schema of the UDTF of server-side reads. Like in staged reads, semi-structured
-    columns are returned as JSON strings, and timestamp columns are returned as ISO strings,
-    because UDTFs can't return time zone aware values for TIMESTAMP_LTZ.
+    columns are returned as JSON strings, and timestamp columns are returned as ISO strings with
+    their offsets. A UDTF can only return a naive datetime for TIMESTAMP_LTZ, which Snowflake reads
+    in the session time zone, so an aware value would lose its offset.
     :func:`cast_udtf_output_columns` converts them to the target types."""
     return StructType(
         [
