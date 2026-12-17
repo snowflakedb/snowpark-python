@@ -10,7 +10,7 @@ import sys
 import uuid as uuid_lib
 from collections import defaultdict, deque
 from enum import Enum
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import cached_property
 from typing import (
     TYPE_CHECKING,
@@ -593,8 +593,10 @@ class SnowflakePlan(LogicalPlan):
                     new_post_actions.append(action)
             api_calls.extend(plan.api_calls)
 
-        return SnowflakePlan(
-            pre_queries + [self.queries[-1]],
+        # Subquery actions do not change the final SQL or its owner. Its markers
+        # have already been consumed, so rebuilding intervals would lose children.
+        plan = SnowflakePlan(
+            pre_queries + [copy.copy(self.queries[-1])],
             new_schema_query,
             post_actions=new_post_actions,
             expr_to_alias=self.expr_to_alias,
@@ -603,7 +605,13 @@ class SnowflakePlan(LogicalPlan):
             api_calls=api_calls,
             df_aliased_col_name_to_real_col_name=self.df_aliased_col_name_to_real_col_name,
             referenced_ctes=self.referenced_ctes,
+            from_selectable_uuid=self.uuid,
         )
+        plan.queries[-1] = copy.copy(self.queries[-1])
+        plan.df_ast_ids = self.df_ast_ids
+        plan.df_trace_nodes = self.df_trace_nodes
+        plan._df_trace_call_id = self._df_trace_call_id
+        return plan
 
     @property
     def quoted_identifiers(self) -> List[str]:
@@ -755,10 +763,12 @@ class SnowflakePlan(LogicalPlan):
         sql errors is enabled, we expect the last query to have an SQL query that is commented with
         the uuids of its children. We use these uuids to construct the query line intervals,
         and then remove the comments to get the final SQL query. When tracing sql errors is not enabled,
-        this function will do nothing.
+        existing markers must still be removed: the setting can change after generation.
         """
-        if not context._enable_trace_sql_errors_to_dataframe:
-            # No action is needed if feature is not enabled
+        tracing = context._enable_trace_sql_errors_to_dataframe
+        if not tracing and not any(
+            "\n-- " in sql for sql in (self.queries[-1].sql, self.schema_query or "")
+        ):
             return
         from snowflake.snowpark._internal.analyzer.select_statement import (
             Selectable,
@@ -1270,7 +1280,14 @@ class SnowflakePlanBuilder:
         fractions: Dict[Any, float],
     ) -> SnowflakePlan:
         return self.build(
-            lambda x: sample_by_statement(x, col=col, fractions=fractions),
+            lambda x: sample_by_statement(
+                x,
+                col=col,
+                fractions=fractions,
+                child_uuid=child.uuid
+                if context._enable_trace_sql_errors_to_dataframe
+                else None,
+            ),
             child,
             source_plan,
             schema_query=child.schema_query,
@@ -1306,7 +1323,17 @@ class SnowflakePlanBuilder:
         source_plan: Optional[LogicalPlan],
     ) -> SnowflakePlan:
         return self.build_binary(
-            lambda x, y: set_operator_statement(x, y, op),
+            lambda x, y: set_operator_statement(
+                x,
+                y,
+                op,
+                left_uuid=left.uuid
+                if context._enable_trace_sql_errors_to_dataframe
+                else None,
+                right_uuid=right.uuid
+                if context._enable_trace_sql_errors_to_dataframe
+                else None,
+            ),
             left,
             right,
             source_plan,
@@ -1706,7 +1733,13 @@ class SnowflakePlanBuilder:
         source_plan: Optional[LogicalPlan],
     ) -> SnowflakePlan:
         return self.build(
-            lambda x: rename_statement(column_map, x),
+            lambda x: rename_statement(
+                column_map,
+                x,
+                child_uuid=child.uuid
+                if context._enable_trace_sql_errors_to_dataframe
+                else None,
+            ),
             child,
             source_plan,
         )
@@ -1745,7 +1778,15 @@ class SnowflakePlanBuilder:
 
         return self.build(
             lambda x: create_or_replace_view_statement(
-                name, x, is_temp, comment, replace, copy_grants
+                name,
+                x,
+                is_temp,
+                comment,
+                replace,
+                copy_grants,
+                child_uuid=child.uuid
+                if context._enable_trace_sql_errors_to_dataframe
+                else None,
             ),
             child,
             source_plan,
@@ -2355,6 +2396,9 @@ class SnowflakePlanBuilder:
                 storage_integration=storage_integration,
                 credentials=credentials,
                 encryption=encryption,
+                child_uuid=query.uuid
+                if context._enable_trace_sql_errors_to_dataframe
+                else None,
                 **copy_options,
             ),
             query,
@@ -2377,6 +2421,9 @@ class SnowflakePlanBuilder:
                     assignments,
                     condition,
                     x,
+                    child_uuid=source_data.uuid
+                    if context._enable_trace_sql_errors_to_dataframe
+                    else None,
                 ),
                 source_data,
                 source_plan,
@@ -2405,6 +2452,9 @@ class SnowflakePlanBuilder:
                     table_name,
                     condition,
                     x,
+                    child_uuid=source_data.uuid
+                    if context._enable_trace_sql_errors_to_dataframe
+                    else None,
                 ),
                 source_data,
                 source_plan,
@@ -2428,7 +2478,15 @@ class SnowflakePlanBuilder:
         source_plan: Optional[LogicalPlan],
     ) -> SnowflakePlan:
         return self.build(
-            lambda x: merge_statement(table_name, x, join_expr, clauses),
+            lambda x: merge_statement(
+                table_name,
+                x,
+                join_expr,
+                clauses,
+                child_uuid=source_data.uuid
+                if context._enable_trace_sql_errors_to_dataframe
+                else None,
+            ),
             source_data,
             source_plan,
         )
@@ -2561,6 +2619,10 @@ class QueryLineInterval:
     start: int
     end: int
     uuid: str
+    # Exact ranges distinguish children sharing a line without changing SQL.
+    start_offset: Optional[int] = field(default=None, repr=False, compare=False)
+    end_offset: Optional[int] = field(default=None, repr=False, compare=False)
+    child_offset: int = field(default=0, repr=False, compare=False)
 
 
 @dataclass

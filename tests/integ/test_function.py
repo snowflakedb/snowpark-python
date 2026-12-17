@@ -7,6 +7,7 @@ import datetime
 import decimal
 import json
 import math
+import os
 import re
 from itertools import chain
 
@@ -17,6 +18,7 @@ from snowflake.snowpark.exceptions import SnowparkSQLException
 from snowflake.snowpark.functions import (
     _concat_ws_ignore_nulls,
     abs,
+    ai_parse_document,
     array_agg,
     array_append,
     array_cat,
@@ -149,6 +151,8 @@ from snowflake.snowpark.functions import (
     to_decfloat,
     to_decimal,
     to_double,
+    fl_filter_pages,
+    to_file,
     to_json,
     to_object,
     to_timestamp,
@@ -166,6 +170,7 @@ from snowflake.snowpark.functions import (
     try_to_decfloat,
     try_to_decimal,
     try_to_double,
+    try_to_file,
     try_to_number,
     try_to_numeric,
     try_to_time,
@@ -3135,3 +3140,101 @@ def test_try_to_double_decfloat(session, local_testing_mode):
                 df.select(f("a", "9.99")).collect()
             with pytest.raises(NotImplementedError):
                 df.select(f("a", col("fmt"))).collect()
+
+
+_NO_LOCAL_TESTING_FILE = pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="FILE type functions are not supported in local testing",
+)
+
+
+@pytest.fixture
+def file_stage(session, resources_path):
+    stage = Utils.random_stage_name()
+    session.sql(
+        f"create or replace temp stage {stage} ENCRYPTION = (TYPE = 'SNOWFLAKE_SSE')"
+    ).collect()
+    session.file.put(
+        os.path.join(resources_path, "doc.pdf"), f"@{stage}", auto_compress=False
+    )
+    yield stage
+
+
+@_NO_LOCAL_TESTING_FILE
+@pytest.mark.parametrize("func", [to_file, try_to_file])
+def test_to_file_forms(session, file_stage, func):
+
+    uri = f"@{file_stage}/doc.pdf"
+    df = session.create_dataframe(
+        [[f"@{file_stage}", "doc.pdf", uri]], schema=["s", "p", "u"]
+    )
+    row = df.select(
+        func(uri).alias("uri"),
+        func(f"@{file_stage}", "doc.pdf").alias("two_args"),
+        func(col("s"), col("p")).alias("cols"),
+        func(col("u")).alias("col_uri"),
+    ).collect()[0]
+    for v in row:
+        assert json.loads(v)["RELATIVE_PATH"] == "doc.pdf"
+
+    # metadata object form
+    meta = json.loads(row[0])
+    meta_row = df.select(func(parse_json(lit(json.dumps(meta)))).alias("f")).collect()[
+        0
+    ]
+    assert json.loads(meta_row[0])["RELATIVE_PATH"] == "doc.pdf"
+
+
+@_NO_LOCAL_TESTING_FILE
+def test_try_to_file_null_and_invalid(session, file_stage):
+    row = (
+        session.range(1)
+        .select(
+            try_to_file(f"@{file_stage}", "missing.pdf").alias("missing"),
+            try_to_file(f"@{file_stage}/missing.pdf").alias("missing_uri"),
+            try_to_file(lit(None).cast("string")).alias("null_input"),
+            try_to_file(parse_json(lit('{"STAGE": "x"}'))).alias("bad_metadata"),
+        )
+        .collect()[0]
+    )
+    assert all(v is None for v in row)
+
+    # to_file raises for the same invalid input
+    with pytest.raises(SnowparkSQLException):
+        session.range(1).select(to_file(f"@{file_stage}", "missing.pdf")).collect()
+
+
+@_NO_LOCAL_TESTING_FILE
+@pytest.mark.parametrize(
+    "pages, expected",
+    [
+        ([{"start": 0, "end": 1}], 1),
+        ([{"start": 1, "end": 3}], 2),
+        ([{"start": -1}], 1),
+        ([{"start": -2}], 2),
+        ([{"end": 2}], 2),
+        ([{"start": 1, "end": -1}], 1),
+        ([{"end": 1}, {"start": -1}], 2),
+        ([{}], 3),
+    ],
+)
+def test_fl_filter_pages(session, file_stage, pages, expected):
+
+    f = fl_filter_pages(to_file(f"@{file_stage}/doc.pdf"), pages)
+    result = (
+        session.range(1).select(ai_parse_document(f, mode="OCR").alias("r")).collect()
+    )
+    metadata = json.loads(result[0][0])["metadata"]
+    assert metadata["processedPageCount"] == expected
+
+
+@_NO_LOCAL_TESTING_FILE
+def test_fl_filter_pages_columns(session, file_stage):
+
+    df = session.create_dataframe(
+        [[f"@{file_stage}/doc.pdf", [{"start": 0, "end": 1}]]],
+        schema=["path", "pages"],
+    )
+    f = fl_filter_pages(to_file(col("path")), col("pages"))
+    result = df.select(ai_parse_document(f, mode="OCR").alias("r")).collect()
+    assert json.loads(result[0][0])["metadata"]["processedPageCount"] == 1

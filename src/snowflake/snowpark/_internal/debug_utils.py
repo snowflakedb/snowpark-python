@@ -429,18 +429,54 @@ def _same_query(executed: str, sql: str) -> bool:
     return re.fullmatch(pattern, executed) is not None
 
 
+def _original_query_offset(executed: str, sql: str, offset: int) -> Optional[int]:
+    """Map a submitted offset back through placeholder expansion in stripped SQL.
+
+    Only unchanged text and replacement boundaries have exact source coordinates.
+    A position inside a replacement cannot be mapped character-for-character.
+    """
+    sql = sql.strip()
+    if executed == sql:
+        return offset
+    placeholders = list(_PLACEHOLDER.finditer(sql))
+    if not placeholders:
+        return None
+    pattern = r'([0-9A-Za-z_$."-]+)'.join(
+        re.escape(part) for part in _PLACEHOLDER.split(sql)
+    )
+    match = re.fullmatch(pattern, executed)
+    if match is None:
+        return None
+    adjustment = 0
+    for index, placeholder in enumerate(placeholders, 1):
+        start, end = match.span(index)
+        if offset <= start:
+            break
+        if offset < end:
+            return None
+        adjustment += placeholder.end() - placeholder.start() - (end - start)
+    return offset + adjustment
+
+
 def _resolve_error_line(
     top_plan: "SnowflakePlan",
     sql_line_number: int,
     position: int,
     executed_sql: Optional[str],
 ) -> Optional[
-    Tuple["SnowflakePlan", Optional[int], bool, Optional[List[TraceNode]], bool]
+    Tuple[
+        "SnowflakePlan",
+        Optional[int],
+        int,
+        bool,
+        Optional[List[TraceNode]],
+        bool,
+    ]
 ]:
     """Returns the plan whose line intervals describe the line of the executed sql that has the
-    error, the line number relative to its sql, whether it was resolved against schema SQL,
-    and its effective trace nodes, or None if the line cannot be mapped reliably. The line
-    number is None when the returned plan is the one responsible for the line. The final
+    error, the line number and position relative to its sql, whether it was resolved
+    against schema SQL, and its effective trace nodes, or None if the line cannot be
+    mapped reliably. The line number is None when the returned plan is the one responsible for the line. The final
     boolean requires cached-only traversal of the matched execution segment, independent
     of later replacements of the shared execution cache.
 
@@ -451,12 +487,40 @@ def _resolve_error_line(
     the last one (e.g. the statement of ``session.sql(<non-select>)``) is mapped through its own
     line intervals, and an error of a query whose parts are unknown is not mapped.
     """
+    coordinate_sql = (
+        executed_sql if executed_sql is not None else top_plan.queries[-1].sql
+    )
+    lines = coordinate_sql.strip().split("\n")
+    if not 0 <= sql_line_number < len(lines) or not 0 <= position <= len(
+        lines[sql_line_number]
+    ):
+        return None
     if executed_sql is None:
-        return top_plan, sql_line_number, False, top_plan.df_trace_nodes, False
+        return (
+            top_plan,
+            sql_line_number,
+            position,
+            False,
+            top_plan.df_trace_nodes,
+            False,
+        )
     # The sql is stripped before it is sent.
     executed = executed_sql.strip()
-    if _same_query(executed, top_plan.queries[-1].sql):
-        return top_plan, sql_line_number, False, top_plan.df_trace_nodes, False
+    executed_offset = sum(len(line) + 1 for line in lines[:sql_line_number]) + position
+    original_sql = top_plan.queries[-1].sql.strip()
+    original_offset = _original_query_offset(executed, original_sql, executed_offset)
+    if original_offset is not None:
+        return (
+            top_plan,
+            original_sql.count("\n", 0, original_offset),
+            original_offset - original_sql.rfind("\n", 0, original_offset) - 1,
+            False,
+            top_plan.df_trace_nodes,
+            False,
+        )
+    if _same_query(executed, original_sql):
+        # The error is inside substituted text, not an original SQL character.
+        return None
     if top_plan.schema_query is not None and _same_query(
         executed, top_plan.schema_query
     ):
@@ -480,7 +544,7 @@ def _resolve_error_line(
             if interval is None:
                 return None
             if interval.uuid == plan.uuid:
-                return plan, None, True, plan.df_trace_nodes, False
+                return plan, None, position, True, plan.df_trace_nodes, False
             child = next(
                 (
                     child
@@ -527,20 +591,31 @@ def _resolve_error_line(
         owner = get_plan_from_pre_query_line_number(
             top_plan, compiled_query, sql_line_number
         )
-        return None if owner is None else (owner[0], None, False, owner[1], False)
+        return (
+            None
+            if owner is None
+            else (owner[0], None, position, False, owner[1], False)
+        )
 
-    # The lines of the compiled sql: filling in query ids does not change the line breaks.
-    lines = compiled_sql.strip().split("\n")
-    if sql_line_number >= len(lines):
+    original_offset = _original_query_offset(executed, compiled_sql, executed_offset)
+    if original_offset is None:
         return None
     leading = len(compiled_sql) - len(compiled_sql.lstrip())
-    offset = leading + sum(len(line) + 1 for line in lines[:sql_line_number]) + position
+    offset = leading + original_offset
     for segment in segments:
         if segment.start <= offset < segment.end:
             local_line = compiled_sql.count("\n", segment.start, offset)
+            line_start = compiled_sql.rfind("\n", segment.start, offset) + 1
+            local_position = offset - max(segment.start, line_start)
+            segment_sql = compiled_sql[segment.start : segment.end]
+            leading_text = segment_sql[: len(segment_sql) - len(segment_sql.lstrip())]
+            local_line -= leading_text.count("\n")
+            if local_line == 0:
+                local_position -= len(leading_text.rsplit("\n", 1)[-1])
             return (
                 segment.plan,
                 local_line,
+                local_position,
                 False,
                 segment.plan.df_trace_nodes,
                 segment.cached_only,
@@ -885,13 +960,17 @@ def _cached_sql(plan: Union["SnowflakePlan", "Selectable"]) -> Optional[str]:
 
 
 def _get_cached_plan_from_line_number(
-    plan: Union["SnowflakePlan", "Selectable"], line_number: int
+    plan: Union["SnowflakePlan", "Selectable"],
+    line_number: int,
+    position: Optional[int] = None,
 ) -> Optional[Tuple["SnowflakePlan", Optional[List[TraceNode]]]]:
     """Return the cached owner and effective trace nodes without mutating either.
 
     An LQB SetStatement can have cached SQL but no SnowflakePlan. Its operands
     already have cached SQL; validate their exact placement before descending.
     Missing or inconsistent metadata means no attribution, not a parent guess.
+    Like get_plan_from_line_numbers, intervals with offsets are matched by the
+    column, since an inline child shares its line with the parent's SQL.
     """
     from snowflake.snowpark._internal.analyzer.binary_plan_node import SetOperation
     from snowflake.snowpark._internal.analyzer.select_statement import (
@@ -946,15 +1025,36 @@ def _get_cached_plan_from_line_number(
                 continue
             else:
                 return None
+        sql = plan.queries[-1].sql
+        intervals = plan.queries[-1].query_line_intervals
+        offset = None
+        if (
+            position is not None
+            and intervals
+            and all(interval.start_offset is not None for interval in intervals)
+        ):
+            lines = sql.split("\n")
+            if not 0 <= line_number < len(lines) or not 0 <= position <= len(
+                lines[line_number]
+            ):
+                return None
+            offset = sum(len(line) + 1 for line in lines[:line_number]) + position
         interval = next(
             (
                 interval
-                for interval in plan.queries[-1].query_line_intervals
-                if interval.start <= line_number <= interval.end
+                for interval in intervals
+                if (
+                    interval.start <= line_number <= interval.end
+                    if offset is None
+                    else interval.start_offset is not None
+                    and interval.end_offset is not None
+                    and interval.start_offset <= offset < interval.end_offset
+                )
             ),
             None,
         )
-        if interval is None:
+        # EOF is owned by the query, rather than a child ending there.
+        if interval is None and offset != len(sql):
             return None
         source = plan.source_plan
         if isinstance(source, SetOperation):
@@ -991,8 +1091,10 @@ def _get_cached_plan_from_line_number(
                 # LIMIT may share the child's last line. Without column offsets
                 # neither owner is proven, even when the prefix matches.
                 return None
-        if interval.uuid == plan.uuid or (
-            isinstance(source, Selectable) and interval.uuid == source.uuid
+        if (
+            interval is None
+            or interval.uuid == plan.uuid
+            or (isinstance(source, Selectable) and interval.uuid == source.uuid)
         ):
             return plan, trace_nodes
         child = next(
@@ -1006,12 +1108,31 @@ def _get_cached_plan_from_line_number(
         if child is None:
             return None
         child_sql = _cached_sql(child)
-        # The child's intervals are valid only when its cached layout is verbatim.
-        if child_sql is None or plan.queries[-1].sql.split("\n")[
-            interval.start : interval.end + 1
-        ] != child_sql.split("\n"):
+        if child_sql is None:
             return None
-        plan, line_number = child, line_number - interval.start
+        start, end = interval.start_offset, interval.end_offset
+        if offset is None or start is None or end is None:
+            # The child's intervals are valid only when its cached layout is verbatim.
+            if sql.split("\n")[interval.start : interval.end + 1] != child_sql.split(
+                "\n"
+            ):
+                return None
+            plan, line_number = child, line_number - interval.start
+            continue
+        # An inline piece is valid only when it is verbatim at its child offset;
+        # it may end with the separator whitespace after the child's SQL.
+        piece = sql[start:end]
+        verbatim = child_sql[interval.child_offset : interval.child_offset + len(piece)]
+        child_offset = offset - start + interval.child_offset
+        if (
+            not piece.startswith(verbatim)
+            or piece[len(verbatim) :].strip()
+            or child_offset >= len(child_sql)
+        ):
+            return None
+        plan = child
+        line_number = child_sql.count("\n", 0, child_offset)
+        position = child_offset - child_sql.rfind("\n", 0, child_offset) - 1
 
 
 def get_python_source_from_sql_error(
@@ -1051,7 +1172,14 @@ def get_python_source_from_sql_error(
         return ""
     # Keep the routing decision with the resolved owner: another thread can
     # replace the schema cache before this diagnostic is formatted.
-    plan_root, line_number, schema_error, trace_nodes, cached_only = resolved
+    (
+        plan_root,
+        line_number,
+        local_position,
+        schema_error,
+        trace_nodes,
+        cached_only,
+    ) = resolved
     own_only = executed_sql is not None and (
         schema_error
         or plan_root is not top_plan
@@ -1059,18 +1187,36 @@ def get_python_source_from_sql_error(
     )
 
     from snowflake.snowpark._internal.utils import (
-        get_plan_from_line_numbers,
+        _get_plan_from_sql_coordinates,
     )
 
+    owner_line: Optional[int] = None
+    owner_position: Optional[int] = None
     if line_number is None:
         plan = plan_root
-    elif cached_only:
-        cached = _get_cached_plan_from_line_number(plan_root, line_number)
-        if cached is None:
-            return ""
-        plan, trace_nodes = cached
     else:
-        plan, trace_nodes = get_plan_from_line_numbers(plan_root, line_number)
+        # Submission strips outer whitespace; interval offsets refer to the
+        # original SQL, including its leading spaces and newlines.
+        root_sql = plan_root.queries[-1].sql
+        leading_text = root_sql[: len(root_sql) - len(root_sql.lstrip())]
+        root_line = line_number + leading_text.count("\n")
+        root_position = local_position
+        if line_number == 0:
+            root_position += len(leading_text.rsplit("\n", 1)[-1])
+        if cached_only:
+            cached = _get_cached_plan_from_line_number(
+                plan_root, root_line, root_position
+            )
+            if cached is None:
+                return ""
+            plan, trace_nodes = cached
+        else:
+            (
+                plan,
+                trace_nodes,
+                owner_line,
+                owner_position,
+            ) = _get_plan_from_sql_coordinates(plan_root, root_line, root_position)
     if plan is None:
         return ""
     if schema_error:
@@ -1086,19 +1232,33 @@ def get_python_source_from_sql_error(
     # An error in a SELECT statement that flattens several operations is mapped to the one
     # that wrote the part of the statement with the error, found from the executed line.
     if (own_only or schema_error) and executed_sql is not None:
-        # Schema intervals require conservative fallback, but independently verified
-        # projection provenance can still identify one operation.
-        owner_sql = plan.schema_query if schema_error else plan.queries[-1].sql
-        executed_lines = executed_sql.strip().split("\n")
-        if sql_line_number < len(executed_lines):
-            clause_node = _get_clause_trace_node(
-                plan,
+        clause = None
+        if owner_line is not None and owner_position is not None:
+            # Interval offsets locate the error in the owner's own SQL.
+            owner_sql = plan.queries[-1].sql
+            leading_text = owner_sql[: len(owner_sql) - len(owner_sql.lstrip())]
+            owner_line -= leading_text.count("\n")
+            if owner_line == 0:
+                owner_position -= len(leading_text.rsplit("\n", 1)[-1])
+            owner_lines = owner_sql.strip().split("\n")
+            if 0 <= owner_line < len(owner_lines):
+                clause = owner_position, owner_lines[owner_line], owner_line
+        else:
+            # Schema intervals require conservative fallback, but independently verified
+            # projection provenance can still identify one operation.
+            owner_sql = plan.schema_query if schema_error else plan.queries[-1].sql
+            clause = (
                 int(match.group(2)),
-                executed_lines[sql_line_number],
+                executed_sql.strip().split("\n")[sql_line_number],
                 sql_line_number
                 if owner_sql is not None
                 and _same_query(executed_sql.strip(), owner_sql)
                 else None,
+            )
+        if clause is not None:
+            clause_node = _get_clause_trace_node(
+                plan,
+                *clause,
                 schema_query=schema_error,
             )
             if clause_node is not None:
@@ -1281,9 +1441,10 @@ def get_missing_object_context(top_plan: "SnowflakePlan", error_msg: str) -> str
 
     """
     sql_compilation_error_regex = re.compile(
-        r""".*SQL compilation error:\s*Object '([^']+)' does not exist or not authorized.*""",
+        r"""SQL compilation error:\s*Object '(.+)' does not exist or not authorized(?:\.|$)""",
+        re.DOTALL,
     )
-    match = sql_compilation_error_regex.match(error_msg)
+    match = sql_compilation_error_regex.search(error_msg)
     if not match:
         return ""
 

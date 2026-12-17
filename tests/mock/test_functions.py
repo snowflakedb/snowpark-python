@@ -38,6 +38,7 @@ from snowflake.snowpark.functions import (
     sum,
     to_char,
     to_date,
+    to_decimal,
 )
 from snowflake.snowpark.mock._functions import MockedFunctionRegistry, patch
 from snowflake.snowpark.mock._snowflake_data_type import ColumnEmulator, ColumnType
@@ -982,3 +983,10 @@ def test_save_as_table_column_order_name_array_type(session):
     assert len(result) == 1
     assert result[0]["ID"] == 1
     assert result[0]["TAGS"] is None
+
+
+@pytest.mark.parametrize("value", ["inf", "NaN"])
+def test_to_decimal_rejects_non_finite_string(session, value):
+    df = session.create_dataframe([[value]], schema=["s"])
+    with pytest.raises(SnowparkLocalTestingException, match="infinity and NaN"):
+        df.select(to_decimal("s", 10, 0)).collect()

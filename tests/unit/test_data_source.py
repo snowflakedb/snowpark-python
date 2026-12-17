@@ -21,7 +21,14 @@ from snowflake.snowpark.context import (
     _PYPI_SHARED_REPOSITORY,
 )
 from snowflake.snowpark.exceptions import SnowparkClientException
-from snowflake.snowpark.types import StructType, StructField, StringType, IntegerType
+from snowflake.snowpark.types import (
+    DecimalType,
+    DoubleType,
+    IntegerType,
+    StringType,
+    StructField,
+    StructType,
+)
 
 
 @pytest.mark.parametrize(
@@ -274,7 +281,9 @@ def _render_jdbc_infer_schema_sql(table_or_query, is_query=True):
 def _strip_infer_schema_wrapper(infer_sql):
     """Recover the user table/query from JDBC.infer_schema_sql() output."""
     match = re.fullmatch(
-        r"SELECT (?:(\w+)\.)?\* FROM (?:\((.*)\) \1|(.*)) WHERE 1 = 0", infer_sql, re.S
+        r"SELECT (?:(\w+)\.)?\* FROM (?:\((.*)\n\) \1|(.*)) WHERE 1 = 0",
+        infer_sql,
+        re.S,
     )
     assert match, infer_sql
     return match.group(2) if match.group(2) is not None else match.group(3)
@@ -323,12 +332,14 @@ def test_jdbc_infer_schema_sql_escapes_query(query):
 def test_jdbc_infer_schema_sql_unchanged_without_special_chars(
     table_or_query, is_query
 ):
-    """Queries without quotes, backslashes or newlines generate the same SQL as before."""
+    """Queries without quotes or backslashes are not double-escaped."""
     _, literal = _render_jdbc_infer_schema_sql(table_or_query, is_query)
-    # Same format as before the fix: the inference SQL wrapped in plain quotes.
     assert literal.startswith("'SELECT ") and literal.endswith(" WHERE 1 = 0'")
-    assert "\\" not in literal and "''" not in literal
-    assert _strip_infer_schema_wrapper(literal[1:-1]) == table_or_query
+    assert "''" not in literal
+    # Only the newline before the closing parenthesis of a query is escaped.
+    assert literal.count("\\") == (1 if is_query else 0)
+    decoded = _decode_sql_string_literal(literal)
+    assert _strip_infer_schema_wrapper(decoded) == table_or_query
 
 
 @pytest.mark.parametrize(
@@ -1161,6 +1172,7 @@ def test_jdbc_correction_ssl_flag_is_postgres_only(base):
 
 
 def test_local_ingestion_raises_when_upload_fails_while_fetch_threads_wait():
+    import io
     import queue
     import threading
     import time
@@ -1171,25 +1183,36 @@ def test_local_ingestion_raises_when_upload_fails_while_fetch_threads_wait():
     from snowflake.snowpark._internal.data_source import utils
     from snowflake.snowpark.exceptions import SnowparkDataframeReaderException
 
+    read_calls = []
+
     class Reader:
         def read(self, partition):
+            read_calls.append(partition)
             # More chunks than the parquet queue holds, so the fetch threads block on it.
             for _ in range(50):
                 yield [(1,)]
 
-        def data_source_data_to_pandas_df(self, data):
-            return pd.DataFrame(data, columns=["A"])
+        def data_to_parquet_bytesio(self, data):
+            return io.BytesIO(pd.DataFrame(data, columns=["A"]).to_parquet())
 
     def failing_upload(**kwargs):
         time.sleep(1)
         raise RuntimeError("upload failed")
 
     created_queues = []
+    full_events = []
 
     class RecordingQueue(queue.Queue):
         def __init__(self, *args, **kwargs) -> None:
             super().__init__(*args, **kwargs)
             created_queues.append(self)
+
+        def put(self, item, block=True, timeout=None):
+            try:
+                super().put(item, block, timeout)
+            except queue.Full:
+                full_events.append(item)
+                raise
 
     recording_queue_module = types.SimpleNamespace(
         Queue=RecordingQueue, Empty=queue.Empty, Full=queue.Full
@@ -1202,7 +1225,7 @@ def test_local_ingestion_raises_when_upload_fails_while_fetch_threads_wait():
     def ingest():
         try:
             utils.local_ingestion(
-                Mock(), partitioner, ["q0", "q1"], 2, "stage", "table", {}, {}
+                Mock(), partitioner.reader, ["q0", "q1"], 2, "stage", "table", {}, {}
             )
         except SnowparkDataframeReaderException as e:
             errors.append(e)
@@ -1225,6 +1248,43 @@ def test_local_ingestion_raises_when_upload_fails_while_fetch_threads_wait():
 
     assert not hung, "local_ingestion did not return after the upload failed"
     assert len(errors) == 1 and "upload failed" in str(errors[0])
+    # the fetch threads really ran and blocked on the full queue until the upload failure stopped them
+    assert len(read_calls) == 2
+    assert full_events
+
+
+@pytest.mark.parametrize(
+    "java_type, precision, scale, expected",
+    [
+        ("java.math.BigDecimal", 0, -127, DecimalType(38, 18)),  # Oracle NUMBER
+        ("java.math.BigDecimal", 126, -127, DoubleType()),  # Oracle FLOAT
+        ("java.math.BigDecimal", 0, 0, DecimalType(38, 18)),  # Postgres numeric
+        ("java.math.BigDecimal", 10, 2, DecimalType(10, 2)),
+        ("java.math.BigDecimal", 50, 10, DecimalType(38, 10)),  # keeps the scale
+        ("java.math.BigDecimal", 5, -2, DecimalType(38, 0)),  # NUMBER(5, -2)
+        ("java.math.BigDecimal", 2, 5, DecimalType(38, 5)),  # NUMBER(2, 5)
+        ("java.math.BigDecimal", None, None, DecimalType(38, 0)),
+        ("java.math.BigDecimal", None, 4, DecimalType(38, 4)),
+        ("java.math.BigDecimal", 50, 40, DecimalType(38, 0)),  # scale above 38
+        # integer types never gain a fraction, even without a reported precision
+        ("java.lang.Long", 0, 0, DecimalType(38, 0)),
+        ("java.math.BigInteger", 0, -127, DecimalType(38, 0)),
+        ("java.lang.Integer", 10, 0, DecimalType(10, 0)),
+    ],
+)
+def test_jdbc_numeric_type_mapping(java_type, precision, scale, expected):
+    """SNOW-4537763: unconstrained numerics used to be truncated to DECIMAL(38, 0)."""
+    client = JDBC(
+        session=Mock(),
+        url="jdbc:oracle:thin:@host:1521/db",
+        table_or_query="T",
+        external_access_integration="EAI",
+        imports=[],
+        is_query=False,
+        secret="cred",
+    )
+    client.raw_schema = [("N", "NUMERIC", java_type, precision, scale, True)]
+    assert client.to_snow_type().fields[0].datatype == expected
 
 
 @pytest.mark.parametrize(
@@ -1607,3 +1667,93 @@ def test_jdbc_reader_preserves_packages(packages):
             )
     assert client.call_args.kwargs["packages"] == original
     assert configs["packages"] == original
+
+
+@pytest.mark.parametrize(
+    "query",
+    ["SELECT 1 AS s", "SELECT 1 AS s;", "  SELECT 1 AS s ; \n", "SELECT 1 AS s;;"],
+)
+def test_jdbc_query_trailing_semicolon_is_stripped(query):
+    """SNOW-4537775: a trailing ';' is a syntax error inside the wrapping subquery."""
+    client = JDBC(
+        session=Mock(),
+        url="jdbc:postgresql://host/db",
+        table_or_query=query,
+        external_access_integration="EAI",
+        imports=[],
+        is_query=True,
+        secret="cred",
+    )
+    assert client.table_or_query == "SELECT 1 AS s"
+    client.raw_schema = []
+    assert re.match(
+        r"SELECT (\w+)\.\* FROM \(SELECT 1 AS s\n\) \1$", client.generate_select_sql()
+    )
+
+
+@pytest.mark.parametrize(
+    "query, expected",
+    [
+        ("SELECT 1; -- note", "SELECT 1 -- note"),
+        ("SELECT 1; /* note */", "SELECT 1 /* note */"),
+        (
+            "SELECT 1; /* outer /* inner */ outer */ -- end",
+            "SELECT 1 /* outer /* inner */ outer */ -- end",
+        ),
+        ("SELECT 1; \n ; -- end", "SELECT 1 \n  -- end"),
+        (
+            "SELECT '; -- not a comment' AS s; -- end",
+            "SELECT '; -- not a comment' AS s -- end",
+        ),
+        ('SELECT 1 AS "x; -- y"; -- end', 'SELECT 1 AS "x; -- y" -- end'),
+        ("SELECT 1 AS `x; -- y`; -- end", "SELECT 1 AS `x; -- y` -- end"),
+        ("SELECT 1 AS [x; -- y]; -- end", "SELECT 1 AS [x; -- y] -- end"),
+        ("SELECT $tag$; -- value$tag$; -- end", "SELECT $tag$; -- value$tag$ -- end"),
+        (
+            "SELECT q'[it's; -- text]' FROM DUAL; -- end",
+            "SELECT q'[it's; -- text]' FROM DUAL -- end",
+        ),
+        ("SELECT 1; SELECT 2; -- end", "SELECT 1; SELECT 2 -- end"),
+        ("SELECT '/* not comment; */'", "SELECT '/* not comment; */'"),
+    ],
+)
+def test_jdbc_semicolon_before_comments(query, expected):
+    client = JDBC(
+        session=Mock(),
+        url="jdbc:postgresql://host/db",
+        table_or_query=query,
+        external_access_integration="EAI",
+        imports=[],
+        is_query=True,
+        secret="cred",
+    )
+    assert client.table_or_query == expected
+
+
+def test_jdbc_query_trailing_comment_does_not_hide_closing_paren():
+    client = JDBC(
+        session=Mock(),
+        url="jdbc:postgresql://host/db",
+        table_or_query="SELECT 1 AS s -- note",
+        external_access_integration="EAI",
+        imports=[],
+        is_query=True,
+        secret="cred",
+    )
+    client.raw_schema = []
+    for sql in (client.generate_select_sql(), client.infer_schema_sql()):
+        assert "-- note\n) " in sql
+
+
+@pytest.mark.parametrize("query", [";", " ; ;\n"])
+def test_jdbc_query_only_semicolons_raises(query):
+    with pytest.raises(ValueError, match="query must not be empty"):
+        JDBC(
+            session=Mock(),
+            url="jdbc:postgresql://host/db",
+            table_or_query=query,
+            external_access_integration="EAI",
+            imports=[],
+            is_query=True,
+            secret="cred",
+        )

@@ -185,7 +185,6 @@ def test_ttl_cache():
 
 
 def test_remove_comments():
-
     # Test with one uuid
     sql_query = """SELECT * FROM table1
 -- uuid-1
@@ -198,6 +197,10 @@ ORDER BY column2"""
 WHERE column1 = 'value'
 ORDER BY column2"""
 
+    # The fixture's standalone markers predate the exact-envelope contract.
+    # Supply the newlines that belong to SQL separately from format_uuid.
+    for child_id in uuids:
+        sql_query = sql_query.replace(f"\n-- {child_id}\n", f"\n\n-- {child_id}\n")
     result = remove_comments(sql_query, uuids)
     assert result == expected
 
@@ -272,6 +275,10 @@ WHERE column1 = 'value'
 )
 )"""
 
+    # The fixture's standalone markers predate the exact-envelope contract.
+    # Supply the newlines that belong to SQL separately from format_uuid.
+    for child_id in uuids:
+        sql_query = sql_query.replace(f"\n-- {child_id}\n", f"\n\n-- {child_id}\n")
     result = remove_comments(sql_query, uuids)
     assert result == expected
 
@@ -291,6 +298,10 @@ ORDER BY col1
     child_uuids = ["child-uuid-1", "child-uuid-2"]
     parent_uuid = "parent-uuid"
 
+    for child_id in child_uuids:
+        sql_query = sql_query.replace(f"\n-- {child_id}\n", f"\n\n-- {child_id}\n")
+        if sql_query.endswith(f"\n-- {child_id}"):
+            sql_query += "\n"
     result = get_line_numbers(sql_query, child_uuids, parent_uuid)
 
     expected = [
@@ -312,6 +323,10 @@ WHERE col1 > 0"""
     child_uuids = []
     parent_uuid = "parent-uuid"
 
+    for child_id in child_uuids:
+        sql_query = sql_query.replace(f"\n-- {child_id}\n", f"\n\n-- {child_id}\n")
+        if sql_query.endswith(f"\n-- {child_id}"):
+            sql_query += "\n"
     result = get_line_numbers(sql_query, child_uuids, parent_uuid)
 
     expected = [QueryLineInterval(0, 2, "parent-uuid")]
@@ -345,6 +360,10 @@ WHERE col1 > 0"""
     child_uuids = ["uuid-1", "uuid-2"]
     parent_uuid = "parent-uuid"
 
+    for child_id in child_uuids:
+        sql_query = sql_query.replace(f"\n-- {child_id}\n", f"\n\n-- {child_id}\n")
+        if sql_query.endswith(f"\n-- {child_id}"):
+            sql_query += "\n"
     result = get_line_numbers(sql_query, child_uuids, parent_uuid)
 
     expected = [
@@ -400,15 +419,12 @@ def test_remove_comments_single_line_sql():
     commented_sql = (
         f"SELECT * FROM ({format_uuid('uuid-1')}{child_sql}{format_uuid('uuid-1')})"
     )
-    # A new line is kept where a comment separates two parts of a line
-    assert (
-        remove_comments(commented_sql, ["uuid-1"]) == f"SELECT * FROM (\n{child_sql}\n)"
-    )
+    assert remove_comments(commented_sql, ["uuid-1"]) == f"SELECT * FROM ({child_sql})"
     result = get_line_numbers(commented_sql, ["uuid-1"], "parent-uuid")
     expected = [
         QueryLineInterval(0, 0, "parent-uuid"),
-        QueryLineInterval(1, 3, "uuid-1"),
-        QueryLineInterval(4, 4, "parent-uuid"),
+        QueryLineInterval(0, 2, "uuid-1"),
+        QueryLineInterval(2, 2, "parent-uuid"),
     ]
     assert [repr(a) for a in result] == [repr(e) for e in expected]
 
@@ -433,7 +449,9 @@ def test_uuid_comments_at_query_boundaries(prefix, suffix, child_sql):
     expected.append(QueryLineInterval(start, end, "uuid-1"))
     last_line = (prefix + child_sql + suffix).count("\n")
     if end < last_line:
-        expected.append(QueryLineInterval(end + 1, last_line, "parent"))
+        expected.append(
+            QueryLineInterval(start + child_sql.count("\n"), last_line, "parent")
+        )
     result = get_line_numbers(commented_sql, ["uuid-1"], "parent")
     assert [repr(interval) for interval in result] == [repr(i) for i in expected]
 
@@ -449,15 +467,18 @@ def test_adjacent_uuid_comments_preserve_empty_piece_state(separator):
     assert _split_uuid_comments(commented_sql, ["uuid-1", "uuid-2"]) == [
         ("", "uuid-1"),
         ("SELECT 1" + separator, "uuid-1"),
-        ("" if separator else "\n", "uuid-2"),
+        ("", "uuid-2"),
         ("SELECT 2", "uuid-2"),
         ("", None),
     ]
-    assert remove_comments(commented_sql, ["uuid-1", "uuid-2"]) == "SELECT 1\nSELECT 2"
+    assert (
+        remove_comments(commented_sql, ["uuid-1", "uuid-2"])
+        == "SELECT 1" + separator + "SELECT 2"
+    )
     result = get_line_numbers(commented_sql, ["uuid-1", "uuid-2"], "parent")
     assert [repr(interval) for interval in result] == [
         repr(QueryLineInterval(0, 0, "uuid-1")),
-        repr(QueryLineInterval(1, 1, "uuid-2")),
+        repr(QueryLineInterval(int(bool(separator)), int(bool(separator)), "uuid-2")),
     ]
 
 
@@ -486,11 +507,11 @@ def test_uuid_comments_preserve_unknown_comments_and_user_text(user_sql):
 @pytest.mark.parametrize(
     "commented_sql,expected",
     [
-        ("-- unknown\n-- uuid-1\nSELECT 1", "-- unknown\nSELECT 1"),
-        ("SELECT 1\n-- uuid-1\n-- unknown", "SELECT 1\n-- unknown"),
+        ("-- unknown\n-- uuid-1\nSELECT 1", "-- unknownSELECT 1"),
+        ("SELECT 1\n-- uuid-1\n-- unknown", "SELECT 1-- unknown"),
         ("-- unknown\n\n-- uuid-1\nSELECT 1", "-- unknown\nSELECT 1"),
         ("SELECT 1\n-- uuid-1\n\n-- unknown", "SELECT 1\n-- unknown"),
-        ("-- uuid-1\nSELECT 1\n-- uuid-1", "SELECT 1"),
+        ("-- uuid-1\nSELECT 1\n-- uuid-1", "-- uuid-1\nSELECT 1\n-- uuid-1"),
         ("\n-- uuid-1\n\n-- uuid-1\n", ""),
     ],
 )

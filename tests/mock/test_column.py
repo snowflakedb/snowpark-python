@@ -10,14 +10,18 @@ import pytest
 from snowflake.snowpark.functions import (
     array_agg,
     col,
+    lit,
     when,
 )
 from snowflake.snowpark.mock._snowflake_data_type import ColumnEmulator, ColumnType
+from snowflake.snowpark.mock.exceptions import SnowparkLocalTestingException
 from snowflake.snowpark.row import Row
 from snowflake.snowpark.types import (
+    ByteType,
     DecimalType,
     DoubleType,
     LongType,
+    ShortType,
     StructField,
     StructType,
 )
@@ -209,3 +213,36 @@ def test_column_emulator_rmod_computes_other_mod_self(
     left = ColumnEmulator(dividend, sf_type=ColumnType(datatype, False))
     right = ColumnEmulator(divisor, sf_type=ColumnType(datatype, False))
     assert list(right.__rmod__(left)) == expected
+
+
+def test_decimal_division_out_of_range(session):
+    df = session.create_dataframe(
+        [[Decimal("123456789012345678901234567890123456.78")]],
+        schema=StructType([StructField("a", DecimalType(38, 2))]),
+    )
+    with pytest.raises(SnowparkLocalTestingException, match="out of range"):
+        df.select(col("a") / 2).collect()
+
+
+@pytest.mark.parametrize("nullable", [False, True])
+@pytest.mark.parametrize("datatype", [ByteType, ShortType])
+def test_small_integral_types_do_not_overflow_in_expressions(
+    session, datatype, nullable
+):
+    df = session.create_dataframe(
+        [[1000, 300], [32767, 2], [-32768, 2]],
+        schema=StructType(
+            [
+                StructField("a", datatype(), nullable),
+                StructField("b", datatype(), nullable),
+            ]
+        ),
+    )
+    assert df.select(
+        col("a") + lit(1), col("a") * col("b"), col("a") > col("b")
+    ).collect() == [
+        Row(1001, 300000, True),
+        Row(32768, 65534, True),
+        Row(-32767, -65536, False),
+    ]
+    assert df.filter(col("a") == 1000).count() == 1
