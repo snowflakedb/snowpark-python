@@ -82,3 +82,115 @@ def test_mock_server_connection_stand_in():
     conn = Real.__new__(Real)
     assert isinstance(conn, MockServerConnection)
     assert not isinstance(object(), MockServerConnection)
+
+
+def _connector_imports_pandas() -> bool:
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys, snowflake.connector; sys.exit('pandas' in sys.modules)",
+        ],
+        capture_output=True,
+        timeout=300,
+    )
+    return result.returncode != 0
+
+
+# Every released snowflake-connector-python imports pandas in snowflake.connector.options, so
+# this skips in CI today. Remove the skip once CI installs a connector release that includes
+# snowflake-eng/snowflake-connector-python#86 (SNOW-4580987).
+requires_lazy_connector = pytest.mark.skipif(
+    _connector_imports_pandas(),
+    reason="The installed snowflake-connector-python imports pandas itself",
+)
+
+
+@requires_lazy_connector
+def test_import_snowpark_does_not_import_pandas():
+    _run_in_fresh_interpreter(
+        """
+        import sys
+
+        import snowflake.snowpark
+        import snowflake.snowpark.session
+        import snowflake.snowpark.types
+        import snowflake.snowpark.functions
+        from snowflake.snowpark.functions import lit
+
+        lit(1)
+        assert "pandas" not in sys.modules, "importing snowflake.snowpark imported pandas"
+        """
+    )
+
+
+def test_pandas_types_and_literals_still_work():
+    _run_in_fresh_interpreter(
+        """
+        import numpy as np
+        import pandas as pd
+
+        from snowflake.snowpark import types as T
+        from snowflake.snowpark._internal import type_utils as tu
+        from snowflake.snowpark.types import PandasDataFrame, PandasSeries
+
+        assert issubclass(PandasSeries, pd.Series)
+        assert issubclass(PandasDataFrame, pd.DataFrame)
+        assert tu.python_type_to_snow_type(PandasSeries[int])[0] == T.PandasSeriesType(T.LongType())
+        assert tu.python_type_to_snow_type(pd.Series)[0] == T.PandasSeriesType(None)
+        # The numpy and pandas entries are added on the first lookup miss; they must match
+        # the eagerly built mapping of earlier releases.
+        assert tu.infer_type(np.float64(1.5)) == T.DecimalType(38, 18)
+        assert tu.infer_type(pd.NaT) == T.TimestampType()
+        assert tu.python_type_to_snow_type(np.float64)[0] == T.DecimalType(38, 0)
+        assert tu.python_type_to_snow_type(type(pd.NaT))[0] == T.TimestampType()
+        assert tu.PYTHON_TO_SNOW_TYPE_MAPPINGS[np.float64] is T.DecimalType
+        assert tu.PYTHON_TO_SNOW_TYPE_MAPPINGS[type(pd.NaT)] is T.TimestampType
+        assert isinstance(pd.NaT, tu.VALID_PYTHON_TYPES_FOR_LITERAL_VALUE)
+        """
+    )
+
+
+def test_star_import_includes_pandas_types():
+    _run_in_fresh_interpreter(
+        """
+        import pandas as pd
+
+        import snowflake.snowpark.types as T
+        from snowflake.snowpark.types import *
+
+        assert issubclass(PandasSeries, pd.Series)
+        assert issubclass(PandasDataFrame, pd.DataFrame)
+        PandasSeries[int]
+        assert StructType is T.StructType
+        assert "PandasSeries" in dir(T)
+        assert "PandasDataFrame" in dir(T)
+        """
+    )
+
+
+def test_pandas_types_defined_once_across_threads():
+    _run_in_fresh_interpreter(
+        """
+        import threading
+
+        import snowflake.snowpark.types as T
+
+        results = []
+        barrier = threading.Barrier(8)
+
+        def worker():
+            barrier.wait()
+            results.append((T.PandasSeries, T.PandasDataFrame))
+
+        threads = [threading.Thread(target=worker) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        assert len(results) == 8
+        assert len({id(series) for series, _ in results}) == 1
+        assert len({id(frame) for _, frame in results}) == 1
+        """
+    )
