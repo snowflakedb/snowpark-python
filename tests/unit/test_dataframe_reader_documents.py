@@ -132,6 +132,20 @@ def test_documents_takes_the_heic_switch_from_the_session(switch):
     assert read_options.heic_conversion is switch
 
 
+@pytest.mark.parametrize("switch", [True, False])
+def test_documents_takes_the_batched_calls_switch_from_the_session(switch):
+    # PYTHON_SNOWPARK_DOCUMENTS_BATCHED_CALLS, read once per session; not a reader option.
+    session = _create_fake_session()
+    session._documents_batched_calls = switch
+    reader = DataFrameReader(session).option("schema", {"name": "What is it?"})
+    with mock.patch(
+        "snowflake.snowpark._internal.document_reader.read_documents"
+    ) as read_documents:
+        reader.documents("@stage/doc.pdf")
+    _, _, read_options = read_documents.call_args.args
+    assert read_options.batched_calls is switch
+
+
 @pytest.mark.parametrize(
     "options",
     [{"schema": "invoice_no"}, {"schema": 42}, {"prompt": ""}, {"prompt": "   "}],
@@ -180,6 +194,7 @@ def test_documents_reads_through_the_reader_module():
         token_usage=True,
         external_stages=True,
         heic_conversion=True,
+        batched_calls=True,
     )
     module.read_documents.assert_called_once_with(
         reader._session, "@stage/doc.pdf", fake_options
