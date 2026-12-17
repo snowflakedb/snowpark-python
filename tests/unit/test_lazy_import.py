@@ -26,7 +26,6 @@ def test_import_snowpark_does_not_import_mock():
         import sys
 
         import snowflake.snowpark
-        import snowflake.snowpark._internal.debug_config
         import snowflake.snowpark._internal.df_trace
         import snowflake.snowpark.dataframe_analytics_functions
         import snowflake.snowpark.session
