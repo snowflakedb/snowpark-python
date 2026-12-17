@@ -236,6 +236,7 @@ Functions
     fl_is_document
     fl_is_image
     fl_is_video
+    format_string_template
     from_unixtime
     from_utc_timestamp
     function
@@ -434,6 +435,7 @@ Functions
     rpad
     rtrim
     rtrimmed_length
+    search
     second
     seq1
     seq2
@@ -466,6 +468,7 @@ Functions
     stddev_pop
     stddev_samp
     strip_null_value
+    strtok_split_to_table
     strtok_to_array
     struct
     st_area
