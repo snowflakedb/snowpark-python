@@ -40,6 +40,11 @@ def test_load_is_not_supported_in_local_testing(session):
         reader.load()
     with pytest.raises(NotImplementedError, match="not supported"):
         session.read.format(RangeDataSource).load()
+    # server-side reads fail with the same error
+    with pytest.raises(NotImplementedError, match="not supported"):
+        session.read.format(RangeDataSource).option(
+            "snowpark.external_access_integration", "EAI"
+        ).load()
     # the data source is not called
     assert CALLS == []
 

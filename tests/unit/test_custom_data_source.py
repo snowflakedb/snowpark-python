@@ -15,14 +15,21 @@ import pytest
 from snowflake.snowpark._internal.data_source.custom import conversion
 from snowflake.snowpark._internal.data_source.custom.conversion import (
     FieldMatcher,
+    convert_row,
     staging_schema,
     to_row_tuple,
+    udtf_output_schema,
+    udtf_row_converters,
     validate_schema,
 )
 from snowflake.snowpark._internal.data_source.custom.ingestion import (
     CustomPartitionReader,
+    _build_udtf_handler,
     _dumps,
     _get_partitions,
+    _local_modules_of,
+    _pickle_by_value,
+    _resolve_udtf_packages,
 )
 from snowflake.snowpark._internal.data_source.custom.options import (
     DEFAULT_BATCH_SIZE,
@@ -108,35 +115,30 @@ def test_split_options():
             "flag": True,
             "num": 5,
             "none": None,
+            "snowpark.External_Access_Integration": "EAI",
+            "snowpark.packages": "requests, pyarrow",
+            "snowpark.imports": '["@stage/a.py"]',
+            "snowpark.secrets": {"cred": "my_secret"},
             "snowpark.max_workers": "4",
             "snowpark.fetch_with_process": "true",
             "snowpark.batch_size": 10,
         }
     )
     assert dict(user) == {"path": "/a", "flag": "true", "num": "5", "none": None}
+    assert engine.external_access_integration == "EAI"
+    assert engine.use_udtf_ingestion
+    assert engine.packages == ["requests", "pyarrow"]
+    assert engine.imports == ["@stage/a.py"]
+    assert engine.secrets == {"cred": "my_secret"}
     assert engine.max_workers == 4
     assert engine.fetch_with_process is True
     assert engine.batch_size == 10
 
 
-@pytest.mark.parametrize(
-    "option",
-    [
-        "snowpark.External_Access_Integration",
-        "snowpark.packages",
-        "snowpark.imports",
-        "snowpark.artifact_repository",
-        "snowpark.secrets",
-    ],
-)
-def test_split_options_server_side_options_are_not_supported(option):
-    with pytest.raises(NotImplementedError, match="server-side reads"):
-        split_options({option: "a"})
-
-
 def test_split_options_defaults():
     user, engine = split_options({})
     assert dict(user) == {}
+    assert not engine.use_udtf_ingestion
     assert engine.max_workers >= 1
     assert engine.fetch_with_process is False
     assert engine.batch_size == DEFAULT_BATCH_SIZE
@@ -155,6 +157,9 @@ def test_split_options_defaults():
         ({"snowpark.batch_size": decimal.Decimal("NaN")}, ValueError, "integer"),
         ({"snowpark.batch_size": float("inf")}, ValueError, "integer"),
         ({"snowpark.fetch_with_process": "yes"}, TypeError, "must be a boolean"),
+        ({"snowpark.packages": 1}, TypeError, "list of strings"),
+        ({"snowpark.packages": [1]}, TypeError, "list of strings"),
+        ({"snowpark.secrets": {"a": 1}}, TypeError, "dictionary of strings"),
         ({1: "a"}, TypeError, "Option names must be strings"),
     ],
 )
@@ -257,7 +262,7 @@ def test_validate_schema():
         validate_schema(StructType([StructField("D", DecFloatType())]))
 
 
-def test_staging_schema():
+def test_staging_and_udtf_schema():
     schema = StructType(
         [
             StructField("A", ArrayType(LongType())),
@@ -274,6 +279,15 @@ def test_staging_schema():
         TimestampType(TimestampTimeZone.TZ),
         LongType(),
     ]
+    udtf_schema = udtf_output_schema(schema)
+    assert [f.datatype for f in udtf_schema.fields] == [
+        StringType(),
+        StringType(),
+        StringType(),
+        StringType(),
+        LongType(),
+    ]
+    assert udtf_schema.fields[3].nullable is False
 
 
 def test_field_matcher():
@@ -311,6 +325,65 @@ def test_to_row_tuple():
         to_row_tuple(Row(id=1, name="a"), matcher)
     with pytest.raises(TypeError, match="must yield"):
         to_row_tuple(1, matcher)
+
+
+def test_convert_row():
+    ts = datetime.datetime(2024, 1, 2, 3, 4, 5, tzinfo=datetime.timezone.utc)
+    schema = StructType(
+        [
+            StructField("I", LongType()),
+            StructField("TS", TimestampType()),
+            StructField("N", StringType()),
+        ]
+    )
+    converters = udtf_row_converters(schema)
+    assert convert_row((1, ts, None), converters, schema.fields, 0) == (
+        1,
+        "2024-01-02T03:04:05+00:00",
+        None,
+    )
+    # semi-structured values are returned as JSON strings, like they are staged
+    schema = StructType(
+        [StructField("V", VariantType()), StructField("A", ArrayType())]
+    )
+    assert convert_row(
+        (Row(a=Row(1, 2)), None), udtf_row_converters(schema), schema.fields, 0
+    ) == ('{"a": [1, 2]}', None)
+
+
+def test_convert_row_date_time_decimal():
+    # the same values as in local ingestion
+    schema = StructType(
+        [
+            StructField("D", DateType()),
+            StructField("T", TimeType()),
+            StructField("N", DecimalType(10, 2)),
+            StructField("F", DecimalType(10, 2)),
+        ]
+    )
+    converters = udtf_row_converters(schema)
+    row = convert_row(
+        ("2024-01-02", "03:04:05", decimal.Decimal("1.235"), 2.5),
+        converters,
+        schema.fields,
+        0,
+    )
+    assert row == (
+        datetime.date(2024, 1, 2),
+        datetime.time(3, 4, 5),
+        decimal.Decimal("1.24"),
+        decimal.Decimal("2.50"),
+    )
+    assert convert_row(
+        (datetime.datetime(2024, 1, 2, 3), None, None, None),
+        converters,
+        schema.fields,
+        0,
+    ) == (datetime.date(2024, 1, 2), None, None, None)
+    with pytest.raises(
+        SnowparkDataframeReaderException, match="column D .*partition 4"
+    ):
+        convert_row(("20240102", None, None, None), converters, schema.fields, 4)
 
 
 @requires_pyarrow
@@ -421,6 +494,9 @@ def test_arrow_columns_are_matched_by_name_only():
     quoted = FieldMatcher(StructType([StructField('"a"', StringType())]))
     with pytest.raises(SnowparkDataframeReaderException, match="missing"):
         conversion.arrow_to_staged_table(pa.record_batch({"A": ["x"]}), quoted, 0)
+
+
+_NONE_PARTITIONS = cloudpickle.dumps([None] * 5)
 
 
 @requires_pyarrow
@@ -666,6 +742,131 @@ def test_dumps_unpicklable():
         _dumps(LockReader(), "DataSourceReader")
 
 
+def test_pickle_by_value():
+    with _pickle_by_value():
+        registered = cloudpickle.list_registry_pickle_by_value()
+        assert "snowflake.snowpark.datasource" in registered
+        assert conversion.__name__ in registered
+        assert CaseInsensitiveDict.__module__ in registered
+        data = cloudpickle.dumps(InputPartition(1))
+    assert "snowflake.snowpark.datasource" not in (
+        cloudpickle.list_registry_pickle_by_value()
+    )
+    assert cloudpickle.loads(data).value == 1
+
+
+def test_pickle_by_value_requires_cloudpickle_2(monkeypatch):
+    monkeypatch.delattr(cloudpickle, "register_pickle_by_value")
+    with pytest.raises(ImportError, match=r"require cloudpickle>=2\.0"):
+        with _pickle_by_value():
+            pass
+
+
+def test_udtf_handler_module_not_found_message():
+    schema = StructType([StructField("I", LongType())])
+
+    class Missing:
+        def __reduce__(self):
+            return (__import__, ("not_installed_module_xyz",))
+
+    handler = _build_udtf_handler(pickle.dumps(Missing()), _NONE_PARTITIONS, schema)
+    with pytest.raises(ModuleNotFoundError) as exc_info:
+        handler()
+    message = str(exc_info.value)
+    assert "snowpark.packages" in message
+    assert "snowpark.imports" in message
+
+
+def test_resolve_udtf_packages():
+    assert _resolve_udtf_packages(None) == ["snowflake-snowpark-python"]
+    assert _resolve_udtf_packages(["requests"]) == [
+        "requests",
+        "snowflake-snowpark-python",
+    ]
+    assert _resolve_udtf_packages(["snowflake-snowpark-python==1.40.0"]) == [
+        "snowflake-snowpark-python==1.40.0"
+    ]
+    assert _resolve_udtf_packages(["Snowflake-Snowpark-Python>=1.40"]) == [
+        "Snowflake-Snowpark-Python>=1.40"
+    ]
+
+
+def test_local_modules_of():
+    import sys
+    import types
+
+    local_module = types.ModuleType("my_local_source")
+    local_module.__file__ = "/tmp/my_project/my_local_source.py"
+    exec(
+        "from snowflake.snowpark.datasource import DataSourceReader\n"
+        "class LocalReader(DataSourceReader):\n"
+        "    def read(self, partition):\n"
+        "        yield (1,)\n",
+        local_module.__dict__,
+    )
+    with mock.patch.dict(sys.modules, {"my_local_source": local_module}):
+        reader = local_module.LocalReader()
+        assert _local_modules_of([reader, reader, InputPartition(1)]) == [local_module]
+    # Snowpark, the standard library and builtins are pickled by reference
+    assert _local_modules_of([InputPartition(1), decimal.Decimal(1), 1]) == []
+
+
+def test_local_modules_of_collects_imported_local_modules(tmp_path):
+    import sys
+
+    (tmp_path / "cds_helper_leaf.py").write_text("def leaf():\n    return 1\n")
+    (tmp_path / "cds_helper_mid.py").write_text(
+        "from cds_helper_leaf import leaf\n" "def mid():\n    return leaf()\n"
+    )
+    (tmp_path / "cds_helper_cls.py").write_text("class Helper:\n    pass\n")
+    (tmp_path / "cds_source.py").write_text(
+        "import cds_helper_mid\n"
+        "import snowflake.snowpark.datasource\n"
+        "from cds_helper_cls import Helper\n"
+        "from snowflake.snowpark.datasource import DataSourceReader\n"
+        "class SourceReader(DataSourceReader):\n"
+        "    def read(self, partition):\n        yield (1,)\n"
+    )
+    names = ["cds_helper_leaf", "cds_helper_mid", "cds_helper_cls", "cds_source"]
+    sys.path.insert(0, str(tmp_path))
+    try:
+        import cds_source
+
+        modules = _local_modules_of([cds_source.SourceReader()])
+        assert sorted(m.__name__ for m in modules) == sorted(names)
+    finally:
+        sys.path.remove(str(tmp_path))
+        for name in names:
+            sys.modules.pop(name, None)
+
+
+def test_local_modules_of_scans_main_globals(tmp_path):
+    import sys
+    import types
+
+    (tmp_path / "cds_main_helper.py").write_text("def helper():\n    return 1\n")
+    sys.path.insert(0, str(tmp_path))
+    main = types.ModuleType("__main__")
+    try:
+        import cds_main_helper
+
+        exec(
+            "import cds_main_helper\n"
+            "from snowflake.snowpark.datasource import DataSourceReader\n"
+            "class MainReader(DataSourceReader):\n"
+            "    def read(self, partition):\n        yield (cds_main_helper.helper(),)\n",
+            main.__dict__,
+        )
+        main.MainReader.__module__ = "__main__"
+        with mock.patch.dict(sys.modules, {"__main__": main}):
+            modules = _local_modules_of([main.MainReader()])
+        # __main__ itself is pickled by value by cloudpickle
+        assert modules == [cds_main_helper]
+    finally:
+        sys.path.remove(str(tmp_path))
+        sys.modules.pop("cds_main_helper", None)
+
+
 def test_decimal_converter_with_38_digits():
     convert = conversion._decimal_converter(38, 2)
     assert convert(decimal.Decimal("1" * 36 + ".005")) == decimal.Decimal(
@@ -675,6 +876,12 @@ def test_decimal_converter_with_38_digits():
         decimal.Decimal("12345678901234567890123456.1234567890")
     ) == decimal.Decimal("12345678901234567890123456.1234567890")
     assert conversion._decimal_converter(38, 0)(decimal.Decimal(10**35)) == 10**35
+    schema = StructType([StructField("N", DecimalType(38, 0))])
+    # the UDTF
+    handler = _build_udtf_handler(
+        cloudpickle.dumps(_BatchReader([(10**35,)])), _NONE_PARTITIONS, schema
+    )
+    assert list(handler().process(0)) == [(10**35,)]
 
 
 @requires_pyarrow
@@ -689,6 +896,26 @@ def test_decimal_38_digits_rows_and_arrow():
     )
     table = conversion.arrow_to_staged_table(batch, matcher, 0)
     assert table.column("N").to_pylist() == [decimal.Decimal("1" * 36 + ".12")]
+
+
+def test_udtf_value_parity():
+    schema = StructType(
+        [
+            StructField("I", LongType()),
+            StructField("N", DecimalType(10, 2)),
+        ]
+    )
+    handler = _build_udtf_handler(
+        cloudpickle.dumps(_BatchReader([(2.0, decimal.Decimal("1.005"))])),
+        _NONE_PARTITIONS,
+        schema,
+    )
+    assert list(handler().process(0)) == [(2, decimal.Decimal("1.01"))]
+    bad = _build_udtf_handler(
+        cloudpickle.dumps(_BatchReader([(1.7, None)])), _NONE_PARTITIONS, schema
+    )
+    with pytest.raises(RuntimeError, match="not an integer"):
+        list(bad().process(0))
 
 
 @pytest.mark.parametrize(
@@ -795,6 +1022,32 @@ def test_not_null_columns_reject_nulls():
         )
 
 
+def test_local_modules_of_skips_imported_modules(tmp_path):
+    import sys
+
+    (tmp_path / "cds_uploaded.py").write_text("class Up:\n    pass\n")
+    (tmp_path / "cds_not_uploaded.py").write_text("class NotUp:\n    pass\n")
+    sys.path.insert(0, str(tmp_path))
+    try:
+        import cds_not_uploaded
+        import cds_uploaded
+
+        objects = [cds_uploaded.Up(), cds_not_uploaded.NotUp()]
+        assert len(_local_modules_of(objects)) == 2
+        for imports in (
+            [str(tmp_path / "cds_uploaded.py")],
+            [(str(tmp_path / "cds_uploaded.py"), None)],
+            ["@stage/x.py", str(tmp_path / "cds_uploaded.py")],
+        ):
+            assert _local_modules_of(objects, imports) == [cds_not_uploaded]
+        # an uploaded directory
+        assert _local_modules_of(objects, [str(tmp_path)]) == []
+    finally:
+        sys.path.remove(str(tmp_path))
+        sys.modules.pop("cds_uploaded", None)
+        sys.modules.pop("cds_not_uploaded", None)
+
+
 def test_dumps_error_mentions_module_level_variables():
     class Unpicklable:
         def __reduce__(self):
@@ -802,6 +1055,64 @@ def test_dumps_error_mentions_module_level_variables():
 
     with pytest.raises(TypeError, match="module-level variables"):
         _dumps(Unpicklable(), "DataSourceReader")
+
+
+def test_udtf_ingestion_falls_back_to_pickling_modules_by_reference(tmp_path):
+    import sys
+
+    from snowflake.snowpark._internal.data_source.custom import ingestion
+    from snowflake.snowpark._internal.data_source.custom.options import EngineOptions
+
+    (tmp_path / "cds_lock_mod.py").write_text(
+        "import threading\n"
+        "from snowflake.snowpark.datasource import DataSourceReader\n"
+        "_lock = threading.Lock()\n"
+        "class LockReader(DataSourceReader):\n"
+        "    def read(self, partition):\n"
+        "        with _lock:\n"
+        "            yield (1,)\n"
+    )
+    sys.path.insert(0, str(tmp_path))
+    try:
+        import cds_lock_mod
+
+        reader = cds_lock_mod.LockReader()
+        # the module-level lock can't be pickled by value
+        with pytest.raises(TypeError, match="module-level variables"):
+            with _pickle_by_value(_local_modules_of([reader])):
+                _dumps(reader, "DataSourceReader")
+
+        used_modules = []
+        original = ingestion._pickle_by_value
+
+        def spy(modules=()):
+            used_modules.append(list(modules))
+            return original(modules)
+
+        session = mock.MagicMock()
+        schema = StructType([StructField("I", LongType())])
+        with mock.patch.object(ingestion, "_pickle_by_value", spy), mock.patch.object(
+            ingestion.BaseDriver, "keep_nullable_attributes"
+        ), mock.patch.object(ingestion, "cast_udtf_output_columns"):
+            ingestion._udtf_ingestion(
+                session, reader, [InputPartition(0)], schema, EngineOptions(), {}
+            )
+        assert [m.__name__ for m in used_modules[0]] == ["cds_lock_mod"]
+        # then by reference, for the pickling and for registering the UDTF
+        assert used_modules[1:] == [[], []]
+        session.udtf.register.assert_called_once()
+    finally:
+        sys.path.remove(str(tmp_path))
+        sys.modules.pop("cds_lock_mod", None)
+
+
+def test_udtf_handler_rejects_nulls_in_not_null_columns():
+    schema = StructType([StructField("I", LongType(), nullable=False)])
+    handler = _build_udtf_handler(
+        cloudpickle.dumps(_BatchReader([(None,)])), _NONE_PARTITIONS, schema
+    )
+    with pytest.raises(RuntimeError, match="column I .*NOT NULL column"):
+        list(handler().process(0))
 
 
 @requires_pyarrow
@@ -978,6 +1289,11 @@ def test_boolean_columns_accept_only_booleans():
     ]
     with pytest.raises(SnowparkDataframeReaderException, match="column B"):
         conversion.rows_to_arrow_table([("true",)], matcher, 0)
+    handler = _build_udtf_handler(
+        cloudpickle.dumps(_BatchReader([("true",)])), _NONE_PARTITIONS, schema
+    )
+    with pytest.raises(RuntimeError, match="not a boolean"):
+        list(handler().process(0))
 
 
 @requires_pyarrow
@@ -1958,3 +2274,774 @@ def test_reader_stops_for_every_item_when_the_stop_event_is_set():
     results = queue.Queue()
     _task_fetch_data_from_source(reader, (0, cloudpickle.dumps(None)), 0, results)
     assert results.qsize() == 2
+
+
+def _staged_values(datatype, item, nullable=True):
+    matcher = FieldMatcher(StructType([StructField("A", datatype, nullable)]))
+    if conversion.is_arrow_data(item):
+        table = conversion.arrow_to_staged_table(item, matcher, 0)
+    else:
+        table = conversion.rows_to_arrow_table([item], matcher, 0)
+    return table.column(0).to_pylist()
+
+
+def _udtf_values(datatype, item, nullable=True):
+    schema = StructType([StructField("A", datatype, nullable)])
+    handler = _build_udtf_handler(
+        cloudpickle.dumps(_BatchReader([item])), _NONE_PARTITIONS, schema
+    )
+    return [row[0] for row in handler().process(0)]
+
+
+@requires_pyarrow
+def test_udtf_converts_values_like_staged_reads():
+    np = pytest.importorskip("numpy")
+    cases = [
+        (StringType(3), ["abc", b"abc", bytearray(b"ab"), "abcd", b"abcd", 123]),
+        (StringType(3), [True, 1.5, 12345, np.int64(7)]),
+        (
+            StringType(),
+            ["a" * 1000, b"\xff", True, False, 1.0, datetime.date(2024, 1, 2)],
+        ),
+        (DateType(), ["2024-01-02", "20240102", datetime.datetime(2024, 1, 2, 3), 5]),
+        (TimeType(), ["03:04", "03:04:05.123", "03:04:05Z", "03:04:05.1"]),
+        (DoubleType(), [1, decimal.Decimal("1.5"), True, np.bool_(True), "1"]),
+        (DoubleType(), [datetime.date(2024, 1, 2), np.float32(1.5)]),
+        (DecimalType(5, 2), [1.005, "1.234", np.int64(3), True, 12345.6]),
+        (DecimalType(5, 2), [datetime.date(2024, 1, 2), float("nan")]),
+        (LongType(), [True, np.bool_(False), 2.0, np.int64(3), 1.7, 2**63]),
+        (LongType(), [datetime.date(2024, 1, 2), "5"]),
+        (BinaryType(), ["abc", b"x", memoryview(b"y"), 5]),
+        (BooleanType(), [np.bool_(True), "true", 1]),
+        (
+            TimestampType(),
+            [
+                datetime.date(2024, 1, 2),
+                "2024-01-02 03:04:05",
+                "2024-01-02T03:04:05.123456789+08:00",
+                "2024-13-01",
+                "yesterday",
+                5,
+            ],
+        ),
+        (VariantType(), [{"a": [1, decimal.Decimal("1.5")]}, "s"]),
+        (ArrayType(), [[1, 2], (1, 2), np.array([1, 2]), 5, "x", {"a": 1}, Row(a=1)]),
+        (MapType(StringType(), LongType()), [{"a": 1}, [1], "x"]),
+        (
+            StructType([StructField("X", LongType()), StructField('"y"', LongType())]),
+            [(1, 2), [1, 2], Row(1, 2), {"X": 1}, Row(X=1), (1,), 5],
+        ),
+        (
+            VariantType(),
+            [np.datetime64("2024-01-02T03:04:05.123456789"), np.timedelta64(1, "D")],
+        ),
+        (DoubleType(), [decimal.Decimal("1e999"), decimal.Decimal("1e300")]),
+    ]
+    for datatype, values in cases:
+        for value in values:
+            try:
+                expected = _staged_values(datatype, (value,))
+            except SnowparkDataframeReaderException:
+                with pytest.raises(RuntimeError, match="column A"):
+                    _udtf_values(datatype, (value,))
+            else:
+                assert _udtf_values(datatype, (value,)) == expected, (datatype, value)
+    for nullable in (True, False):
+        try:
+            expected = _staged_values(LongType(), (None,), nullable)
+        except SnowparkDataframeReaderException:
+            with pytest.raises(RuntimeError, match="column A .*NOT NULL"):
+                _udtf_values(LongType(), (None,), nullable)
+        else:
+            assert _udtf_values(LongType(), (None,), nullable) == expected
+
+
+@requires_pyarrow
+def test_udtf_converts_arrow_data_like_staged_reads():
+    cases = [
+        (StringType(3), pa.array(["abc", None])),
+        (StringType(3), pa.array(["abcd"]).dictionary_encode()),
+        (TimeType(), pa.array(["01:02:03", None]).dictionary_encode()),
+        (DateType(), pa.array(["20240102"])),
+        (LongType(), pa.array([True, False, None])),
+        (DoubleType(), pa.array([True])),
+        (DecimalType(5, 2), pa.array([1.005])),
+        (
+            TimestampType(),
+            pa.array([datetime.datetime(2024, 1, 2, 3)], pa.timestamp("ns")),
+        ),
+        (VariantType(), pa.array([{"x": 1}])),
+        (BinaryType(), pa.array(["abc"])),
+        (StringType(), pa.array([1])),
+        (TimestampType(), pa.array(["2024-01-02 03:04:05"])),
+        (DecimalType(10, 2), pa.array([1])),
+        (DecimalType(10, 2), pa.array([decimal.Decimal("1.234")], pa.decimal128(5, 3))),
+        (TimeType(), pa.array([1], pa.time64("ns"))),
+        (TimeType(), pa.array([-1], pa.time64("us"))),
+        (DoubleType(), pa.array([1])),
+        (
+            VariantType(),
+            pa.DictionaryArray.from_arrays(
+                pa.array([0], pa.int32()),
+                pa.array([[("a", 1)]], pa.map_(pa.string(), pa.int64())),
+            ),
+        ),
+    ]
+    for datatype, column in cases:
+        batch = pa.record_batch({"a": column})
+        try:
+            expected = _staged_values(datatype, batch)
+        except SnowparkDataframeReaderException:
+            with pytest.raises(RuntimeError, match="column A"):
+                _udtf_values(datatype, batch)
+        else:
+            assert _udtf_values(datatype, batch) == expected, (datatype, column)
+
+
+def test_local_modules_of_follows_instance_state(tmp_path):
+    import sys
+
+    (tmp_path / "cds_state_cfg.py").write_text("class Cfg:\n    pass\n")
+    (tmp_path / "cds_state_slot.py").write_text("class Slot:\n    pass\n")
+    (tmp_path / "cds_state_part.py").write_text(
+        "class Part:\n    def __init__(self, v):\n        self.v = v\n"
+    )
+    (tmp_path / "cds_state_reader.py").write_text(
+        "from snowflake.snowpark.datasource import DataSourceReader\n"
+        "class Reader(DataSourceReader):\n"
+        "    __slots__ = ('slot',)\n"
+        "    def __init__(self, cfgs, slot):\n"
+        "        self.cfgs = cfgs\n"
+        "        self.slot = slot\n"
+        "    def read(self, partition):\n        yield (1,)\n"
+    )
+    names = [
+        "cds_state_cfg",
+        "cds_state_slot",
+        "cds_state_part",
+        "cds_state_reader",
+    ]
+    sys.path.insert(0, str(tmp_path))
+    try:
+        import cds_state_cfg
+        import cds_state_part
+        import cds_state_reader
+        import cds_state_slot
+
+        cyclic = {"cfg": [cds_state_cfg.Cfg()]}
+        cyclic["self"] = cyclic
+        reader = cds_state_reader.Reader(cyclic, cds_state_slot.Slot())
+        partition = InputPartition(cds_state_part.Part(1))
+        modules = _local_modules_of([reader, partition])
+        assert sorted(m.__name__ for m in modules) == sorted(names)
+        # objects of installed packages are not searched
+        assert _local_modules_of([InputPartition({"a": [decimal.Decimal(1)]})]) == []
+    finally:
+        sys.path.remove(str(tmp_path))
+        for name in names:
+            sys.modules.pop(name, None)
+
+
+def test_udtf_ingestion_fallback_logs_a_warning(tmp_path, caplog):
+    import logging
+    import sys
+
+    from snowflake.snowpark._internal.data_source.custom import ingestion
+    from snowflake.snowpark._internal.data_source.custom.options import EngineOptions
+
+    (tmp_path / "cds_warn_mod.py").write_text(
+        "import threading\n"
+        "from snowflake.snowpark.datasource import DataSourceReader\n"
+        "_lock = threading.Lock()\n"
+        "class WarnReader(DataSourceReader):\n"
+        "    def read(self, partition):\n"
+        "        with _lock:\n"
+        "            yield (1,)\n"
+    )
+    sys.path.insert(0, str(tmp_path))
+    try:
+        import cds_warn_mod
+
+        with mock.patch.object(
+            ingestion.BaseDriver, "keep_nullable_attributes"
+        ), mock.patch.object(ingestion, "cast_udtf_output_columns"), caplog.at_level(
+            logging.WARNING, logger=ingestion.logger.name
+        ):
+            ingestion._udtf_ingestion(
+                mock.MagicMock(),
+                cds_warn_mod.WarnReader(),
+                [InputPartition(0)],
+                StructType([StructField("I", LongType())]),
+                EngineOptions(),
+                {},
+            )
+        assert "cds_warn_mod" in caplog.text
+        assert "snowpark.imports" in caplog.text
+    finally:
+        sys.path.remove(str(tmp_path))
+        sys.modules.pop("cds_warn_mod", None)
+
+
+@requires_pyarrow
+def test_udtf_matches_arrow_columns_and_dicts_like_staged_reads():
+    schema = StructType([StructField("A", LongType()), StructField("B", LongType())])
+
+    def run(item):
+        handler = _build_udtf_handler(
+            cloudpickle.dumps(_BatchReader([item])), _NONE_PARTITIONS, schema
+        )
+        return list(handler().process(0))
+
+    assert run(pa.record_batch({"a": [1], "B": [2]})) == [(1, 2)]
+    assert run({"a": 1, "b": 2}) == [(1, 2)]
+    for item in (
+        pa.record_batch({"x": [1], "y": [2]}),
+        pa.record_batch({"a": [1], "b": [2], "c": [3]}),
+        pa.record_batch({"a": [1], "A": [2], "b": [3]}),
+        {"a": 1},
+        {"a": 1, "b": 2, "c": 3},
+        {"a": 1, "A": 2, "b": 3},
+    ):
+        with pytest.raises(RuntimeError, match="schema fields"):
+            run(item)
+
+
+@requires_pyarrow
+def test_udtf_handler_gives_each_partition_a_fresh_reader():
+    handler = _build_udtf_handler(
+        cloudpickle.dumps(_StatefulReader()), _NONE_PARTITIONS, SCHEMA
+    )()
+    for partition_idx in range(3):
+        assert list(handler.process(partition_idx)) == [(1, "a")]
+
+
+@requires_pyarrow
+def test_udtf_handler_reads_the_default_partition_and_checks_the_result_of_read():
+    class Reader(DataSourceReader):
+        def read(self, partition):
+            assert partition is None
+            return [(1, "a")]
+
+    handler = _build_udtf_handler(
+        cloudpickle.dumps(Reader()), _NONE_PARTITIONS, SCHEMA
+    )()
+    assert list(handler.process(0)) == [(1, "a")]
+
+    class NoneReader(DataSourceReader):
+        def read(self, partition):
+            return None
+
+    handler = _build_udtf_handler(
+        cloudpickle.dumps(NoneReader()), _NONE_PARTITIONS, SCHEMA
+    )()
+    with pytest.raises(RuntimeError, match="must return an iterator.*partition 2"):
+        list(handler.process(2))
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        ("pandas>=1.5,<2.0", ["pandas>=1.5,<2.0"]),
+        ("requests[socks,security]", ["requests[socks,security]"]),
+        ("a>=1,<2, b[x,y]==3", ["a>=1,<2", "b[x,y]==3"]),
+        ("requests, pyarrow", ["requests", "pyarrow"]),
+        ("a,b,", ["a", "b"]),
+        ("a,,b", ["a", "b"]),
+        ("a>=1,<2 , b ,", ["a>=1,<2", "b"]),
+        (",", []),
+        ('["a>=1,<2", "b"]', ["a>=1,<2", "b"]),
+        (["a>=1,<2", "b"], ["a>=1,<2", "b"]),
+    ],
+)
+def test_split_options_packages(value, expected):
+    assert split_options({"snowpark.packages": value})[1].packages == expected
+
+
+def test_split_options_imports_accept_pairs():
+    pair = ("/tmp/x.py", "a.x")
+    assert split_options({"snowpark.imports": ["/tmp/y.py", pair]})[1].imports == [
+        "/tmp/y.py",
+        pair,
+    ]
+    assert split_options({"snowpark.imports": '["/tmp/y.py", ["/tmp/x.py", "a.x"]]'})[
+        1
+    ].imports == ["/tmp/y.py", pair]
+    assert split_options({"snowpark.imports": "/tmp/a.py, /tmp/b.py"})[1].imports == [
+        "/tmp/a.py",
+        "/tmp/b.py",
+    ]
+    with pytest.raises(TypeError, match="pairs"):
+        split_options({"snowpark.imports": [("a", "b", "c")]})
+    with pytest.raises(TypeError, match="pairs"):
+        split_options({"snowpark.imports": [("a", 1)]})
+
+
+@pytest.mark.parametrize(
+    "value, error",
+    [
+        (["EAI_A", "EAI_B"], TypeError),
+        (True, TypeError),
+        (1, TypeError),
+        ("", ValueError),
+        ("  ", ValueError),
+    ],
+)
+def test_split_options_external_access_integration_invalid(value, error):
+    with pytest.raises(error, match="external_access_integration"):
+        split_options({"snowpark.external_access_integration": value})
+
+
+@requires_pyarrow
+@pytest.mark.parametrize("tz", [None, "UTC", "Asia/Shanghai"])
+def test_arrow_timestamp_ns_without_pandas(tz):
+    schema = StructType([StructField("TS", TimestampType(TimestampTimeZone.NTZ))])
+    values = [1_600_000_000_123_456_789, None, 0, -1, 1_600_000_000_123_456_000]
+    table = pa.table({"TS": pa.array(values, pa.timestamp("ns", tz=tz))})
+    with mock.patch.dict("sys.modules", {"pandas": None}):
+        staged = conversion.arrow_to_staged_table(table, FieldMatcher(schema), 0)
+    suffix = {None: "", "UTC": "+00:00", "Asia/Shanghai": "+08:00"}[tz]
+    hour = "20" if tz == "Asia/Shanghai" else "12"
+    expected = [
+        f"2020-09-13T{hour}:26:40.123456789{suffix}",
+        None,
+        ("1970-01-01T08:00:00" if tz == "Asia/Shanghai" else "1970-01-01T00:00:00")
+        + suffix,
+        ("1970-01-01T07:59:59" if tz == "Asia/Shanghai" else "1969-12-31T23:59:59")
+        + f".999999999{suffix}",
+        f"2020-09-13T{hour}:26:40.123456{suffix}",
+    ]
+    assert staged.column("TS").to_pylist() == expected
+
+
+class _StateReader(DataSourceReader):
+    def read(self, partition):
+        yield (1,)
+
+
+def test_local_modules_of_subclasses_of_containers(tmp_path):
+    import sys
+
+    (tmp_path / "cds_nt_conf.py").write_text(
+        "from typing import NamedTuple\nclass Conf(NamedTuple):\n    a: int\n"
+    )
+    sys.path.insert(0, str(tmp_path))
+    try:
+        import cds_nt_conf
+
+        reader = _StateReader()
+        reader.conf = cds_nt_conf.Conf(1)
+        modules = _local_modules_of([reader])
+        assert "cds_nt_conf" in [m.__name__ for m in modules]
+    finally:
+        sys.path.remove(str(tmp_path))
+        sys.modules.pop("cds_nt_conf", None)
+
+
+def test_local_modules_of_state_bound(tmp_path, caplog):
+    import logging
+    import sys
+
+    from snowflake.snowpark._internal.data_source.custom import ingestion
+
+    (tmp_path / "cds_bound_mod.py").write_text("class Late:\n    pass\n")
+    sys.path.insert(0, str(tmp_path))
+    try:
+        import cds_bound_mod
+
+        reader = _StateReader()
+        # primitive values don't count towards the bound
+        reader.paths = [f"file_{i}" for i in range(ingestion._MAX_STATE_VALUES + 10)]
+        reader.late = cds_bound_mod.Late()
+        assert "cds_bound_mod" in [m.__name__ for m in _local_modules_of([reader])]
+        # a state with more objects than the bound logs a warning
+        reader.objs = [[] for _ in range(ingestion._MAX_STATE_VALUES + 10)]
+        with caplog.at_level(logging.WARNING, logger=ingestion.logger.name):
+            _local_modules_of([reader])
+        assert "snowpark.imports" in caplog.text
+        assert "_StateReader" in caplog.text
+    finally:
+        sys.path.remove(str(tmp_path))
+        sys.modules.pop("cds_bound_mod", None)
+
+
+def test_udtf_ingestion_qualifies_columns():
+    from snowflake.snowpark._internal.data_source.custom import ingestion
+    from snowflake.snowpark._internal.data_source.custom.options import EngineOptions
+
+    session = mock.MagicMock()
+    schema = StructType(
+        [
+            StructField(ingestion._PARTITION_IDX_COLUMN, LongType()),
+            StructField("order", LongType()),
+            StructField('"a b"', StringType()),
+        ]
+    )
+    with mock.patch.object(
+        ingestion.BaseDriver, "keep_nullable_attributes"
+    ), mock.patch.object(ingestion, "cast_udtf_output_columns"):
+        ingestion._udtf_ingestion(
+            session,
+            _StateReader(),
+            [InputPartition(0)],
+            schema,
+            EngineOptions(external_access_integration="EAI"),
+            {},
+        )
+    query = session.sql.call_args[0][0]
+    select = query.split(" FROM ")[0]
+    # quoted, so that the keyword ORDER is a valid column name
+    assert select == (
+        f'SELECT {ingestion._UDTF_ALIAS}."{ingestion._PARTITION_IDX_COLUMN}", '
+        f'{ingestion._UDTF_ALIAS}."ORDER", {ingestion._UDTF_ALIAS}."a b"'
+    )
+    # only the indices of the partitions are in the table
+    df_args = session.create_dataframe.call_args
+    assert df_args[0][0] == [[0]]
+    assert [f.name for f in df_args[1]["schema"].fields] == [
+        ingestion._PARTITION_IDX_COLUMN
+    ]
+    assert f"AS {ingestion._PARTITIONS_ALIAS}" in query
+    assert f"AS {ingestion._UDTF_ALIAS}" in query
+
+
+def test_partitions_are_pickled_once_together(tmp_path):
+    import sys
+
+    from snowflake.snowpark._internal.data_source.custom.ingestion import (
+        _dumps_reader_and_partitions,
+    )
+
+    (tmp_path / "cds_once_mod.py").write_text(
+        "import dataclasses\n"
+        "@dataclasses.dataclass\n"
+        "class Part:\n"
+        "    path: str\n"
+        "    def describe(self):\n"
+        "        return 'a long method body that makes the class definition big ' * 20\n"
+    )
+    sys.path.insert(0, str(tmp_path))
+    try:
+        import cds_once_mod
+
+        def size(n):
+            partitions = [InputPartition(cds_once_mod.Part(f"f{i}")) for i in range(n)]
+            modules = _local_modules_of([_StateReader()] + partitions)
+            with _pickle_by_value(modules):
+                reader, pickled = _dumps_reader_and_partitions(
+                    _StateReader(), partitions
+                )
+            assert len(cloudpickle.loads(pickled)) == n
+            return len(pickled)
+
+        # the definition of the class is pickled once, not once per partition
+        assert size(200) - size(1) < 200 * 100
+    finally:
+        sys.path.remove(str(tmp_path))
+        sys.modules.pop("cds_once_mod", None)
+
+
+def test_unpicklable_partition_error_names_the_partition():
+    from snowflake.snowpark._internal.data_source.custom.ingestion import (
+        _dumps_reader_and_partitions,
+    )
+
+    partitions = [InputPartition(1), InputPartition(threading.Lock())]
+    with pytest.raises(TypeError, match="InputPartition at index 1"):
+        _dumps_reader_and_partitions(_StateReader(), partitions)
+
+
+def test_pickled_state_size_limit():
+    from snowflake.snowpark._internal.data_source.custom import ingestion
+
+    partitions = [InputPartition("x" * 1000)]
+    with mock.patch.object(ingestion, "_MAX_PICKLED_STATE_BYTES", 500):
+        with pytest.raises(
+            SnowparkDataframeReaderException, match="should describe the data to read"
+        ):
+            ingestion._dumps_reader_and_partitions(_StateReader(), partitions)
+    ingestion._dumps_reader_and_partitions(_StateReader(), partitions)
+
+
+def test_udtf_handler_unpickles_the_partitions_once():
+    from snowflake.snowpark._internal.data_source.custom import ingestion
+
+    class Reader(DataSourceReader):
+        def read(self, partition):
+            yield (partition.value, "a")
+
+    schema = StructType([StructField("I", LongType()), StructField("S", StringType())])
+    pickled_partitions = cloudpickle.dumps([InputPartition(i) for i in range(4)])
+    handler_cls = _build_udtf_handler(
+        cloudpickle.dumps(Reader()), pickled_partitions, schema
+    )
+    real_loads = cloudpickle.loads
+    with mock.patch.object(
+        ingestion.cloudpickle, "loads", side_effect=real_loads
+    ) as loads:
+        for idx in range(4):
+            assert list(handler_cls().process(idx)) == [(idx, "a")]
+    partition_loads = [c for c in loads.call_args_list if c[0][0] == pickled_partitions]
+    assert len(partition_loads) == 1
+    # another UDTF in the same process doesn't share the partitions
+    other = _build_udtf_handler(
+        cloudpickle.dumps(Reader()),
+        cloudpickle.dumps([InputPartition(10)]),
+        schema,
+    )
+    assert list(other().process(0)) == [(10, "a")]
+
+
+def test_udtf_handler_gives_each_read_a_fresh_partition():
+    class Reader(DataSourceReader):
+        def read(self, partition):
+            partition.value += 1
+            yield (partition.value, "a")
+
+    schema = StructType([StructField("I", LongType()), StructField("S", StringType())])
+    handler_cls = _build_udtf_handler(
+        cloudpickle.dumps(Reader()), cloudpickle.dumps([InputPartition(0)]), schema
+    )
+    handler = handler_cls()
+    assert list(handler.process(0)) == [(1, "a")]
+    assert list(handler.process(0)) == [(1, "a")]
+    # a retry in another handler instance of the same process
+    assert list(handler_cls().process(0)) == [(1, "a")]
+
+
+def test_ignored_server_side_options_warn(caplog):
+    import logging
+
+    from snowflake.snowpark._internal.data_source.custom import ingestion
+    from snowflake.snowpark._internal.data_source.custom.options import (
+        ignored_server_side_options,
+    )
+
+    assert ignored_server_side_options(split_options({})[1]) == []
+    options = {"snowpark.packages": "requests", "snowpark.secrets": {"a": "b"}}
+    assert ignored_server_side_options(split_options(options)[1]) == [
+        "snowpark.packages",
+        "snowpark.secrets",
+    ]
+    options["snowpark.external_access_integration"] = "EAI"
+    assert ignored_server_side_options(split_options(options)[1]) == []
+
+    def load(options):
+        with mock.patch.object(ingestion, "_local_ingestion"), caplog.at_level(
+            logging.WARNING, logger=ingestion.logger.name
+        ):
+            ingestion.read_custom_data_source(
+                mock.MagicMock(), SimpleDataSource, options, None, _emit_ast=False
+            )
+
+    load({"snowpark.packages": "requests", "snowpark.imports": ["/tmp/a.py"]})
+    assert len(caplog.records) == 1
+    assert "snowpark.packages" in caplog.text
+    assert "snowpark.imports" in caplog.text
+    assert "snowpark.external_access_integration" in caplog.text
+    caplog.clear()
+    load({"key": "value"})
+    assert "ignored" not in caplog.text
+
+
+def _udtf_ingestion_with_mocks(reader):
+    from snowflake.snowpark._internal.data_source.custom import ingestion
+    from snowflake.snowpark._internal.data_source.custom.options import EngineOptions
+
+    session = mock.MagicMock()
+    with mock.patch.object(
+        ingestion.BaseDriver, "keep_nullable_attributes"
+    ), mock.patch.object(ingestion, "cast_udtf_output_columns"):
+        ingestion._udtf_ingestion(
+            session,
+            reader,
+            [InputPartition(0)],
+            StructType([StructField("I", LongType())]),
+            EngineOptions(external_access_integration="EAI"),
+            {},
+        )
+    return session
+
+
+def test_udtf_ingestion_unpicklable_reader_doesnt_fall_back(tmp_path, caplog):
+    import logging
+    import sys
+
+    (tmp_path / "cds_lock_reader_mod.py").write_text(
+        "import threading\n"
+        "from snowflake.snowpark.datasource import DataSourceReader\n"
+        "class LockReader(DataSourceReader):\n"
+        "    def __init__(self):\n"
+        "        self.lock = threading.Lock()\n"
+        "    def read(self, partition):\n"
+        "        yield (1,)\n"
+    )
+    sys.path.insert(0, str(tmp_path))
+    try:
+        import cds_lock_reader_mod
+
+        with caplog.at_level(logging.WARNING):
+            with pytest.raises(TypeError, match="DataSourceReader.*must be picklable"):
+                _udtf_ingestion_with_mocks(cds_lock_reader_mod.LockReader())
+        assert "by reference" not in caplog.text
+    finally:
+        sys.path.remove(str(tmp_path))
+        sys.modules.pop("cds_lock_reader_mod", None)
+
+
+def test_udtf_ingestion_suppresses_the_snowpark_version_warning():
+    session = _udtf_ingestion_with_mocks(_StateReader())
+    register = session.udtf.register.call_args.kwargs
+    assert register["_suppress_local_package_warnings"] is True
+    assert register["packages"] == ["snowflake-snowpark-python"]
+
+    from snowflake.snowpark._internal.data_source.custom import ingestion
+    from snowflake.snowpark._internal.data_source.custom.options import EngineOptions
+
+    session = mock.MagicMock()
+    with mock.patch.object(
+        ingestion.BaseDriver, "keep_nullable_attributes"
+    ), mock.patch.object(ingestion, "cast_udtf_output_columns"):
+        ingestion._udtf_ingestion(
+            session,
+            _StateReader(),
+            [InputPartition(0)],
+            StructType([StructField("I", LongType())]),
+            EngineOptions(external_access_integration="EAI", packages=["requests"]),
+            {},
+        )
+    # the packages of the user are still checked
+    assert (
+        session.udtf.register.call_args.kwargs["_suppress_local_package_warnings"]
+        is False
+    )
+
+
+def test_modules_of_distributions_outside_site_packages_are_installed(tmp_path):
+    import sys
+
+    target = tmp_path / "target"
+    project = tmp_path / "project"
+    target.mkdir()
+    project.mkdir()
+
+    def make_package(directory, name, dist_info, direct_url=None):
+        (directory / name).mkdir()
+        (directory / name / "__init__.py").write_text("")
+        (directory / dist_info).mkdir()
+        (directory / dist_info / "METADATA").write_text(
+            f"Metadata-Version: 2.1\nName: {name}\nVersion: 1.0\n"
+        )
+        (directory / dist_info / "top_level.txt").write_text(name + "\n")
+        if direct_url:
+            (directory / dist_info / "direct_url.json").write_text(direct_url)
+
+    make_package(target, "cds_target_pkg", "cds_target_pkg-1.0.dist-info")
+    make_package(
+        project,
+        "cds_editable_pkg",
+        "cds_editable_pkg-1.0.dist-info",
+        '{"url": "file:///x", "dir_info": {"editable": true}}',
+    )
+    make_package(project, "cds_develop_pkg", "cds_develop_pkg.egg-info")
+    (project / "cds_plain_mod.py").write_text("")
+    sys.path[:0] = [str(target), str(project)]
+    try:
+        import cds_develop_pkg
+        import cds_editable_pkg
+        import cds_plain_mod
+        import cds_target_pkg
+        from snowflake.snowpark._internal.data_source.custom import ingestion
+
+        paths = ingestion._installed_package_paths()
+        # editable installs and plain files on the path are the user's code
+        is_local = lambda m: ingestion._is_local_module(m, paths)  # noqa: E731
+        assert not is_local(cds_target_pkg)
+        assert is_local(cds_editable_pkg)
+        assert is_local(cds_develop_pkg)
+        assert is_local(cds_plain_mod)
+    finally:
+        sys.path.remove(str(target))
+        sys.path.remove(str(project))
+        for name in (
+            "cds_target_pkg",
+            "cds_editable_pkg",
+            "cds_develop_pkg",
+            "cds_plain_mod",
+        ):
+            sys.modules.pop(name, None)
+
+
+def test_user_modules_next_to_distributions_stay_local(tmp_path):
+    import sys
+
+    from snowflake.snowpark._internal.data_source.custom import ingestion
+
+    def write(path, text=""):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
+    def make_dist(name, files=()):
+        info = tmp_path / f"{name}-1.0.dist-info"
+        write(info / "METADATA", f"Metadata-Version: 2.1\nName: {name}\nVersion: 1.0\n")
+        write(info / "RECORD", "".join(f"{f},,\n" for f in files))
+
+    write(tmp_path / "cds_user_mod.py")
+    # a distribution that owns no module here, one with a RECORD, and one without a RECORD
+    make_dist("cds_unrelated")
+    write(tmp_path / "cds_owned_pkg" / "__init__.py")
+    make_dist("cds_owned_pkg", ["cds_owned_pkg/__init__.py"])
+    write(tmp_path / "cds_norecord_mod.py")
+    make_dist("cds_norecord_mod")
+    sys.path.insert(0, str(tmp_path))
+    try:
+        import cds_norecord_mod
+        import cds_owned_pkg
+        import cds_user_mod
+
+        paths = ingestion._installed_package_paths()
+        is_local = lambda m: ingestion._is_local_module(m, paths)  # noqa: E731
+        assert is_local(cds_user_mod)
+        assert not is_local(cds_owned_pkg)
+        assert not is_local(cds_norecord_mod)
+    finally:
+        sys.path.remove(str(tmp_path))
+        for name in ("cds_user_mod", "cds_owned_pkg", "cds_norecord_mod"):
+            sys.modules.pop(name, None)
+
+
+def test_udtf_ingestion_error_names_the_unpicklable_partition(tmp_path):
+    import sys
+
+    (tmp_path / "cds_lock_glob_mod.py").write_text(
+        "import threading\n"
+        "from snowflake.snowpark.datasource import DataSourceReader\n"
+        "_lock = threading.Lock()\n"
+        "class GlobReader(DataSourceReader):\n"
+        "    def read(self, partition):\n"
+        "        with _lock:\n"
+        "            yield (1,)\n"
+    )
+    sys.path.insert(0, str(tmp_path))
+    try:
+        import cds_lock_glob_mod
+
+        from snowflake.snowpark._internal.data_source.custom import ingestion
+        from snowflake.snowpark._internal.data_source.custom.options import (
+            EngineOptions,
+        )
+
+        with mock.patch.object(
+            ingestion.BaseDriver, "keep_nullable_attributes"
+        ), mock.patch.object(ingestion, "cast_udtf_output_columns"):
+            with pytest.raises(TypeError, match="InputPartition at index 1"):
+                ingestion._udtf_ingestion(
+                    mock.MagicMock(),
+                    cds_lock_glob_mod.GlobReader(),
+                    [InputPartition(0), InputPartition(threading.Lock())],
+                    StructType([StructField("I", LongType())]),
+                    EngineOptions(external_access_integration="EAI"),
+                    {},
+                )
+    finally:
+        sys.path.remove(str(tmp_path))
+        sys.modules.pop("cds_lock_glob_mod", None)
