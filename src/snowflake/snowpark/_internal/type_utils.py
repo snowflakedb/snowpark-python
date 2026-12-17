@@ -319,8 +319,32 @@ def convert_sf_to_sp_type(
 
 
 def convert_sp_to_sf_type(
-    datatype: DataType, nullable_override=None, is_iceberg: Optional[bool] = False
+    datatype: DataType,
+    nullable_override=None,
+    is_iceberg: Optional[bool] = False,
+    for_udf: bool = False,
 ) -> str:
+    """Convert a Snowpark DataType to the corresponding Snowflake SQL type string.
+
+    Args:
+        datatype: The Snowpark DataType to convert.
+        nullable_override: Override nullability for structured types.
+        is_iceberg: Whether to use Iceberg-compatible type strings.
+        for_udf: When True, ``TimestampType()`` with the session-default timezone
+            (``TimestampTimeZone.DEFAULT``) is emitted as ``TIMESTAMP_NTZ`` instead
+            of the ambiguous ``TIMESTAMP`` keyword.  Plain ``TIMESTAMP`` in a UDF or
+            UDTF signature is resolved by the server according to the session's
+            ``TIMESTAMP_TYPE_MAPPING`` parameter, so a session with
+            ``TIMESTAMP_TYPE_MAPPING = TIMESTAMP_LTZ`` would silently change the
+            UDF's return type, causing Python ``datetime`` values without timezone
+            info to be mis-converted by the connector.  Explicitly writing
+            ``TIMESTAMP_NTZ`` avoids this: Python's native timezone-unaware
+            ``datetime`` represents a wall-clock time with no timezone, which is
+            the semantics of ``TIMESTAMP_NTZ``.  If you intentionally want
+            ``TIMESTAMP_LTZ`` or ``TIMESTAMP_TZ`` semantics, use
+            ``TimestampType(TimestampTimeZone.LTZ)`` or
+            ``TimestampType(TimestampTimeZone.TZ)`` respectively.
+    """
     if context._is_snowpark_connect_compatible_mode:
         if isinstance(datatype, _IntegralType) and datatype._precision is not None:
             return f"NUMBER({datatype._precision}, 0)"
@@ -368,7 +392,15 @@ def convert_sp_to_sf_type(
         elif datatype.tz == TimestampTimeZone.TZ:
             return "TIMESTAMP_TZ"
         else:
-            return "TIMESTAMP"
+            # TimestampTimeZone.DEFAULT: the plain TIMESTAMP keyword is resolved by
+            # the server's TIMESTAMP_TYPE_MAPPING session parameter.  In UDF/UDTF/
+            # sproc DDL this is fragile: if TIMESTAMP_TYPE_MAPPING is TIMESTAMP_LTZ
+            # the function's signature becomes TIMESTAMP_LTZ, and Python datetime
+            # values without tzinfo are mis-converted (the connector treats them as
+            # local time, shifting the wall-clock value during DST transitions).
+            # Python's timezone-unaware datetime naturally maps to TIMESTAMP_NTZ, so
+            # we emit TIMESTAMP_NTZ when building UDF/UDTF/sproc signatures.
+            return "TIMESTAMP_NTZ" if for_udf else "TIMESTAMP"
     if isinstance(datatype, BinaryType):
         return "BINARY"
     if isinstance(datatype, ArrayType):

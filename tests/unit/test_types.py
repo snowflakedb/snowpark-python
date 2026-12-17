@@ -1081,6 +1081,7 @@ def test_convert_sp_to_sf_type():
     assert convert_sp_to_sf_type(BooleanType()) == "BOOLEAN"
     assert convert_sp_to_sf_type(DateType()) == "DATE"
     assert convert_sp_to_sf_type(TimeType()) == "TIME"
+    # for_udf=False (default): DEFAULT emits the session-aware "TIMESTAMP" keyword.
     assert convert_sp_to_sf_type(TimestampType()) == "TIMESTAMP"
     assert (
         convert_sp_to_sf_type(TimestampType(timezone=TimestampTimeZone.DEFAULT))
@@ -1096,6 +1097,36 @@ def test_convert_sp_to_sf_type():
     )
     assert (
         convert_sp_to_sf_type(TimestampType(timezone=TimestampTimeZone.TZ))
+        == "TIMESTAMP_TZ"
+    )
+    # for_udf=True: DEFAULT emits TIMESTAMP_NTZ so UDF signatures are not
+    # affected by the session's TIMESTAMP_TYPE_MAPPING parameter.  Explicit
+    # LTZ/TZ/NTZ variants are unchanged.
+    assert (
+        convert_sp_to_sf_type(TimestampType(), for_udf=True) == "TIMESTAMP_NTZ"
+    ), "TimestampType(DEFAULT) in UDF DDL must emit TIMESTAMP_NTZ, not session-dependent TIMESTAMP"
+    assert (
+        convert_sp_to_sf_type(
+            TimestampType(timezone=TimestampTimeZone.DEFAULT), for_udf=True
+        )
+        == "TIMESTAMP_NTZ"
+    )
+    assert (
+        convert_sp_to_sf_type(
+            TimestampType(timezone=TimestampTimeZone.LTZ), for_udf=True
+        )
+        == "TIMESTAMP_LTZ"
+    )
+    assert (
+        convert_sp_to_sf_type(
+            TimestampType(timezone=TimestampTimeZone.NTZ), for_udf=True
+        )
+        == "TIMESTAMP_NTZ"
+    )
+    assert (
+        convert_sp_to_sf_type(
+            TimestampType(timezone=TimestampTimeZone.TZ), for_udf=True
+        )
         == "TIMESTAMP_TZ"
     )
     assert convert_sp_to_sf_type(BinaryType()) == "BINARY"
