@@ -30,6 +30,7 @@ from snowflake.snowpark._internal.ast.utils import (
 from snowflake.snowpark._internal.data_source.utils import (
     track_data_source_statement_params,
 )
+from snowflake.snowpark._internal.lazy_import import MockServerConnection
 from snowflake.snowpark._internal.open_telemetry import open_telemetry_context_manager
 from snowflake.snowpark._internal.telemetry import (
     add_api_call,
@@ -52,7 +53,6 @@ from snowflake.snowpark.async_job import AsyncJob, _AsyncResultType
 from snowflake.snowpark.column import Column, _to_col_if_str, _to_col_if_sql_expr
 from snowflake.snowpark.exceptions import SnowparkClientException
 from snowflake.snowpark.functions import sql_expr
-from snowflake.snowpark.mock._connection import MockServerConnection
 from snowflake.snowpark.row import Row
 
 WRITER_OPTIONS_ALIAS_MAP = {

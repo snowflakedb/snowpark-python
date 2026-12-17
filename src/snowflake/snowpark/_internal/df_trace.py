@@ -21,6 +21,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional
 
+from snowflake.snowpark._internal.lazy_import import MockServerConnection
+
 SNOWPARK_LIB_PATH = Path(__file__).parent.parent.resolve()
 # The path of the package as Python imported it, which is what the code objects of its frames
 # report: it differs from the resolved path when the package is installed under a symlink (e.g.
@@ -168,12 +170,7 @@ def is_tracing_enabled(session=None) -> bool:
         or context._enable_trace_sql_errors_to_dataframe
     ):
         return False
-    if session is not None:
-        from snowflake.snowpark.mock._connection import MockServerConnection
-
-        if isinstance(getattr(session, "_conn", None), MockServerConnection):
-            return False
-    return True
+    return not isinstance(getattr(session, "_conn", None), MockServerConnection)
 
 
 @dataclass(frozen=True)
