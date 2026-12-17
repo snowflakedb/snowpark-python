@@ -612,6 +612,7 @@ def test_postgres_with_default_ddl_collation(session, postgres_udtf_configs):
         ("CAST(2.5 AS FLOAT)", DoubleType(), 2.5),
     ],
 )
+@skip_oracle
 def test_oracle_unconstrained_number_keeps_fraction(
     session, udtf_configs, select, expected_type, expected_value
 ):
@@ -765,6 +766,7 @@ def test_postgres_query_trailing_semicolon_and_comment(
     "lower_bound, upper_bound",
     [("2024-01-01", "2024-02-10"), ("2024-01-01 00:00:00", "2024-02-10 12:30:00")],
 )
+@skip_oracle
 def test_oracle_partition_on_date_column(
     session, udtf_configs, lower_bound, upper_bound
 ):
