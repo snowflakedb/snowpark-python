@@ -1949,14 +1949,6 @@ def test_partitioner_unit_range_returns_unfiltered_query(
     ) == ["SELECT * FROM T"]
 
 
-def _jdbc_reader():
-    from snowflake.snowpark.dataframe_reader import DataFrameReader
-
-    reader = DataFrameReader.__new__(DataFrameReader)
-    reader._session = Mock()
-    return reader
-
-
 @pytest.mark.parametrize("failure", ["save", "read", "projection", "telemetry", None])
 @pytest.mark.parametrize("cleanup_fails", [False, True])
 @pytest.mark.parametrize("use_scoped", [False, True])
