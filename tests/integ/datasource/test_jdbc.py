@@ -60,6 +60,10 @@ MYSQL_SELECT_QUERY = "select * from ALL_TYPES_TABLE"
 SQL_SERVER_QUERY = "SELECT ID, BIGINT_COL, INT_COL, SMALLINT_COL, TINYINT_COL, BIT_COL, DECIMAL_COL, NUMERIC_COL, MONEY_COL, SMALLMONEY_COL, FLOAT_COL, REAL_COL, DATE_COL, TIME_COL, DATETIME_COL, DATETIME2_COL, SMALLDATETIME_COL, CHAR_COL, VARCHAR_COL, VARCHAR_MAX_COL, TEXT_COL, NCHAR_COL, NVARCHAR_COL, NVARCHAR_MAX_COL, NTEXT_COL, BINARY_COL, VARBINARY_COL, VARBINARY_MAX_COL, IMAGE_COL, UNIQUEIDENTIFIER_COL, TIMESTAMP_COL FROM test_db.dbo.ALL_TYPE_TABLE"
 TABLE_NAME = "ALL_TYPE_TABLE_JDBC"
 
+skip_oracle = pytest.mark.skip(
+    reason="CASEC-11000: Oracle test database temporarily unavailable"
+)
+
 
 pytestmark = [
     pytest.mark.skipif(
@@ -154,6 +158,7 @@ def setup(session, resources_path):
     yield
 
 
+@skip_oracle
 def test_basic_jdbc(session, udtf_configs):
     # use with session.read.jdbc
     df = session.read.jdbc(
@@ -202,6 +207,7 @@ def test_basic_jdbc(session, udtf_configs):
         (None, f"({SELECT_QUERY})"),
     ],
 )
+@skip_oracle
 def test_query_and_table(session, table, query, udtf_configs):
     df = session.read.jdbc(
         url=URL, udtf_configs=udtf_configs, query=query, table=table
@@ -209,6 +215,7 @@ def test_query_and_table(session, table, query, udtf_configs):
     assert df.collect() == expected_data
 
 
+@skip_oracle
 def test_partitions(session, jar_path):
     # no partitions
     client = JDBC(
@@ -274,6 +281,7 @@ def test_partitions(session, jar_path):
     ] == expected_sql_predicates
 
 
+@skip_oracle
 def test_custom_schema(session, jar_path):
     custom_schema = StructType(
         [
@@ -295,6 +303,7 @@ def test_custom_schema(session, jar_path):
     assert client.raw_schema == raw_schema
 
 
+@skip_oracle
 def test_infer_schema(session, jar_path):
     client = JDBC(
         session,
@@ -309,6 +318,7 @@ def test_infer_schema(session, jar_path):
     assert client.raw_schema == raw_schema
 
 
+@skip_oracle
 def test_data_ingestion(session, jar_path):
     client = JDBC(
         session,
@@ -331,6 +341,7 @@ def test_data_ingestion(session, jar_path):
     assert df.collect() == expected_data
 
 
+@skip_oracle
 def test_jdbc_connection_error(session, udtf_configs, jar_path):
     udtf_configs_no_secret = {
         "external_access_integration": EXTERNAL_ACCESS_INTEGRATION,
@@ -375,6 +386,7 @@ def test_jdbc_connection_error(session, udtf_configs, jar_path):
         client.schema
 
 
+@skip_oracle
 def test_empty_query(session, udtf_configs):
     df = session.read.jdbc(
         url=URL, udtf_configs=udtf_configs, query=EMPTY_QUERY
@@ -482,6 +494,7 @@ def test_postgres_session_init_statement(
     assert df.collect() == postgres_expected_data
 
 
+@skip_oracle
 def test_telemetry(session, udtf_configs):
     with patch(
         "snowflake.snowpark._internal.telemetry.TelemetryClient.send_data_source_perf_telemetry"
@@ -523,6 +536,7 @@ def _with_string_literals(query):
     )
 
 
+@skip_oracle
 def test_query_with_string_literals_oracle(session, udtf_configs):
     df = session.read.jdbc(
         url=URL, udtf_configs=udtf_configs, query=_with_string_literals(SELECT_QUERY)
@@ -530,6 +544,7 @@ def test_query_with_string_literals_oracle(session, udtf_configs):
     assert df.collect() == expected_data
 
 
+@skip_oracle
 def test_query_with_string_literal_filter_oracle(session, udtf_configs):
     # A literal that actually filters rows, compared with the same filter as a predicate.
     query = f"SELECT * FROM ({SELECT_QUERY}) Q WHERE VARCHAR2_COL <> 'no such value'"

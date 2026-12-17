@@ -4,7 +4,7 @@
 #
 
 import typing
-from typing import Any, Optional, Union
+from typing import Any, Optional, Tuple, Union
 
 import snowflake.snowpark
 import snowflake.snowpark._internal.proto.generated.ast_pb2 as proto
@@ -32,8 +32,10 @@ from snowflake.snowpark._internal.analyzer.expression import (
     CaseWhen,
     Collate,
     Expression,
+    FunctionExpression,
     InExpression,
     Like,
+    LikeAnyAll,
     Literal,
     MultipleExpression,
     NamedExpression,
@@ -135,6 +137,11 @@ def _to_col_if_str(col: ColumnOrName, func_name: str) -> "Column":
         raise TypeError(
             f"'{func_name.upper()}' expected Column or str, got: {type(col)}"
         )
+
+
+def _check_escape(escape: Optional[str], func_name: str) -> None:
+    if escape is not None and not isinstance(escape, str):
+        raise TypeError(f"'{func_name}' expected str for escape, got: {type(escape)}")
 
 
 def _to_col_if_str_or_int(col: Union[ColumnOrName, int], func_name: str) -> "Column":
@@ -1133,6 +1140,174 @@ class Column:
             _ast=expr,
             _emit_ast=_emit_ast,
         )
+
+    @publicapi
+    def ilike(
+        self,
+        pattern: ColumnOrLiteralStr,
+        escape: Optional[str] = None,
+        _emit_ast: bool = True,
+    ) -> "Column":
+        """Allows case-insensitive matching of strings based on comparison with a pattern.
+
+        Args:
+            pattern: A :class:`Column` or a ``str`` that indicates the pattern.
+                A ``str`` will be interpreted as a literal value instead of a column name.
+            escape: An optional ``str`` of characters that, when placed before a wildcard
+                (``%`` or ``_``) in the pattern, make the wildcard match itself literally.
+
+        Examples::
+
+            >>> from snowflake.snowpark.functions import col
+            >>> df = session.create_dataframe([["Jane Doe"], ["JANE SMITH"], ["John Doe"], ["50% off"]], schema=["name"])
+            >>> df.filter(col("name").ilike("jane%")).sort("name").collect()
+            [Row(NAME='JANE SMITH'), Row(NAME='Jane Doe')]
+            >>> df.filter(~col("name").ilike("jane%")).sort("name").collect()
+            [Row(NAME='50% off'), Row(NAME='John Doe')]
+            >>> df.filter(col("name").ilike("50!% OFF", escape="!")).collect()
+            [Row(NAME='50% off')]
+
+        For details, see the Snowflake documentation on
+        `ILIKE <https://docs.snowflake.com/en/sql-reference/functions/ilike>`_.
+        """
+        _check_escape(escape, "ilike")
+        expr = None
+        if _emit_ast:
+            expr = proto.Expr()
+            ast = with_src_position(expr.column_string_ilike)
+            ast.col.CopyFrom(self._ast)
+            build_expr_from_snowpark_column_or_python_val(ast.pattern, pattern)
+            if escape is not None:
+                build_expr_from_snowpark_column_or_python_val(ast.escape, escape)
+        args = [self, pattern] + ([escape] if escape is not None else [])
+        return Column(
+            FunctionExpression(
+                "ilike",
+                [Column._to_expr(a) for a in args],
+                is_distinct=False,
+            ),
+            _ast=expr,
+            _emit_ast=_emit_ast,
+        )
+
+    def _like_any_all(
+        self,
+        operator: str,
+        patterns: Tuple[ColumnOrLiteralStr, ...],
+        escape: Optional[str],
+        _emit_ast: bool,
+    ) -> "Column":
+        _check_escape(escape, operator.lower().replace(" ", "_"))
+        patterns = tuple(parse_positional_args_to_list(*patterns))
+        if not patterns:
+            raise ValueError(f"{operator} requires at least one pattern.")
+        expr = None
+        if _emit_ast:
+            expr = proto.Expr()
+            ast = with_src_position(
+                getattr(expr, f"column_string_{operator.lower().replace(' ', '_')}")
+            )
+            ast.col.CopyFrom(self._ast)
+            for p in patterns:
+                build_expr_from_snowpark_column_or_python_val(ast.patterns.add(), p)
+            if escape is not None:
+                build_expr_from_snowpark_column_or_python_val(ast.escape, escape)
+        return Column(
+            LikeAnyAll(
+                self._expression,
+                operator,
+                [Column._to_expr(p) for p in patterns],
+                Column._to_expr(escape) if escape is not None else None,
+            ),
+            _ast=expr,
+            _emit_ast=_emit_ast,
+        )
+
+    @publicapi
+    def like_any(
+        self,
+        *patterns: ColumnOrLiteralStr,
+        escape: Optional[str] = None,
+        _emit_ast: bool = True,
+    ) -> "Column":
+        """Allows case-sensitive matching of strings against any of several patterns
+        (``LIKE ANY``). The result is true if the value matches at least one pattern.
+
+        Args:
+            patterns: One or more patterns, each a :class:`Column` or a ``str``.
+                A ``str`` will be interpreted as a literal value instead of a column name.
+            escape: An optional ``str`` of characters that, when placed before a wildcard
+                in a pattern, make the wildcard match itself literally.
+
+        Example::
+
+            >>> from snowflake.snowpark.functions import col
+            >>> df = session.create_dataframe([["Jane Doe"], ["jane doe"], ["John Smith"]], schema=["name"])
+            >>> df.filter(col("name").like_any("Jane%", "%Smith")).sort("name").collect()
+            [Row(NAME='Jane Doe'), Row(NAME='John Smith')]
+
+        For details, see the Snowflake documentation on
+        `LIKE ANY <https://docs.snowflake.com/en/sql-reference/functions/like_any>`_.
+        """
+        return self._like_any_all("LIKE ANY", patterns, escape, _emit_ast)
+
+    @publicapi
+    def like_all(
+        self,
+        *patterns: ColumnOrLiteralStr,
+        escape: Optional[str] = None,
+        _emit_ast: bool = True,
+    ) -> "Column":
+        """Allows case-sensitive matching of strings against all of several patterns
+        (``LIKE ALL``). The result is true only if the value matches every pattern.
+
+        Args:
+            patterns: One or more patterns, each a :class:`Column` or a ``str``.
+                A ``str`` will be interpreted as a literal value instead of a column name.
+            escape: An optional ``str`` of characters that, when placed before a wildcard
+                in a pattern, make the wildcard match itself literally.
+
+        Example::
+
+            >>> from snowflake.snowpark.functions import col
+            >>> df = session.create_dataframe([["Jane Doe"], ["Jane Smith"], ["John Doe"]], schema=["name"])
+            >>> df.filter(col("name").like_all("%Doe", "J%")).sort("name").collect()
+            [Row(NAME='Jane Doe'), Row(NAME='John Doe')]
+            >>> df.filter(col("name").like_all("%Doe", "Jane%")).collect()
+            [Row(NAME='Jane Doe')]
+
+        For details, see the Snowflake documentation on
+        `LIKE ALL <https://docs.snowflake.com/en/sql-reference/functions/like_all>`_.
+        """
+        return self._like_any_all("LIKE ALL", patterns, escape, _emit_ast)
+
+    @publicapi
+    def ilike_any(
+        self,
+        *patterns: ColumnOrLiteralStr,
+        escape: Optional[str] = None,
+        _emit_ast: bool = True,
+    ) -> "Column":
+        """Allows case-insensitive matching of strings against any of several patterns
+        (``ILIKE ANY``). The result is true if the value matches at least one pattern.
+
+        Args:
+            patterns: One or more patterns, each a :class:`Column` or a ``str``.
+                A ``str`` will be interpreted as a literal value instead of a column name.
+            escape: An optional ``str`` of characters that, when placed before a wildcard
+                in a pattern, make the wildcard match itself literally.
+
+        Example::
+
+            >>> from snowflake.snowpark.functions import col
+            >>> df = session.create_dataframe([["Jane Doe"], ["jane doe"], ["John Smith"]], schema=["name"])
+            >>> df.filter(col("name").ilike_any("JANE%", "%SMITH")).sort("name").collect()
+            [Row(NAME='Jane Doe'), Row(NAME='John Smith'), Row(NAME='jane doe')]
+
+        For details, see the Snowflake documentation on
+        `ILIKE ANY <https://docs.snowflake.com/en/sql-reference/functions/ilike_any>`_.
+        """
+        return self._like_any_all("ILIKE ANY", patterns, escape, _emit_ast)
 
     @publicapi
     def regexp(

@@ -454,6 +454,45 @@ class Like(Expression):
         )
 
 
+class LikeAnyAll(Expression):
+    """``<expr> {LIKE|ILIKE} {ANY|ALL} (<pattern>, ...) [ESCAPE <escape>]``."""
+
+    def __init__(
+        self,
+        expr: Expression,
+        operator: str,
+        patterns: List[Expression],
+        escape: Optional[Expression] = None,
+    ) -> None:
+        super().__init__(expr)
+        self.expr = expr
+        self.operator = operator
+        self.patterns = patterns
+        self.escape = escape
+
+    def _operands(self) -> List[Expression]:
+        return [self.expr, *self.patterns] + (
+            [self.escape] if self.escape is not None else []
+        )
+
+    def dependent_column_names(self) -> Optional[AbstractSet[str]]:
+        return derive_dependent_columns(*self._operands())
+
+    def dependent_column_names_with_duplication(self) -> List[str]:
+        return derive_dependent_columns_with_duplication(*self._operands())
+
+    @property
+    def plan_node_category(self) -> PlanNodeCategory:
+        return PlanNodeCategory.LOW_IMPACT
+
+    @property
+    def individual_node_complexity(self) -> Dict[PlanNodeCategory, int]:
+        return sum_node_complexities(
+            {self.plan_node_category: 1},
+            *(e.cumulative_node_complexity for e in self._operands()),
+        )
+
+
 class RegExp(Expression):
     def __init__(
         self,
