@@ -17,7 +17,6 @@ import sys
 from types import SimpleNamespace
 from typing import Dict, List, Optional, Tuple
 
-
 HAS_COLUMNS = sys.version_info >= (3, 11)
 
 # The column the dataframes of the tests fail on.
@@ -185,17 +184,38 @@ FAIL = src("df.select(BAD)", path=_HERE)
 
 # ------------------------------------------------------------------ the debug output of an error
 _HEADER = "Trace of the most recent dataframe operations associated with the error"
-_MAPPED = "SQL compilation error corresponds to Python source"
+_MAPPED = "DataFrame operation that produced the failing SQL:"
+_SOURCE_LOCATION = re.compile(
+    r'^  File "([^\n]+)", (?:line (\d+)|lines (\d+)-(\d+))$', re.MULTILINE
+)
 _MISSING = re.compile(
     r"^Missing object '([^']+)' corresponds to Python source at (.+)\.$"
 )
 _SECTION_START = re.compile(
-    r"\n\n(?=Trace of |SQL compilation error corresponds|Missing object |Object ')"
+    r"\n\n(?=Trace of |DataFrame operation that produced the failing SQL:\n|Missing object |Object ')"
 )
 _EXISTING = re.compile(
     r"^Object '(.+)' has an earlier recorded reference at (.+)\.\n"
     r"Recorded calls may be lazy or unsuccessful\.$"
 )
+
+
+def mapped_source_locations(text: str) -> List[Tuple[str, int, int]]:
+    """Read only source headers, never line-like text in the indented excerpts."""
+    locations = []
+    for section in _SECTION_START.split(text):
+        header = re.search(
+            r"^DataFrame operation that produced the failing SQL:\n",
+            section,
+            re.MULTILINE,
+        )
+        if header is None:
+            continue
+        for filename, line, start, end in _SOURCE_LOCATION.findall(
+            section[header.end() :]
+        ):
+            locations.append((filename, int(line or start), int(line or end)))
+    return locations
 
 
 def debug_output(exc_info) -> SimpleNamespace:
@@ -204,18 +224,23 @@ def debug_output(exc_info) -> SimpleNamespace:
         lineage="", mapped=[], missing_object=None, existing_object=None
     )
     text = exc_info.value.debug_context or ""
-    sections = text.split("--- Additional Debug Information ---")[-1].strip("\n")
+    sections = re.split(
+        r"^--- Additional Debug Information ---$", text, flags=re.MULTILINE
+    )[-1].strip("\n")
     for section in _SECTION_START.split(sections):
         section = section.strip("\n")
         if not section:
             continue
         if section.startswith(_HEADER):
             out.lineage = section
-        elif section.startswith(_MAPPED):
-            if section.endswith(":") or "\n" in section:
-                out.mapped = [line[len("  - ") :] for line in section.split("\n")[1:]]
-            else:
-                out.mapped = [section.split(" at ", 1)[1].rstrip(".")]
+        elif section.startswith(_MAPPED + "\n"):
+            out.mapped = [
+                f"{filename}: line {start}"
+                if start == end
+                else f"{filename}: lines {start}-{end}"
+                for filename, start, end in mapped_source_locations(section)
+            ]
+            assert out.mapped, f"missing source locations: {section!r}"
         elif _MISSING.match(section):
             out.missing_object = _MISSING.match(section).groups()
         elif _EXISTING.match(section):

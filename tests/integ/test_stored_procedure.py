@@ -2657,6 +2657,7 @@ def test_datasource_put_file_stream_and_copy_into_in_sproc(session):
     IS_FREE_THREADED,
     reason="oracledb publishes no free-threaded (cp314t) wheels",
 )
+@pytest.mark.skip(reason="CASEC-11000: Oracle test database temporarily unavailable")
 def test_data_source_udtf_ingestion(db_parameters):
     from tests.integ.datasource.test_oracledb import (
         ORACLEDB_TEST_EXTERNAL_ACCESS_INTEGRATION,

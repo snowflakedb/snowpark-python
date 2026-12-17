@@ -10,14 +10,18 @@ import pytest
 from snowflake.snowpark.functions import (
     array_agg,
     col,
+    lit,
     when,
 )
 from snowflake.snowpark.mock._snowflake_data_type import ColumnEmulator, ColumnType
+from snowflake.snowpark.mock.exceptions import SnowparkLocalTestingException
 from snowflake.snowpark.row import Row
 from snowflake.snowpark.types import (
+    ByteType,
     DecimalType,
     DoubleType,
     LongType,
+    ShortType,
     StructField,
     StructType,
 )
@@ -209,3 +213,83 @@ def test_column_emulator_rmod_computes_other_mod_self(
     left = ColumnEmulator(dividend, sf_type=ColumnType(datatype, False))
     right = ColumnEmulator(divisor, sf_type=ColumnType(datatype, False))
     assert list(right.__rmod__(left)) == expected
+
+
+def test_decimal_division_out_of_range(session):
+    df = session.create_dataframe(
+        [[Decimal("123456789012345678901234567890123456.78")]],
+        schema=StructType([StructField("a", DecimalType(38, 2))]),
+    )
+    with pytest.raises(SnowparkLocalTestingException, match="out of range"):
+        df.select(col("a") / 2).collect()
+
+
+@pytest.mark.parametrize("nullable", [False, True])
+@pytest.mark.parametrize("datatype", [ByteType, ShortType])
+def test_small_integral_types_do_not_overflow_in_expressions(
+    session, datatype, nullable
+):
+    df = session.create_dataframe(
+        [[1000, 300], [32767, 2], [-32768, 2]],
+        schema=StructType(
+            [
+                StructField("a", datatype(), nullable),
+                StructField("b", datatype(), nullable),
+            ]
+        ),
+    )
+    assert df.select(
+        col("a") + lit(1), col("a") * col("b"), col("a") > col("b")
+    ).collect() == [
+        Row(1001, 300000, True),
+        Row(32768, 65534, True),
+        Row(-32767, -65536, False),
+    ]
+    assert df.filter(col("a") == 1000).count() == 1
+
+
+def test_ilike_like_any_all_local_testing():
+    from snowflake.snowpark import Session
+    from snowflake.snowpark.functions import col
+    from snowflake.snowpark.mock._connection import MockServerConnection
+
+    session = Session(MockServerConnection())
+    df = session.create_dataframe(
+        [["Jane"], ["JANE_x"], ["50% off"], ["50x off"], [None]], schema=["s"]
+    )
+
+    def run(c):
+        return [r[0] for r in df.select(c).collect()]
+
+    # case insensitivity and NULL subject
+    assert run(col("s").ilike("jane%")) == [True, True, False, False, None]
+    assert run(col("s").like_any("Jane")) == [True, False, False, False, None]
+    # escape makes % and _ literal
+    assert run(col("s").ilike("50\\% OFF", escape="\\")) == [
+        False,
+        False,
+        True,
+        False,
+        None,
+    ]
+    assert run(col("s").ilike("jane\\_X", escape="\\")) == [
+        False,
+        True,
+        False,
+        False,
+        None,
+    ]
+    # ANY / ALL
+    assert run(col("s").like_any("Jane", "50%")) == [True, False, True, True, None]
+    assert run(col("s").like_all("%e", "J%")) == [True, False, False, False, None]
+    assert run(col("s").ilike_any("jane%", "%OFF")) == [True, True, True, True, None]
+    # NULL pattern: three-valued logic
+    df2 = session.create_dataframe([["a"]], schema=["s"])
+    nul = col("s").like_any("b", None)
+    assert df2.select(nul).collect()[0][0] is None
+    assert df2.select(col("s").like_any("a", None)).collect()[0][0] is True
+    assert df2.select(col("s").like_all("b", None)).collect()[0][0] is False
+    assert df2.select(col("s").like_all("a", None)).collect()[0][0] is None
+    assert df2.select(col("s").ilike(None)).collect()[0][0] is None
+    # NOT preserves NULL
+    assert run(~col("s").ilike("jane%")) == [False, False, True, True, None]

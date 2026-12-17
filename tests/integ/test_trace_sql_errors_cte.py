@@ -18,6 +18,7 @@ import pytest
 import snowflake.snowpark.context as context
 from snowflake.snowpark.exceptions import SnowparkSQLException
 from snowflake.snowpark.functions import col, lit
+from tests.integ.df_trace_utils import mapped_source_locations
 
 pytestmark = [
     pytest.mark.skipif(
@@ -26,8 +27,6 @@ pytestmark = [
         run=False,
     ),
 ]
-
-_MAPPED_LINE = re.compile(r"line[s]? (\d+)")
 
 
 def _small(s):
@@ -108,22 +107,31 @@ def _operation_lines(fn):
 
 
 @pytest.fixture(autouse=True)
-def setup(session):
+def setup(session, monkeypatch):
     old = (
         session.cte_optimization_enabled,
         session._generate_multiline_queries,
         session.large_query_breakdown_enabled,
     )
-    context.configure_development_features(enable_trace_sql_errors_to_dataframe=True)
-    yield
-    context.configure_development_features()
-    session.cte_optimization_enabled = old[0]
-    (
-        session._enable_multiline_queries
-        if old[1]
-        else session._disable_multiline_queries
-    )()
-    session.large_query_breakdown_enabled = old[2]
+    for flag in (
+        "_debug_eager_schema_validation",
+        "_enable_dataframe_trace_on_error",
+        "_enable_trace_sql_errors_to_dataframe",
+    ):
+        monkeypatch.setattr(context, flag, False)
+    try:
+        context.configure_development_features(
+            enable_trace_sql_errors_to_dataframe=True
+        )
+        yield
+    finally:
+        session.cte_optimization_enabled = old[0]
+        (
+            session._enable_multiline_queries
+            if old[1]
+            else session._disable_multiline_queries
+        )()
+        session.large_query_breakdown_enabled = old[2]
 
 
 def _mapped_lines(session, workload):
@@ -131,11 +139,13 @@ def _mapped_lines(session, workload):
         workload(session).collect()
     message = str(ex.value)
     assert "invalid identifier 'NOPE'" in message
-    if "corresponds to Python source" not in message:
+    context_text = str(ex.value.debug_context or "")
+    if "\nDataFrame operation that produced the failing SQL:\n" not in context_text:
         return None
-    context_text = message.split("--- Additional Debug Information ---")[-1]
-    mapping = context_text.split("corresponds to Python source")[-1].split("\n\n")[0]
-    return {int(n) for n in _MAPPED_LINE.findall(mapping)}
+    locations = mapped_source_locations(context_text)
+    assert locations, context_text
+    assert all(filename == __file__ for filename, _, _ in locations)
+    return {start for _, start, _ in locations}
 
 
 def test_large_query_breakdown_is_never_mapped_to_a_wrong_line(session):

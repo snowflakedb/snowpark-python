@@ -71,8 +71,10 @@ from snowflake.snowpark._internal.utils import (
 )
 
 if IS_V5_DRIVER:
+    from snowflake.connector._internal.errorcode import ER_NO_PYARROW
     from snowflake.connector.errors import ReauthenticationRequest
 else:
+    from snowflake.connector.errorcode import ER_NO_PYARROW
     from snowflake.connector.network import ReauthenticationRequest
 from snowflake.snowpark import context
 from snowflake.snowpark.async_job import AsyncJob, _AsyncResultType
@@ -96,6 +98,14 @@ PARAM_INTERNAL_APPLICATION_NAME = "internal_application_name"
 PARAM_INTERNAL_APPLICATION_VERSION = "internal_application_version"
 DEFAULT_STRING_SIZE = 16777216
 MAX_STRING_SIZE = 134217728
+
+
+def _missing_pandas_packages() -> List[str]:
+    return [
+        package
+        for package in ("pandas", "pyarrow")
+        if importlib.util.find_spec(package) is None
+    ]
 
 
 def _build_target_path(stage_location: str, dest_prefix: str = "") -> str:
@@ -632,8 +642,21 @@ class ServerConnection:
             except KeyboardInterrupt:
                 raise
             except BaseException as ex:
+                message = str(ex)
+                missing_packages = (
+                    _missing_pandas_packages()
+                    if getattr(ex, "errno", None) == ER_NO_PYARROW
+                    else []
+                )
+                if missing_packages:
+                    # Connectors before v5 report a missing pyarrow as a missing pandas.
+                    message = (
+                        f"Required packages are not installed: {', '.join(missing_packages)}. "
+                        'Install them with `pip install "snowflake-snowpark-python[pandas]"`, '
+                        "or add them to the packages of your stored procedure."
+                    )
                 raise SnowparkClientExceptionMessages.SERVER_FAILED_FETCH_PANDAS(
-                    str(ex)
+                    message
                 )
         elif to_pandas:
             data_or_iter = _json_fallback(results_cursor, to_iter)

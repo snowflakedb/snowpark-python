@@ -122,7 +122,7 @@ def test_async_error_identity_and_repeated_results(stage, error_type, trace):
             for field, value in original_fields.items():
                 assert getattr(error, field) == value
             if trace:
-                assert "async_source.py: line 42" in error.debug_context
+                assert 'File "async_source.py", line 42' in error.debug_context
                 if sys.version_info >= (3, 11):
                     assert error.__notes__ == [error.debug_context]
             else:
@@ -170,7 +170,7 @@ def test_async_result_uses_submission_flags(
         assert error.query is None
         if submitted_sql or submitted_df:
             debug_context = caught.value.debug_context
-            assert ("async_source.py: line 42" in debug_context) == submitted_sql
+            assert ('File "async_source.py", line 42' in debug_context) == submitted_sql
             assert (
                 "Trace of the most recent dataframe operations" in debug_context
             ) == submitted_df
@@ -197,7 +197,9 @@ def test_synchronous_plan_still_uses_current_flags(trace):
         )
         with pytest.raises(SnowparkSQLException) as caught:
             fail(plan)
-        assert ("async_source.py: line 42" in caught.value.debug_context) == enabled
+        assert (
+            'File "async_source.py", line 42' in caught.value.debug_context
+        ) == enabled
 
 
 @pytest.mark.parametrize("query", [None, "select bad"])
@@ -255,7 +257,7 @@ def test_async_multistatement_requires_child_identity(identified):
         with pytest.raises(ProgrammingError) as caught:
             job.result()
         if identified:
-            assert "async_source.py: line 42" in caught.value.debug_context
+            assert 'File "async_source.py", line 42' in caught.value.debug_context
             assert "line 90" not in caught.value.debug_context
             assert caught.value.query is None
         else:

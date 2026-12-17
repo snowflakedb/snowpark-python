@@ -7,6 +7,7 @@ import datetime
 import decimal
 import json
 import math
+import os
 import re
 from itertools import chain
 
@@ -17,6 +18,7 @@ from snowflake.snowpark.exceptions import SnowparkSQLException
 from snowflake.snowpark.functions import (
     _concat_ws_ignore_nulls,
     abs,
+    ai_parse_document,
     array_agg,
     array_append,
     array_cat,
@@ -89,6 +91,7 @@ from snowflake.snowpark.functions import (
     exp,
     floor,
     format_number,
+    format_string_template,
     get,
     greatest,
     is_array,
@@ -128,6 +131,7 @@ from snowflake.snowpark.functions import (
     regexp_extract,
     regexp_replace,
     reverse,
+    search,
     sequence,
     size,
     snowflake_cortex_sentiment,
@@ -136,6 +140,7 @@ from snowflake.snowpark.functions import (
     sqrt,
     startswith,
     strip_null_value,
+    strtok_split_to_table,
     strtok_to_array,
     struct,
     substring,
@@ -149,6 +154,8 @@ from snowflake.snowpark.functions import (
     to_decfloat,
     to_decimal,
     to_double,
+    fl_filter_pages,
+    to_file,
     to_json,
     to_object,
     to_timestamp,
@@ -166,6 +173,7 @@ from snowflake.snowpark.functions import (
     try_to_decfloat,
     try_to_decimal,
     try_to_double,
+    try_to_file,
     try_to_number,
     try_to_numeric,
     try_to_time,
@@ -782,6 +790,152 @@ def test_strtok_to_array(session):
     df = session.createDataFrame(data, ["value"])
     res = json.loads(df.select(strtok_to_array("VALUE", lit("."))).collect()[0][0])
     assert res[0] == "a" and res[1] == "b" and res[2] == "c"
+
+
+def test_column_ilike_like_any_all(session):
+    df = session.create_dataframe(
+        [["Jane Doe"], ["JANE SMITH"], ["John Doe"], ["50% off"], [None]],
+        schema=["name"],
+    )
+
+    def names(c):
+        return sorted(r[0] for r in df.filter(c).collect())
+
+    assert names(col("name").ilike("jane%")) == ["JANE SMITH", "Jane Doe"]
+    assert names(~col("name").ilike("jane%")) == ["50% off", "John Doe"]
+    # escape characters
+    assert names(col("name").ilike("50!% OFF", escape="!")) == ["50% off"]
+    assert names(col("name").ilike("50_% OFF")) == ["50% off"]
+    assert names(col("name").ilike("50!_% OFF", escape="!")) == []
+    # pattern as a column
+    df_pat = session.create_dataframe([["abc", "A%"], ["abc", "B%"]], schema=["s", "p"])
+    assert [r[0] for r in df_pat.filter(col("s").ilike(col("p"))).collect()] == ["abc"]
+
+    assert names(col("name").like_any("Jane%", "%Smith")) == ["Jane Doe"]
+    assert names(col("name").ilike_any("jane%", "%SMITH")) == ["JANE SMITH", "Jane Doe"]
+    assert names(~col("name").ilike_any("jane%", "%SMITH")) == ["50% off", "John Doe"]
+    assert names(col("name").like_all("%Doe", "J%")) == ["Jane Doe", "John Doe"]
+    assert names(col("name").like_all("%Doe", "Jane%")) == ["Jane Doe"]
+    assert names(~col("name").like_all("%Doe", "Jane%")) == [
+        "50% off",
+        "JANE SMITH",
+        "John Doe",
+    ]
+    assert names(col("name").like_any("50!%%", escape="!")) == ["50% off"]
+    assert names(col("name").like_any(["Jane%", "John%"])) == [
+        "Jane Doe",
+        "John Doe",
+    ]
+
+
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="FEAT: search function not supported in local testing",
+)
+def test_search(session):
+    df = session.create_dataframe(
+        [
+            [1, "the king and queen", "castle"],
+            [2, "the king", "queen of hearts"],
+            [3, "a knight", "Horse"],
+        ],
+        schema=["id", "a", "b"],
+    )
+
+    def ids(c):
+        return [r[0] for r in df.filter(c).sort("id").select("id").collect()]
+
+    assert ids(search("a", "KING")) == [1, 2]
+    assert ids(search("a", "king queen")) == [1, 2]
+    assert ids(search("a", "king queen", search_mode="AND")) == [1]
+    assert ids(search("a", "king the", search_mode="PHRASE")) == []
+    assert ids(search("a", "the king", search_mode="PHRASE")) == [1, 2]
+    assert ids(search("a", "the king", search_mode="EXACT")) == [1, 2]
+    # column list
+    assert ids(search(["a", "b"], "queen")) == [1, 2]
+    assert ids(search([col("a"), "b"], "queen hearts", search_mode="AND")) == [2]
+    # In the AND mode, all tokens must match in the same column.
+    assert ids(search([col("a"), "b"], "queen castle", search_mode="AND")) == []
+    # wildcard
+    assert ids(search("*", "knight")) == [3]
+    assert ids(search(df["*"], "knight")) == [3]
+    # analyzers
+    assert ids(search("b", "horse")) == [3]
+    assert ids(search("b", "horse", analyzer="NO_OP_ANALYZER")) == []
+    assert ids(search("b", "Horse", analyzer="NO_OP_ANALYZER")) == [3]
+    assert ids(search("b", "horse", analyzer="UNICODE_ANALYZER")) == [3]
+    # negation
+    assert ids(~search("a", "king")) == [3]
+
+
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="FEAT: format_string_template function not supported in local testing",
+)
+def test_format_string_template(session):
+    df = session.create_dataframe(
+        [["Widget", 19.99, 100], ["Gadget", 49.95, 50]],
+        schema=["name", "price", "qty"],
+    )
+    res = df.select(
+        format_string_template(
+            "{} costs ${:.2f} ({} in stock)", col("name"), col("price"), col("qty")
+        )
+    ).collect()
+    assert [r[0] for r in res] == [
+        "Widget costs $19.99 (100 in stock)",
+        "Gadget costs $49.95 (50 in stock)",
+    ]
+    # literal values
+    assert (
+        session.range(1)
+        .select(format_string_template("Hello, {}!", "World"))
+        .collect()[0][0]
+        == "Hello, World!"
+    )
+    # placeholder / value count mismatch
+    with pytest.raises(SnowparkSQLException):
+        session.range(1).select(format_string_template("{} {}", "a")).collect()
+
+
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="FEAT: strtok_split_to_table function not supported in local testing",
+)
+def test_strtok_split_to_table(session):
+    df = session.create_dataframe(
+        [[1, "a,b;c", ",;"], [2, "x y", " "], [3, "", ","], [4, None, ","]],
+        schema=["id", "text", "delim"],
+    )
+    res = (
+        df.select("id", strtok_split_to_table("text", "delim"))
+        .select("id", "index", "value")
+        .sort("id", "index")
+        .collect()
+    )
+    assert [tuple(r) for r in res] == [
+        (1, 1, "a"),
+        (1, 2, "b"),
+        (1, 3, "c"),
+        (2, 1, "x"),
+        (2, 2, "y"),
+    ]
+    # default delimiter (a single space) and constant delimiters
+    assert [
+        r[0]
+        for r in session.create_dataframe([["a b"]], schema=["t"])
+        .select(strtok_split_to_table("t"))
+        .sort("index")
+        .select("value")
+        .collect()
+    ] == ["a", "b"]
+    assert [
+        r[0]
+        for r in session.table_function(strtok_split_to_table(lit("p-q.r"), lit("-.")))
+        .sort("index")
+        .select("value")
+        .collect()
+    ] == ["p", "q", "r"]
 
 
 @pytest.mark.parametrize("use_col", [True, False])
@@ -3135,3 +3289,101 @@ def test_try_to_double_decfloat(session, local_testing_mode):
                 df.select(f("a", "9.99")).collect()
             with pytest.raises(NotImplementedError):
                 df.select(f("a", col("fmt"))).collect()
+
+
+_NO_LOCAL_TESTING_FILE = pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="FILE type functions are not supported in local testing",
+)
+
+
+@pytest.fixture
+def file_stage(session, resources_path):
+    stage = Utils.random_stage_name()
+    session.sql(
+        f"create or replace temp stage {stage} ENCRYPTION = (TYPE = 'SNOWFLAKE_SSE')"
+    ).collect()
+    session.file.put(
+        os.path.join(resources_path, "doc.pdf"), f"@{stage}", auto_compress=False
+    )
+    yield stage
+
+
+@_NO_LOCAL_TESTING_FILE
+@pytest.mark.parametrize("func", [to_file, try_to_file])
+def test_to_file_forms(session, file_stage, func):
+
+    uri = f"@{file_stage}/doc.pdf"
+    df = session.create_dataframe(
+        [[f"@{file_stage}", "doc.pdf", uri]], schema=["s", "p", "u"]
+    )
+    row = df.select(
+        func(uri).alias("uri"),
+        func(f"@{file_stage}", "doc.pdf").alias("two_args"),
+        func(col("s"), col("p")).alias("cols"),
+        func(col("u")).alias("col_uri"),
+    ).collect()[0]
+    for v in row:
+        assert json.loads(v)["RELATIVE_PATH"] == "doc.pdf"
+
+    # metadata object form
+    meta = json.loads(row[0])
+    meta_row = df.select(func(parse_json(lit(json.dumps(meta)))).alias("f")).collect()[
+        0
+    ]
+    assert json.loads(meta_row[0])["RELATIVE_PATH"] == "doc.pdf"
+
+
+@_NO_LOCAL_TESTING_FILE
+def test_try_to_file_null_and_invalid(session, file_stage):
+    row = (
+        session.range(1)
+        .select(
+            try_to_file(f"@{file_stage}", "missing.pdf").alias("missing"),
+            try_to_file(f"@{file_stage}/missing.pdf").alias("missing_uri"),
+            try_to_file(lit(None).cast("string")).alias("null_input"),
+            try_to_file(parse_json(lit('{"STAGE": "x"}'))).alias("bad_metadata"),
+        )
+        .collect()[0]
+    )
+    assert all(v is None for v in row)
+
+    # to_file raises for the same invalid input
+    with pytest.raises(SnowparkSQLException):
+        session.range(1).select(to_file(f"@{file_stage}", "missing.pdf")).collect()
+
+
+@_NO_LOCAL_TESTING_FILE
+@pytest.mark.parametrize(
+    "pages, expected",
+    [
+        ([{"start": 0, "end": 1}], 1),
+        ([{"start": 1, "end": 3}], 2),
+        ([{"start": -1}], 1),
+        ([{"start": -2}], 2),
+        ([{"end": 2}], 2),
+        ([{"start": 1, "end": -1}], 1),
+        ([{"end": 1}, {"start": -1}], 2),
+        ([{}], 3),
+    ],
+)
+def test_fl_filter_pages(session, file_stage, pages, expected):
+
+    f = fl_filter_pages(to_file(f"@{file_stage}/doc.pdf"), pages)
+    result = (
+        session.range(1).select(ai_parse_document(f, mode="OCR").alias("r")).collect()
+    )
+    metadata = json.loads(result[0][0])["metadata"]
+    assert metadata["processedPageCount"] == expected
+
+
+@_NO_LOCAL_TESTING_FILE
+def test_fl_filter_pages_columns(session, file_stage):
+
+    df = session.create_dataframe(
+        [[f"@{file_stage}/doc.pdf", [{"start": 0, "end": 1}]]],
+        schema=["path", "pages"],
+    )
+    f = fl_filter_pages(to_file(col("path")), col("pages"))
+    result = df.select(ai_parse_document(f, mode="OCR").alias("r")).collect()
+    assert json.loads(result[0][0])["metadata"]["processedPageCount"] == 1

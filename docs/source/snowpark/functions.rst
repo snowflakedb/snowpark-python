@@ -221,6 +221,7 @@ Functions
     first_value
     flatten
     floor
+    fl_filter_pages
     fl_get_content_type
     fl_get_etag
     fl_get_file_type
@@ -235,6 +236,7 @@ Functions
     fl_is_document
     fl_is_image
     fl_is_video
+    format_string_template
     from_unixtime
     from_utc_timestamp
     function
@@ -433,6 +435,7 @@ Functions
     rpad
     rtrim
     rtrimmed_length
+    search
     second
     seq1
     seq2
@@ -465,6 +468,7 @@ Functions
     stddev_pop
     stddev_samp
     strip_null_value
+    strtok_split_to_table
     strtok_to_array
     struct
     st_area
@@ -577,6 +581,7 @@ Functions
     try_to_decfloat
     try_to_decimal
     try_to_double
+    try_to_file
     try_to_number
     try_to_numeric
     try_to_time

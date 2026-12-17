@@ -31,6 +31,7 @@ from snowflake.snowpark.mock._options import numpy, pandas
 from snowflake.snowpark.mock._snowflake_data_type import (
     _TIMESTAMP_TYPE_MAPPING,
     _TIMESTAMP_TYPE_TIMEZONE_MAPPING,
+    NUMBER_CONTEXT,
     ColumnEmulator,
     ColumnType,
     TableEmulator,
@@ -66,6 +67,7 @@ from ._util import (
     DECFLOAT_CONTEXT,
     convert_numeric_string_value_to_float_seconds,
     convert_snowflake_datetime_format,
+    like_match,
     process_string_time_with_fractional_seconds,
 )
 
@@ -283,6 +285,7 @@ def mock_max(column: ColumnEmulator) -> ColumnEmulator:
 
 def _sum(column: ColumnEmulator) -> ColumnEmulator:
     all_item_is_none = True
+    is_decimal = isinstance(column.sf_type.datatype, DecimalType)
     res = 0
     for data in column:
         if data is not None:
@@ -295,12 +298,15 @@ def _sum(column: ColumnEmulator) -> ColumnEmulator:
                 pass
             all_item_is_none = False
             try:
-                res += float(data)
+                if is_decimal:
+                    res = NUMBER_CONTEXT.add(res, Decimal(str(data)))
+                else:
+                    res += float(data)
             except ValueError as exc:
                 SnowparkLocalTestingException.raise_from_error(
                     exc, error_message=f"Numeric value '{data}' is not recognized."
                 )
-    if isinstance(column.sf_type.datatype, DecimalType):
+    if is_decimal:
         p, s = column.sf_type.datatype.precision, column.sf_type.datatype.scale
         new_type = DecimalType(min(38, p + 12), s)
     else:
@@ -752,15 +758,7 @@ def mock_to_decimal(
         [x] If the variant contains JSON null value, the output is NULL.
     """
 
-    def is_str_int(s):
-        if s[0] in ("-", "+"):
-            return s[1:].isdigit()
-        return s.isdigit()
-
-    def cast_as_float_convert_to_decimal(x: Union[Decimal, float, str, bool]):
-        # casting int of big value to float leads to precision loss
-        # e.g. float(9223372036854775807) = 9.223372036854776e+18
-        x = int(x) if is_str_int(str(x)) else float(x)
+    def cast_as_float_convert_to_decimal(x: float):
         if x in (math.inf, -math.inf, math.nan):
             SnowparkLocalTestingException.raise_from_error(
                 ValueError("Values of infinity and NaN cannot be converted to decimal")
@@ -771,13 +769,30 @@ def mock_to_decimal(
         remaining_decimal_len = min(precision - integer_part_len, scale)
         return Decimal(str(round(x, remaining_decimal_len)))
 
-    if isinstance(e.sf_type.datatype, (_NumericType, BooleanType, NullType)):
-        res = e.apply(
-            lambda x: try_convert(cast_as_float_convert_to_decimal, try_cast, x)
+    def convert_exactly_to_decimal(x: Union[Decimal, int, str, bool]):
+        value = Decimal(int(x) if isinstance(x, bool) else str(x))
+        if not value.is_finite():
+            SnowparkLocalTestingException.raise_from_error(
+                ValueError("Values of infinity and NaN cannot be converted to decimal")
+            )
+        integer_part_len = max(value.adjusted() + 1, 1)
+        if integer_part_len > precision:
+            raise SnowparkLocalTestingException(f"Numeric value '{x}' is out of range")
+        remaining_decimal_len = min(precision - integer_part_len, scale)
+        return value.quantize(
+            Decimal(1).scaleb(-remaining_decimal_len), context=NUMBER_CONTEXT
         )
+
+    def convert_to_decimal(x: Union[Decimal, float, str, bool]):
+        if isinstance(x, float):
+            return cast_as_float_convert_to_decimal(x)
+        return convert_exactly_to_decimal(x)
+
+    if isinstance(e.sf_type.datatype, (_NumericType, BooleanType, NullType)):
+        res = e.apply(lambda x: try_convert(convert_to_decimal, try_cast, x))
     elif isinstance(e.sf_type.datatype, (StringType, VariantType)):
         res = e.replace({"E": 0}).apply(
-            lambda x: try_convert(cast_as_float_convert_to_decimal, try_cast, x)
+            lambda x: try_convert(convert_to_decimal, try_cast, x)
         )
     else:
         SnowparkLocalTestingException.raise_from_error(
@@ -1661,6 +1676,19 @@ def mock_startswith(expr1: ColumnEmulator, expr2: ColumnEmulator):
     return res
 
 
+@patch("ilike")
+def mock_ilike(
+    expr: ColumnEmulator,
+    pattern: ColumnEmulator,
+    escape: Optional[ColumnEmulator] = None,
+):
+    escapes = escape if escape is not None else [None] * len(expr)
+    res = [like_match(x, p, e, True) for x, p, e in zip(expr, pattern, escapes)]
+    return ColumnEmulator(
+        res, sf_type=ColumnType(BooleanType(), True), dtype=object, index=expr.index
+    )
+
+
 @patch("endswith")
 def mock_endswith(expr1: ColumnEmulator, expr2: ColumnEmulator):
     res = [x.endswith(y) if x is not None else None for x, y in zip(expr1, expr2)]
@@ -2035,32 +2063,45 @@ def mock_date_trunc(part: str, datetime_expr: ColumnEmulator) -> ColumnEmulator:
 def mock_datediff(
     part: str, col1: ColumnEmulator, col2: ColumnEmulator
 ) -> ColumnEmulator:
-    from dateutil import relativedelta
-
     time_unit = unalias_datetime_part(part)
 
-    if time_unit in {
-        "week",
-        "day",
-        "hour",
-        "minute",
-        "second",
-        "millisecond",
-        "microsecond",
-    }:
+    if time_unit in {"year", "quarter", "month"}:
+        months_per_unit = {"year": 12, "quarter": 3, "month": 1}[time_unit]
+
+        def period_index(value):
+            return (value.year * 12 + value.month - 1) // months_per_unit
 
         def func(x, y):
-            return (y - x) // datetime.timedelta(**{f"{time_unit}s": 1})
+            return period_index(y) - period_index(x)
 
-    elif time_unit in {"year", "month"}:
-        if time_unit == "year":
-            denom = 12
-        else:
-            denom = 1
+    elif time_unit == "week":
 
         def func(x, y):
-            delta = relativedelta.relativedelta(y, x)
-            return ((delta.years * 12) + delta.months) // denom
+            # WEEK_START is not emulated; weeks start on Monday, its default.
+            start_week = x.toordinal() - x.weekday()
+            end_week = y.toordinal() - y.weekday()
+            return (end_week - start_week) // 7
+
+    elif time_unit == "day":
+
+        def func(x, y):
+            return y.toordinal() - x.toordinal()
+
+    elif time_unit in {"hour", "minute", "second", "millisecond", "microsecond"}:
+        step = datetime.timedelta(**{f"{time_unit}s": 1})
+
+        def truncate(value):
+            if not isinstance(value, datetime.datetime):
+                return value
+            time_in_hour = datetime.timedelta(
+                minutes=value.minute,
+                seconds=value.second,
+                microseconds=value.microsecond,
+            )
+            return value - (time_in_hour % step)
+
+        def func(x, y):
+            return (truncate(y) - truncate(x)) // step
 
     else:
         raise SnowparkLocalTestingException(

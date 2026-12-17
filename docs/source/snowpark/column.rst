@@ -42,6 +42,8 @@ Column
     Column.getItem
     Column.getName
     Column.get_name
+    Column.ilike
+    Column.ilike_any
     Column.in_
     Column.isNotNull
     Column.isNull
@@ -49,6 +51,8 @@ Column
     Column.is_null
     Column.isin
     Column.like
+    Column.like_all
+    Column.like_any
     Column.name
     Column.over
     Column.regexp
