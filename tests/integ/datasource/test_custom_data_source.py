@@ -308,7 +308,7 @@ def test_local_ingestion(session, fetch_with_process):
 def test_local_ingestion_small_batches(session):
     df = (
         session.read.format(RangeDataSource)
-        .options({"n": 7, "step": 7, "snowpark.fetch_size": 2})
+        .options({"n": 7, "step": 7, "snowpark.batch_size": 2})
         .load()
     )
     assert df.sort("id").collect() == _expected_range(7)

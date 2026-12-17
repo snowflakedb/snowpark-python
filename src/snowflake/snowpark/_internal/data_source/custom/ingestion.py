@@ -405,11 +405,11 @@ class CustomPartitionReader:
     ``DataSourceReader`` and converts the data to Arrow tables with the staging column types."""
 
     def __init__(
-        self, pickled_reader: bytes, schema: StructType, fetch_size: int
+        self, pickled_reader: bytes, schema: StructType, batch_size: int
     ) -> None:
         self.pickled_reader = pickled_reader
         self.schema = schema
-        self.fetch_size = fetch_size
+        self.batch_size = batch_size
         self._partition_idx = None
         # whether a Parquet buffer of the current partition was already produced
         self._produced_buffer = False
@@ -447,7 +447,7 @@ class CustomPartitionReader:
                     yield table
                 else:
                     rows.append(to_row_tuple(item, matcher))
-                    if len(rows) >= self.fetch_size:
+                    if len(rows) >= self.batch_size:
                         produced_output = True
                         yield rows_to_arrow_table(rows, matcher, partition_idx)
                         rows = []
@@ -641,7 +641,7 @@ def _local_ingestion(
             CustomPartitionReader,
             pickled_reader,
             schema,
-            engine_options.fetch_size,
+            engine_options.batch_size,
         ),
         partitions=pickled_partitions,
         max_workers=min(engine_options.max_workers, len(partitions)),

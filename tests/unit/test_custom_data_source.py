@@ -32,7 +32,7 @@ from snowflake.snowpark._internal.data_source.custom.ingestion import (
     _resolve_udtf_packages,
 )
 from snowflake.snowpark._internal.data_source.custom.options import (
-    DEFAULT_FETCH_SIZE,
+    DEFAULT_BATCH_SIZE,
     CaseInsensitiveDict,
     split_options,
 )
@@ -121,7 +121,7 @@ def test_split_options():
             "snowpark.secrets": {"cred": "my_secret"},
             "snowpark.max_workers": "4",
             "snowpark.fetch_with_process": "true",
-            "snowpark.fetch_size": 10,
+            "snowpark.batch_size": 10,
         }
     )
     assert dict(user) == {"path": "/a", "flag": "true", "num": "5", "none": None}
@@ -132,7 +132,7 @@ def test_split_options():
     assert engine.secrets == {"cred": "my_secret"}
     assert engine.max_workers == 4
     assert engine.fetch_with_process is True
-    assert engine.fetch_size == 10
+    assert engine.batch_size == 10
 
 
 def test_split_options_defaults():
@@ -141,7 +141,7 @@ def test_split_options_defaults():
     assert not engine.use_udtf_ingestion
     assert engine.max_workers >= 1
     assert engine.fetch_with_process is False
-    assert engine.fetch_size == DEFAULT_FETCH_SIZE
+    assert engine.batch_size == DEFAULT_BATCH_SIZE
 
 
 @pytest.mark.parametrize(
@@ -151,11 +151,11 @@ def test_split_options_defaults():
         ({"snowpark.max_workers": 0}, ValueError, "positive integer"),
         ({"snowpark.max_workers": "abc"}, TypeError, "must be an integer"),
         ({"snowpark.max_workers": 2.9}, ValueError, "snowpark.max_workers.*integer"),
-        ({"snowpark.fetch_size": float("nan")}, ValueError, "snowpark.fetch_size"),
-        ({"snowpark.fetch_size": True}, TypeError, "must be an integer"),
-        ({"snowpark.fetch_size": decimal.Decimal("2.9")}, ValueError, "integer"),
-        ({"snowpark.fetch_size": decimal.Decimal("NaN")}, ValueError, "integer"),
-        ({"snowpark.fetch_size": float("inf")}, ValueError, "integer"),
+        ({"snowpark.batch_size": float("nan")}, ValueError, "snowpark.batch_size"),
+        ({"snowpark.batch_size": True}, TypeError, "must be an integer"),
+        ({"snowpark.batch_size": decimal.Decimal("2.9")}, ValueError, "integer"),
+        ({"snowpark.batch_size": decimal.Decimal("NaN")}, ValueError, "integer"),
+        ({"snowpark.batch_size": float("inf")}, ValueError, "integer"),
         ({"snowpark.fetch_with_process": "yes"}, TypeError, "must be a boolean"),
         ({"snowpark.packages": 1}, TypeError, "list of strings"),
         ({"snowpark.packages": [1]}, TypeError, "list of strings"),
@@ -586,8 +586,8 @@ class _BatchReader(DataSourceReader):
             yield item
 
 
-def _partition_reader(reader, fetch_size=2):
-    return CustomPartitionReader(cloudpickle.dumps(reader), SCHEMA, fetch_size)
+def _partition_reader(reader, batch_size=2):
+    return CustomPartitionReader(cloudpickle.dumps(reader), SCHEMA, batch_size)
 
 
 @requires_pyarrow
@@ -727,7 +727,7 @@ def test_custom_partition_reader_user_errors_before_output_are_retried(error, tm
 def test_custom_partition_reader_pickle():
     reader = _partition_reader(_BatchReader([(1, "a")]))
     restored = pickle.loads(pickle.dumps(reader))
-    assert restored.fetch_size == 2
+    assert restored.batch_size == 2
 
 
 def test_dumps_unpicklable():

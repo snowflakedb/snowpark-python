@@ -20,7 +20,7 @@ from typing import (
 )
 
 ENGINE_OPTION_PREFIX = "snowpark."
-DEFAULT_FETCH_SIZE = 100000
+DEFAULT_BATCH_SIZE = 100000
 
 
 class CaseInsensitiveDict(dict):
@@ -82,7 +82,7 @@ class EngineOptions:
     secrets: Optional[Dict[str, str]] = None
     max_workers: Optional[int] = None
     fetch_with_process: bool = False
-    fetch_size: int = DEFAULT_FETCH_SIZE
+    batch_size: int = DEFAULT_BATCH_SIZE
 
     @property
     def use_udtf_ingestion(self) -> bool:
@@ -234,7 +234,7 @@ _ENGINE_OPTION_PARSERS = {
     "secrets": _parse_dict,
     "max_workers": _parse_positive_int,
     "fetch_with_process": _parse_bool,
-    "fetch_size": _parse_positive_int,
+    "batch_size": _parse_positive_int,
 }
 
 
