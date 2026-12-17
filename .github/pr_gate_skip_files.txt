@@ -1,1 +1,13 @@
 CHANGELOG.md
+README.md
+CONTRIBUTING.md
+snowpark_style_guide.md
+docs/README.md
+demo/mcp/README.md
+scripts/conda_build_verification/README.md
+scripts/release/readme.md
+.github/pull_request_template.md
+.github/ISSUE_TEMPLATE/BUG_REPORT.md
+.github/ISSUE_TEMPLATE/FEATURE_REQUEST.md
+.github/ISSUE_TEMPLATE/LOCAL_TESTING_BUG_REPORT.md
+.github/ISSUE_TEMPLATE/LOCAL_TESTING_FEATURE_REQUEST.md
