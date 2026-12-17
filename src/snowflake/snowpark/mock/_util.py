@@ -5,6 +5,7 @@
 from decimal import ROUND_HALF_UP, Context
 import math
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -75,7 +76,19 @@ escape_regex_special_characters_map = {
 }
 
 
-def convert_wildcard_to_regex(wildcard: str):
+def convert_wildcard_to_regex(wildcard: str, escape: Optional[str] = None):
+    if escape:
+        # An escaped character (including the escape character itself) is matched literally.
+        out, i = [], 0
+        while i < len(wildcard):
+            if wildcard[i] == escape and i + 1 < len(wildcard):
+                out.append(f"<snowflake-like-escaped-{ord(wildcard[i + 1])}>")
+                i += 2
+            else:
+                out.append(wildcard[i])
+                i += 1
+        wildcard = "".join(out)
+
     # convert regex in wildcard
     for k, v in regex_special_characters_map.items():
         wildcard = wildcard.replace(k, v)
@@ -88,8 +101,53 @@ def convert_wildcard_to_regex(wildcard: str):
     for k, v in escape_regex_special_characters_map.items():
         wildcard = wildcard.replace(k, v)
 
+    if escape:
+        wildcard = re.sub(
+            r"<snowflake-like-escaped-(\d+)>",
+            lambda m: re.escape(chr(int(m.group(1)))),
+            wildcard,
+        )
+
     wildcard = f"^{wildcard}$"
     return wildcard
+
+
+def _is_null(x: Any) -> bool:
+    return x is None or (isinstance(x, float) and math.isnan(x)) or x is pd.NA
+
+
+def like_match(
+    value: Any,
+    pattern: Any,
+    escape: Optional[str] = None,
+    case_insensitive: bool = False,
+) -> Optional[bool]:
+    """Evaluate ``value [I]LIKE pattern [ESCAPE escape]``; returns None if value or pattern is NULL."""
+    if _is_null(value) or _is_null(pattern):
+        return None
+    flags = re.DOTALL | (re.IGNORECASE if case_insensitive else 0)
+    regex = convert_wildcard_to_regex(
+        str(pattern), None if _is_null(escape) else str(escape)
+    )
+    return re.match(regex, str(value), flags=flags) is not None
+
+
+def like_any_all(
+    value: Any,
+    patterns: Iterable[Any],
+    escape: Optional[str],
+    case_insensitive: bool,
+    is_all: bool,
+) -> Optional[bool]:
+    """Three-valued ``[I]LIKE ANY|ALL``."""
+    results = [like_match(value, p, escape, case_insensitive) for p in patterns]
+    if is_all:
+        if any(r is False for r in results):
+            return False
+        return None if any(r is None for r in results) else True
+    if any(r is True for r in results):
+        return True
+    return None if any(r is None for r in results) else False
 
 
 def custom_comparator(ascend: bool, null_first: bool, pandas_series: "pd.Series"):

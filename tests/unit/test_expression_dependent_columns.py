@@ -37,6 +37,7 @@ from snowflake.snowpark._internal.analyzer.expression import (
     FunctionExpression,
     InExpression,
     Like,
+    LikeAnyAll,
     ListAgg,
     Literal,
     MultipleExpression,
@@ -181,6 +182,26 @@ def test_like():
     b = Like(UnresolvedAttribute("a"), UnresolvedAttribute("a"))
     assert b.dependent_column_names() == {"a"}
     assert b.dependent_column_names_with_duplication() == ["a", "a"]
+
+
+def test_like_any_all():
+    a = LikeAnyAll(
+        UnresolvedAttribute("a"),
+        "LIKE ANY",
+        [UnresolvedAttribute("b"), Literal("x%")],
+        UnresolvedAttribute("c"),
+    )
+    assert a.dependent_column_names() == {"a", "b", "c"}
+    assert a.dependent_column_names_with_duplication() == ["a", "b", "c"]
+
+    # with duplication and without escape
+    b = LikeAnyAll(
+        UnresolvedAttribute("a"),
+        "LIKE ALL",
+        [UnresolvedAttribute("a"), UnresolvedAttribute("b")],
+    )
+    assert b.dependent_column_names() == {"a", "b"}
+    assert b.dependent_column_names_with_duplication() == ["a", "a", "b"]
 
 
 def test_list_agg():
