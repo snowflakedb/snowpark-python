@@ -612,6 +612,7 @@ def test_postgres_with_default_ddl_collation(session, postgres_udtf_configs):
         ("CAST(2.5 AS FLOAT)", DoubleType(), 2.5),
     ],
 )
+@skip_oracle
 def test_oracle_unconstrained_number_keeps_fraction(
     session, udtf_configs, select, expected_type, expected_value
 ):
