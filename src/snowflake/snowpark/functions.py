@@ -13721,11 +13721,10 @@ def ai_extract(
           (e.g., 'City, street, ZIP' instead of 'What is the address?')
         - To extract a list, use the JSON Schema format with ``'type': 'array'``
         - Maximum of 100 features can be extracted
-        - With cross-region inference: documents up to 1,000 pages; up to 25,000 output tokens per
-          50-page window for tables, and up to 25,000 output tokens shared across groups of up to 10
-          entity/list questions per window
-        - Without cross-region inference: documents up to 125 pages; up to 512 output tokens per
-          entity question and 4,096 output tokens per table question
+        - Documents up to 1,000 pages with cross-region inference (125 pages without)
+        - Output token limits depend on cross-region inference availability (512 tokens per entity
+          question and 4,096 per table question without cross-region inference; higher limits with
+          cross-region inference — see the Snowflake ``AI_EXTRACT`` SQL reference)
 
         Supported file formats: PDF, PNG, PPT, PPTX, EML, DOC, DOCX, JPEG, JPG, HTM, HTML, TEXT, TXT, TIF, TIFF, BMP, GIF, WEBP, MD
         Files must be less than 100 MB in size.
