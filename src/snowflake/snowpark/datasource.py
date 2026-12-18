@@ -64,6 +64,39 @@ Example::
     >>> df.sort("id").collect()
     [Row(ID=0, LABEL='row 0'), Row(ID=1, LABEL='row 1'), Row(ID=2, LABEL='row 2'), Row(ID=3, LABEL='row 3'), Row(ID=4, LABEL='row 4')]
 
+**PySpark data sources**: Snowpark doesn't depend on PySpark, but it can read data sources
+written against ``pyspark.sql.datasource``, such as third-party PySpark data source libraries.
+Any class that follows the :class:`DataSourceLike` protocol can be passed to
+:meth:`DataSourceRegistration.register` or :meth:`DataFrameReader.format()
+<snowflake.snowpark.DataFrameReader.format>`, so a ``pyspark.sql.datasource.DataSource``
+subclass works as is. For these data sources:
+
+- ``reader()`` receives the ``pyspark.sql.types.StructType`` that ``schema()`` returned, unchanged.
+  A schema from a DDL string, returned by ``schema()`` or passed to
+  :meth:`DataFrameReader.schema() <snowflake.snowpark.DataFrameReader.schema>`, follows the
+  rules of Spark (names quoted with backticks are plain names if they are identifiers, and
+  case-sensitive otherwise) and is converted instead, as is a Snowpark ``StructType`` passed to
+  ``DataFrameReader.schema()``. ``CHAR(n)`` and ``VARCHAR(n)`` types of converted schemas are passed
+  as plain ``StringType``.
+- String collations, such as ``StringType("UTF8_LCASE")``, are not kept: the column is a plain
+  ``STRING``, so comparisons in Snowflake don't use the collation. Values longer than the length of a
+  ``CHAR(n)`` or ``VARCHAR(n)`` column raise an error.
+- ``TIMESTAMP`` in DDL strings and ``pyspark.sql.types.TimestampType`` are read as ``TIMESTAMP_LTZ``,
+  following Spark. A ``TimestampType()`` without a time zone in a Snowpark ``StructType`` is
+  ``TIMESTAMP_NTZ``, for the column and for the schema that ``reader()`` receives. ``TIME`` columns
+  need PySpark 4.1 or later.
+- ``DayTimeIntervalType`` and ``YearMonthIntervalType`` are supported, but ``CalendarIntervalType``
+  and ``NullType`` aren't.
+- ``pyspark.sql.Row`` and ``pyspark.sql.types.VariantVal`` values are supported in ``read()``. A
+  ``VariantVal`` holding JSON ``null`` is read as SQL ``NULL``.
+- Field names that differ only in case, such as ``a`` and ``A``, are rejected, also in nested
+  structs, unlike in Spark, because Snowflake names are case-insensitive unless quoted.
+- In server-side ingestion, the ``pyspark`` package is added to ``snowpark.packages`` automatically.
+  Installed libraries that define the data source, such as ``pyspark-data-sources``, and their
+  dependencies must also be available in the UDTF: add them to ``snowpark.packages`` (with
+  ``snowpark.artifact_repository`` for packages from PyPI), or upload them with ``snowpark.imports``.
+  Classes defined in your own local modules are uploaded automatically.
+
 Only batch reads are supported. Streaming readers and writers are not. Like
 :meth:`DataFrameReader.dbapi() <snowflake.snowpark.DataFrameReader.dbapi>`, custom data sources are
 not supported in local testing: :meth:`~snowflake.snowpark.DataFrameReader.load` raises ``NotImplementedError``
@@ -234,12 +267,25 @@ class DataSourceReader(ABC):
         extra or duplicated name raises an error. Like in PySpark, values of any type are
         converted into ``STRING`` columns with ``str()``, except that booleans become ``true`` or ``false``.
 
+        Interval columns (``DayTimeIntervalType`` and ``YearMonthIntervalType``, but not inside
+        arrays, maps or structs) take ``datetime.timedelta`` or ``numpy.timedelta64`` values for day-time
+        intervals, and an ``int`` number of months for year-month intervals. Like casts in Snowflake,
+        a value is truncated to the fields of its column type, so 2 days and 10.5 hours are read as 2
+        days and 10 hours into ``DayTimeIntervalType(DayTimeIntervalType.DAY, DayTimeIntervalType.HOUR)``.
+
+        For ``ARRAY``, ``MAP`` and ``STRUCT`` columns, also nested ones and the ones in Arrow data,
+        Snowpark checks the kind of each value (a list, a dict, or a dict, ``Row`` or tuple for
+        structs) and the names of struct fields, but not the types of the elements. Struct field names are
+        matched like the names of rows, and written like the schema has them. A name that isn't a
+        field is an error, and a field without a value is ``NULL``.
+
         The columns of a ``RecordBatch`` or ``Table`` are matched to the schema by name only, the
         same way, and must be exactly the schema fields. Like in PySpark, Arrow data is not
         converted between kinds of types, so a column type must match the schema type. Only lossless
         widenings are accepted: integers of any width for integer columns, and also for decimal
         columns if the values fit; floats of any width for float columns; ``string`` or ``large_string``
-        for ``STRING``. Dictionary and view types are decoded, and a ``null`` column fits any column.
+        for ``STRING``; ``duration`` for day-time intervals; integers (months) for year-month intervals.
+        Dictionary and view types are decoded, and a ``null`` column fits any column.
 
         Args:
             partition: One of the partitions returned by :meth:`partitions`, or ``None`` if there
@@ -250,7 +296,8 @@ class DataSourceReader(ABC):
 
 @runtime_checkable
 class DataSourceReaderLike(Protocol):
-    """The protocol of a data source reader. :class:`DataSourceReader` implements it.
+    """The protocol of a data source reader. :class:`DataSourceReader` and
+    ``pyspark.sql.datasource.DataSourceReader`` implement it.
 
     ``partitions()`` is optional and defaults to a single partition, and ``read()`` is called with ``None``, like in PySpark.
     """
@@ -261,7 +308,10 @@ class DataSourceReaderLike(Protocol):
 
 @runtime_checkable
 class DataSourceLike(Protocol):
-    """The protocol of a custom data source class. :class:`DataSource` implements it."""
+    """The protocol of a custom data source class. :class:`DataSource` and
+    ``pyspark.sql.datasource.DataSource`` implement it, so Snowpark accepts data sources written
+    with PySpark without depending on PySpark.
+    """
 
     def __init__(self, options: Dict[str, str]) -> None:
         ...  # pragma: no cover
@@ -297,7 +347,7 @@ class DataSourceRegistration:
 
         Args:
             data_source: A subclass of :class:`DataSource`, or another class that follows
-                :class:`DataSourceLike`.
+                :class:`DataSourceLike`, such as a ``pyspark.sql.datasource.DataSource`` subclass.
         """
         name = _validate_data_source_class(data_source)
         with self._lock:
@@ -329,15 +379,15 @@ def _validate_data_source_class(data_source: Any, allow_reserved: bool = False) 
     """Validates a custom data source class and returns its canonical (lower-case) format name.
     A class that is passed directly to ``format()`` isn't looked up by name, so it may have a
     reserved name."""
-    # duck-typed, so that any class that follows the DataSourceLike protocol is accepted
+    # duck-typed, so that PySpark data sources are accepted without importing PySpark
     if not (
         isinstance(data_source, type)
         and callable(getattr(data_source, "name", None))
         and callable(getattr(data_source, "reader", None))
     ):
         raise TypeError(
-            "A custom data source must be a subclass of snowflake.snowpark.datasource.DataSource, "
-            f"got {data_source!r}."
+            "A custom data source must be a subclass of snowflake.snowpark.datasource.DataSource "
+            f"or pyspark.sql.datasource.DataSource, got {data_source!r}."
         )
     name = data_source.name()
     if not isinstance(name, str) or not name.strip():
