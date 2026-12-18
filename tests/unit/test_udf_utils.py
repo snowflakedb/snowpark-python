@@ -693,3 +693,63 @@ def test_generate_anonymous_python_sp_sql_free_threaded_runtime_version(
         raw_imports=None,
     )
     assert f"RUNTIME_VERSION='{free_threaded_runtime_version}'" in sql
+
+
+@pytest.mark.parametrize(
+    "object_type, registration_type, keyword",
+    [
+        (TempObjectType.FUNCTION, RegistrationType.UDF, "FUNCTION"),
+        (TempObjectType.PROCEDURE, RegistrationType.SPROC, "PROCEDURE"),
+    ],
+)
+@pytest.mark.parametrize(
+    "comment, escaped_comment",
+    [
+        pytest.param("plain comment", "plain comment", id="plain"),
+        pytest.param("O'Brien", "O''Brien", id="apostrophe"),
+        pytest.param(
+            "C:\\temp\\", "C:\\\\temp\\\\", id="windows_path_trailing_backslash"
+        ),
+        pytest.param("line\\nbreak", "line\\\\nbreak", id="literal_backslash_n"),
+        pytest.param("", "", id="empty"),
+        pytest.param(None, None, id="omitted"),
+    ],
+)
+def test_create_python_udf_or_sp_comment_on_sql_escaping(
+    mock_session,
+    mock_server_connection,
+    object_type,
+    registration_type,
+    keyword,
+    comment,
+    escaped_comment,
+):
+    mock_session._conn = mock_server_connection
+    mock_session._runtime_version_from_requirement = None
+    with mock.patch.object(mock_session, "_run_query") as mock_run_query:
+        create_python_udf_or_sp(
+            session=mock_session,
+            func=lambda: None,
+            return_type=StringType(),
+            input_args=[],
+            opt_arg_defaults=[],
+            handler="",
+            object_type=object_type,
+            object_name="my_obj",
+            all_imports="",
+            all_packages="",
+            raw_imports=None,
+            registration_type=registration_type,
+            is_permanent=True,
+            replace=False,
+            if_not_exists=False,
+            comment=comment,
+        )
+    assert mock_run_query.call_count == (1 if comment is None else 2)
+    comment_queries = [call.args[0] for call in mock_run_query.call_args_list[1:]]
+    expected = (
+        []
+        if escaped_comment is None
+        else [f"COMMENT ON {keyword} my_obj() IS '{escaped_comment}'"]
+    )
+    assert comment_queries == expected

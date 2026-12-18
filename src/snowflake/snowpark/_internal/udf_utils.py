@@ -51,7 +51,7 @@ from snowflake.snowpark._internal.type_utils import (
 from snowflake.snowpark._internal.utils import (
     STAGE_PREFIX,
     TempObjectType,
-    escape_single_quotes,
+    escape_quotes_and_backslashes,
     get_python_runtime_version,
     get_udf_upload_prefix,
     is_single_quoted,
@@ -1653,7 +1653,7 @@ HANDLER='{handler}'{execute_as_sql}
     )
     if comment is not None:
         object_signature_sql = f"{object_name}({','.join(input_sql_types)})"
-        comment = escape_single_quotes(comment)
+        comment = escape_quotes_and_backslashes(comment)
         comment_query = f"COMMENT ON {object_type.value.split('_')[-1]} {object_signature_sql} IS '{comment}'"
         session._run_query(
             comment_query,
