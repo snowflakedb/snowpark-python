@@ -316,6 +316,13 @@ _PLAIN_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*", re.ASCII)
 _SPARK_DDL_COLLATE = re.compile(r"(?<=[A-Za-z0-9_)>])\s+collate\s+\w+(?:\.\w+)*", re.I)
 
 
+# DECIMAL, DEC and NUMERIC without precision are DECIMAL(10, 0) in Spark, but (38, 0) in Snowflake.
+# They are types, and not names, if nothing that starts a type follows them.
+_SPARK_BARE_DECIMAL = re.compile(
+    r"(?<![\w$.])(?:decimal|dec|numeric)(?=\s*(?:$|,|>|\)|not\b|comment\b))", re.I
+)
+
+
 def spark_ddl_to_snowflake_ddl(ddl: str) -> str:
     """Converts a Spark DDL string to the syntax that the DDL parser of Snowpark understands.
 
@@ -323,14 +330,15 @@ def spark_ddl_to_snowflake_ddl(ddl: str) -> str:
     are written unquoted if they are plain identifiers, like Spark's unquoted names, and as
     double-quoted names that keep their spelling otherwise. A doubled backtick inside a name is a
     literal backtick. Collations, such as ``string collate UTF8_LCASE``, are removed, like in the
-    JSON path. Quotes inside string literals are not identifiers."""
+    JSON path, and ``decimal`` without a precision is ``decimal(10, 0)``. Quotes inside string literals are not identifiers."""
     result = []
     plain = (
         []
     )  # the text outside quoted names and literals, which is searched for collations
 
     def flush() -> None:
-        result.append(_SPARK_DDL_COLLATE.sub("", "".join(plain)))
+        text = _SPARK_DDL_COLLATE.sub("", "".join(plain))
+        result.append(_SPARK_BARE_DECIMAL.sub("decimal(10, 0)", text))
         plain.clear()
 
     i = 0
@@ -383,16 +391,19 @@ def spark_ddl_to_snowflake_ddl(ddl: str) -> str:
     return "".join(result)
 
 
-def with_spark_timestamp_semantics(schema: StructType) -> StructType:
+def with_spark_timestamp_semantics(
+    schema: StructType, default_tz: TimestampTimeZone = TimestampTimeZone.LTZ
+) -> StructType:
     """Spark's TIMESTAMP has local time zone semantics, so a plain TIMESTAMP in the DDL string
-    of a PySpark data source is read as TIMESTAMP_LTZ, also inside arrays, maps and structs."""
+    of a PySpark data source is read as TIMESTAMP_LTZ, also inside arrays, maps and structs.
+    ``default_tz`` is the time zone of the types that have none."""
 
     def convert(datatype: DataType) -> DataType:
         if (
             isinstance(datatype, TimestampType)
             and datatype.tz == TimestampTimeZone.DEFAULT
         ):
-            return TimestampType(TimestampTimeZone.LTZ)
+            return TimestampType(default_tz)
         if isinstance(datatype, ArrayType) and datatype.element_type is not None:
             return ArrayType(
                 convert(datatype.element_type),

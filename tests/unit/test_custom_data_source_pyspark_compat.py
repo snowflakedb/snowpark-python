@@ -734,7 +734,7 @@ def test_spark_timestamp_semantics_apply_to_ddl_strings_only():
     )
     _, _, _, schema, *_ = _read_with_mock_session(UserSparkSource, snowpark_schema)
     assert [f.datatype for f in schema.fields] == [
-        TimestampType(),
+        TimestampType(TimestampTimeZone.NTZ),
         TimestampType(TimestampTimeZone.NTZ),
     ]
 
@@ -863,3 +863,75 @@ def test_interval_ddl_strings():
         YearMonthIntervalType(0, 0),
         DecimalType(10, 0),
     ]
+
+
+@pytest.mark.parametrize(
+    "ddl, expected",
+    [
+        ("a decimal", "a decimal(10, 0)"),
+        ("a DEC, b Numeric NOT NULL", "a decimal(10, 0), b decimal(10, 0) NOT NULL"),
+        (
+            "a array<decimal>, m map<string, decimal>, s struct<x: decimal>",
+            "a array<decimal(10, 0)>, m map<string, decimal(10, 0)>, "
+            "s struct<x: decimal(10, 0)>",
+        ),
+        ("a decimal COMMENT 'decimal'", "a decimal(10, 0) COMMENT 'decimal'"),
+        (
+            "a decimal(5), b decimal(5, 2), c number",
+            "a decimal(5), b decimal(5, 2), c number",
+        ),
+        ("decimal int, `numeric` string", "decimal int, numeric string"),
+        ("a int, decimal decimal", "a int, decimal decimal(10, 0)"),
+    ],
+)
+def test_bare_decimals_follow_spark(ddl, expected):
+    assert pyspark_compat.spark_ddl_to_snowflake_ddl(ddl) == expected
+
+
+def test_reader_receives_decimal_10_0_for_bare_decimal():
+    class DecimalSource(UserSparkSource):
+        def schema(self):
+            return "a decimal, b decimal(5, 2)"
+
+    _, reader, _, schema, *_ = _read_with_mock_session(DecimalSource)
+    assert [f.datatype for f in schema.fields] == [
+        DecimalType(10, 0),
+        DecimalType(5, 2),
+    ]
+    assert [f["type"] for f in reader.schema.jsonValue()["fields"]] == [
+        "decimal(10,0)",
+        "decimal(5,2)",
+    ]
+
+
+def test_default_timestamps_of_snowpark_schemas_are_ntz_for_pyspark_sources():
+    snowpark_schema = StructType(
+        [
+            StructField("a", TimestampType()),
+            StructField("b", ArrayType(TimestampType())),
+            StructField("c", TimestampType(TimestampTimeZone.TZ)),
+        ]
+    )
+    _, reader, _, schema, *_ = _read_with_mock_session(UserSparkSource, snowpark_schema)
+    ntz = TimestampType(TimestampTimeZone.NTZ)
+    assert schema.fields[0].datatype == ntz
+    assert schema.fields[1].datatype == ArrayType(ntz)
+    assert schema.fields[2].datatype == TimestampType(TimestampTimeZone.TZ)
+    # the reader's schema agrees with the column
+    types = [f["type"] for f in reader.schema.jsonValue()["fields"]]
+    assert types[0] == "timestamp_ntz"
+    assert types[1]["elementType"] == "timestamp_ntz"
+
+
+def test_deferred_ddl_errors_are_not_recorded_in_the_ast():
+    from snowflake.snowpark.dataframe_reader import DataFrameReader
+
+    reader = DataFrameReader(mock.MagicMock(), _emit_ast=False)
+    with mock.patch(
+        "snowflake.snowpark.dataframe_reader.build_proto_from_struct_type"
+    ) as build:
+        reader._ast = mock.MagicMock()
+        reader.schema("a string collate UTF8_LCASE")
+        build.assert_not_called()
+        reader.schema("a int")
+        build.assert_called_once()

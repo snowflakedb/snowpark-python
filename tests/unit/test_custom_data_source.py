@@ -54,6 +54,7 @@ from snowflake.snowpark.types import (
     DecimalType,
     DoubleType,
     GeographyType,
+    IntegerType,
     LongType,
     MapType,
     StringType,
@@ -1942,7 +1943,7 @@ def test_json_dumps_without_decimals_is_unchanged():
     value = {
         "t": datetime.datetime(2024, 1, 2, 3),
         "b": b"\x01",
-        "f": [1.5, float("nan")],
+        "f": [1.5, 2.5],
         "u": "é",
         1: None,
     }
@@ -3206,7 +3207,7 @@ def test_numpy_and_pandas_intervals():
     )
     assert _day_time(pd.Timedelta(-1, "ns")) == "-0 00:00:00.000000001"
     assert _day_time(pd.Timedelta(hours=1)) == "0 01:00:00.000000"
-    with pytest.raises(ValueError, match="timedelta"):
+    with pytest.raises(ValueError, match="use None"):
         _day_time(pd.NaT)
 
 
@@ -3568,3 +3569,59 @@ def test_struct_fast_paths_are_equivalent_to_the_matching_rules():
         for _ in range(2):
             with pytest.raises(ValueError):
                 _struct_json(bad, schema)
+
+
+@pytest.mark.parametrize(
+    "datatype",
+    [
+        DateType(),
+        TimeType(),
+        TimestampType(),
+        LongType(),
+        IntegerType(),
+        DecimalType(10, 2),
+        DoubleType(),
+        DayTimeIntervalType(),
+        YearMonthIntervalType(),
+    ],
+)
+def test_pandas_missing_value_markers_are_rejected(datatype):
+    pd = pytest.importorskip("pandas")
+    converters = [
+        conversion._value_converter(datatype),
+        conversion._udtf_converter(datatype),
+    ]
+    for converter in converters:
+        for marker in (pd.NaT, pd.NA):
+            with pytest.raises(ValueError, match="use None for NULL values"):
+                converter(marker)
+    # also through the rows of the UDTF, which name the column
+    schema = StructType([StructField("C", datatype)])
+    with pytest.raises(SnowparkDataframeReaderException, match="column C"):
+        convert_row((pd.NaT,), udtf_row_converters(schema), schema.fields, 0)
+
+
+def test_nan_and_infinity_are_rejected_in_semi_structured_columns():
+    schema_types = [
+        VariantType(),
+        ArrayType(DoubleType()),
+        MapType(StringType(), DoubleType()),
+        StructType([StructField("X", DoubleType())]),
+    ]
+    values = [
+        float("nan"),
+        [float("inf")],
+        {"k": float("-inf")},
+        {"X": float("nan")},
+    ]
+    for datatype, value in zip(schema_types, values):
+        converter = conversion._semi_structured_converter(datatype)
+        with pytest.raises(ValueError, match="NaN and infinity"):
+            converter(value)
+    # decimals next to the floats are written through another code path
+    converter = conversion._semi_structured_converter(ArrayType())
+    with pytest.raises(ValueError, match="NaN and infinity"):
+        converter([decimal.Decimal(1), float("nan")])
+    # DOUBLE columns still hold them
+    assert conversion._value_converter(DoubleType())(float("nan")) != 0
+    assert converter([1.5, None]) == "[1.5, null]"

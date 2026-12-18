@@ -1008,7 +1008,9 @@ class DataFrameReader:
                 ``TIMESTAMP_TYPE_MAPPING`` of the session, and ``COMMENT '...'`` after a
                 column is accepted. For data sources written with PySpark, the DDL string
                 follows the rules of Spark instead, such as backtick-quoted names and
-                ``TIMESTAMP`` being ``TIMESTAMP_LTZ``.
+                ``TIMESTAMP`` being ``TIMESTAMP_LTZ``. A string that only Spark's rules accept,
+                such as one with a collation, raises its error when a reader of another format
+                uses the schema, not in this method.
 
                 The type names in a DDL string map to Snowpark types as follows:
 
@@ -1048,8 +1050,9 @@ class DataFrameReader:
                     raise exc
                 schema, error = spark_schema, exc
 
-        # AST.
-        if _emit_ast and self._ast is not None:
+        # AST. The schema of a deferred error is not recorded: readers of other formats, which
+        # replay the AST, don't accept it, and custom data sources record the table they ingest into.
+        if _emit_ast and self._ast is not None and error is None:
             build_proto_from_struct_type(schema, self._ast.dataframe_reader.schema)
 
         self._user_schema = schema

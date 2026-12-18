@@ -391,9 +391,20 @@ def _json_dumps_exact_decimals(value: Any) -> str:
     if isinstance(value, (list, tuple)):
         return "[" + ", ".join(_json_dumps_exact_decimals(v) for v in value) + "]"
     if value is None or isinstance(value, (str, int, float)):
-        return json.dumps(value)
+        return _dumps_json(value)
     # the other types are converted by the encoder, whose result may contain decimals
     return _json_dumps_exact_decimals(PythonObjJSONEncoder().default(value))
+
+
+def _dumps_json(value: Any, **kwargs: Any) -> str:
+    try:
+        return json.dumps(value, allow_nan=False, **kwargs)
+    except ValueError as exc:
+        if "Out of range float" in str(exc):
+            raise ValueError(
+                "NaN and infinity can't be stored in semi-structured columns"
+            ) from None
+        raise
 
 
 def _json_dumps(value: Any) -> Optional[str]:
@@ -403,7 +414,7 @@ def _json_dumps(value: Any) -> Optional[str]:
         return None
     if _contains_decimal(value):
         return _json_dumps_exact_decimals(value)
-    return json.dumps(value, cls=PythonObjJSONEncoder)
+    return _dumps_json(value, cls=PythonObjJSONEncoder)
 
 
 # The formats of Python 3.10's fromisoformat(), which are the only ones that every supported Python
@@ -421,7 +432,17 @@ _TIMESTAMP_PATTERN = re.compile(
 )
 
 
+def _reject_missing_marker(value: Any, kind: str) -> None:
+    """pandas.NaT is a datetime, which would be staged as a date or timestamp, and pandas.NA and
+    NaT are not numbers, so they can't be accepted or mistaken for NULL."""
+    if type(value).__name__ in ("NaTType", "NAType") and type(
+        value
+    ).__module__.startswith("pandas"):
+        raise ValueError(f"{value!r} is not {kind}, use None for NULL values")
+
+
 def _to_date(value: Any) -> Any:
+    _reject_missing_marker(value, "a date")
     # integers and floats are not days since the epoch
     if isinstance(value, datetime.datetime):
         return value.date()
@@ -436,6 +457,7 @@ def _to_date(value: Any) -> Any:
 
 
 def _to_time(value: Any) -> Any:
+    _reject_missing_marker(value, "a time")
     # datetimes (timestamps), integers and floats are not times
     if isinstance(value, datetime.time):
         return value
@@ -496,11 +518,9 @@ def _check_timestamp_string(value: str) -> None:
 
 
 def _check_timestamp_input(value: Any) -> None:
+    _reject_missing_marker(value, "a timestamp")
     if isinstance(value, str):
         _check_timestamp_string(value)
-    elif type(value).__name__ == "NaTType":
-        # pandas.NaT is a datetime whose isoformat() is 'NaT'
-        raise ValueError(f"{value!r} is not a timestamp, use None for NULL values")
     elif not isinstance(value, datetime.date):
         raise ValueError(f"{value!r} is not a datetime, date or timestamp string")
 
@@ -576,6 +596,7 @@ _NUMPY_TIMEDELTA_UNIT_NANOS = {
 
 
 def _to_day_time_nanos(value: Any) -> int:
+    _reject_missing_marker(value, "a time delta")
     if isinstance(value, datetime.timedelta):
         micros = (value.days * 86400 + value.seconds) * 10**6 + value.microseconds
         # pandas.Timedelta has nanoseconds, which are the sub-microsecond part of the value
@@ -600,6 +621,7 @@ def _to_day_time_nanos(value: Any) -> int:
 
 
 def _to_months(value: Any) -> int:
+    _reject_missing_marker(value, "a number of months")
     if isinstance(value, numbers.Integral) and not _is_bool(value):
         return int(value)
     raise ValueError(
@@ -624,6 +646,7 @@ def _decimal_converter(precision: int, scale: int) -> Callable[[Any], Any]:
     )
 
     def convert(value: Any) -> Any:
+        _reject_missing_marker(value, "a number")
         if _is_bool(value):
             raise ValueError(f"{value!r} is not a number")
         if isinstance(value, (bytes, bytearray, memoryview)):
@@ -663,6 +686,7 @@ def _check_int64(original: Any, result: int) -> int:
 def _to_integer(value: Any) -> Any:
     # pyarrow silently truncates fractions like 1.7 when it converts them to integers, and
     # rejects strings. Booleans (also numpy's) are loaded as 0 and 1.
+    _reject_missing_marker(value, "an integer")
     if isinstance(value, (str, bytes)):
         raise ValueError(f"{value!r} is not an integer")
     if _is_bool(value):
@@ -740,6 +764,7 @@ def _to_bool(value: Any) -> Any:
 
 def _to_float(value: Any) -> Any:
     # pyarrow rejects decimals and strings, and booleans are not numbers here
+    _reject_missing_marker(value, "a number")
     if isinstance(value, (str, bytes)) or _is_bool(value):
         raise ValueError(f"{value!r} is not a number")
     if isinstance(value, (decimal.Decimal, numbers.Real)) and not isinstance(

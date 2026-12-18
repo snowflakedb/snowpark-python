@@ -85,7 +85,12 @@ from snowflake.snowpark._internal.utils import (
 )
 from snowflake.snowpark.datasource import DataSourceLike, InputPartition
 from snowflake.snowpark.exceptions import SnowparkDataframeReaderException
-from snowflake.snowpark.types import LongType, StructField, StructType
+from snowflake.snowpark.types import (
+    LongType,
+    StructField,
+    StructType,
+    TimestampTimeZone,
+)
 
 if TYPE_CHECKING:
     import pyarrow
@@ -551,6 +556,11 @@ def read_custom_data_source(
         raise TypeError(
             f"{data_source_cls.__name__}.schema() must return a StructType or a DDL string, got {schema!r}."
         )
+    if is_pyspark_source:
+        # a TIMESTAMP of a Snowpark schema follows the TIMESTAMP_TYPE_MAPPING of the session, which
+        # the reader's schema can't know without a query, so it is TIMESTAMP_NTZ, the default of
+        # the parameter, for the column and the reader's schema
+        schema = with_spark_timestamp_semantics(schema, TimestampTimeZone.NTZ)
     validate_schema(schema)
     if reader_schema is None:
         reader_schema = to_pyspark_struct_type(schema) if is_pyspark_source else schema
