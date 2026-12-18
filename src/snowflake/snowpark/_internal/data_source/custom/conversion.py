@@ -428,6 +428,10 @@ def _reject_missing_marker(value: Any, kind: str) -> None:
 
 def _to_date(value: Any) -> Any:
     _reject_missing_marker(value, "a date")
+    if _is_numpy_datetime64(value):
+        _check_numpy_datetime64(value)
+        # like datetimes, the time is dropped
+        return value.astype("datetime64[D]").item()
     # integers and floats are not days since the epoch
     if isinstance(value, datetime.datetime):
         return value.date()
@@ -473,7 +477,20 @@ def _to_binary(value: Any) -> Any:
     raise ValueError(f"{value!r} is not binary data or a string")
 
 
+_OFFSET_WITH_SECONDS = re.compile(
+    r"(?<=[0-9])[+-][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?$", re.ASCII
+)
+
+
+def _check_offset_without_seconds(text: str, value: Any) -> None:
+    if _OFFSET_WITH_SECONDS.search(text):
+        raise ValueError(
+            f"{value!r} has a time zone offset with seconds, which Snowflake doesn't support"
+        )
+
+
 def _check_timestamp_string(value: str) -> None:
+    _check_offset_without_seconds(value, value)
     error = ValueError(
         f"{value!r} is not a timestamp string in the format "
         "YYYY-MM-DD[ HH:MM[:SS[.fffffffff]][Z|+HH:MM]]"
@@ -502,12 +519,33 @@ def _check_timestamp_string(value: str) -> None:
         raise error from None
 
 
+def _is_numpy_datetime64(value: Any) -> bool:
+    return type(value).__module__ == "numpy" and type(value).__name__ == "datetime64"
+
+
+def _check_numpy_datetime64(value: Any) -> None:
+    import numpy
+
+    unit = numpy.datetime_data(value.dtype)[0]
+    if numpy.isnat(value):
+        raise ValueError(f"{value!r} is not a timestamp, use None for NULL values")
+    if unit not in _NUMPY_TIMEDELTA_UNIT_NANOS:
+        raise ValueError(
+            f"{value!r} has the unit {unit!r}, which has no fixed length of time or is "
+            "finer than nanoseconds"
+        )
+
+
 def _check_timestamp_input(value: Any) -> None:
     _reject_missing_marker(value, "a timestamp")
     if isinstance(value, str):
         _check_timestamp_string(value)
+    elif _is_numpy_datetime64(value):
+        _check_numpy_datetime64(value)
     elif not isinstance(value, datetime.date):
-        raise ValueError(f"{value!r} is not a datetime, date or timestamp string")
+        raise ValueError(
+            f"{value!r} is not a datetime, date, numpy.datetime64 or timestamp string"
+        )
 
 
 # The fixed formats of the staged timestamp strings, which are converted with these explicit
@@ -539,8 +577,19 @@ def _to_timestamp_string(value: Any) -> Any:
     # zone offset for TIMESTAMP_TZ, and that is interpreted in the session time zone for
     # TIMESTAMP_LTZ if it has no offset
     _check_timestamp_input(value)
-    text = value.isoformat() if isinstance(value, datetime.date) else value
-    return _canonical_timestamp_string(text) or text
+    if isinstance(value, datetime.date):
+        text = value.isoformat()
+        _check_offset_without_seconds(text, value)
+    elif _is_numpy_datetime64(value):
+        import numpy
+
+        text = str(numpy.datetime_as_string(value, unit="ns"))
+    else:
+        text = value
+    canonical = _canonical_timestamp_string(text)
+    if canonical is None:
+        raise ValueError(f"{value!r} is not a timestamp that Snowflake supports")
+    return canonical
 
 
 _DAY_TIME_FIELD_NANOS = {

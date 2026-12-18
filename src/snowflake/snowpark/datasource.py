@@ -273,6 +273,15 @@ class DataSourceReader(ABC):
         a value is truncated to the fields of its column type, so 2 days and 10.5 hours are read as 2
         days and 10 hours into ``DayTimeIntervalType(DayTimeIntervalType.DAY, DayTimeIntervalType.HOUR)``.
 
+        Timestamp columns take ``datetime.datetime`` and ``datetime.date`` values, ``numpy.datetime64``
+        values, and strings like ``YYYY-MM-DD[ HH:MM[:SS[.f]]][Z|±HH:MM]``, with ``T`` or a space
+        between the date and the time and up to 9 fractional digits. Arrow ``timestamp`` columns of any
+        unit and time zone are accepted too, and keep their nanoseconds. A time zone offset
+        with seconds is an error. A value with an offset keeps its wall-clock time in a
+        ``TIMESTAMP_NTZ`` column, and a value without one is read in the session ``TIMEZONE`` in a
+        ``TIMESTAMP_LTZ`` column. Timestamps inside ``ARRAY``, ``MAP`` and ``STRUCT`` values are ISO
+        strings in their JSON.
+
         For ``ARRAY``, ``MAP`` and ``STRUCT`` columns, also nested ones and the ones in Arrow data,
         Snowpark checks the kind of each value (a list, a dict, or a dict, ``Row`` or tuple for
         structs) and the names of struct fields, but not the types of the elements. Struct field names are

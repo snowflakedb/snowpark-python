@@ -3665,3 +3665,89 @@ def test_pandas_timestamps_keep_nanoseconds_when_staged():
         )
         == "2024-01-02T03:04:05.500000000+08:00"
     )
+
+
+def test_time_zone_offsets_with_seconds_are_rejected():
+    aware = datetime.datetime(
+        2024, 1, 1, tzinfo=datetime.timezone(datetime.timedelta(hours=1, seconds=30))
+    )
+    for value in (
+        aware,
+        "2024-01-01T00:00:00+01:00:30",
+        "2024-01-01 00:00:00.5-05:30:15",
+    ):
+        with pytest.raises(ValueError, match="offset with seconds"):
+            conversion._to_timestamp_string(value)
+    schema = StructType([StructField("T", TimestampType())])
+    with pytest.raises(
+        SnowparkDataframeReaderException, match="column T.*offset with seconds"
+    ):
+        convert_row((aware,), udtf_row_converters(schema), schema.fields, 0)
+    # whole-minute offsets are fine
+    assert (
+        conversion._to_timestamp_string(
+            datetime.datetime(
+                2024,
+                1,
+                1,
+                tzinfo=datetime.timezone(datetime.timedelta(hours=-5, minutes=-30)),
+            )
+        )
+        == "2024-01-01T00:00:00.000000000-05:30"
+    )
+
+
+@requires_pyarrow
+def test_arrow_timestamps_with_historic_offsets_with_seconds_are_rejected():
+    schema = StructType([StructField("T", TimestampType())])
+    # Shanghai's offset was +08:05:43 before 1901
+    column = pa.array(
+        [datetime.datetime(1900, 1, 1)], pa.timestamp("us", tz="Asia/Shanghai")
+    )
+    with pytest.raises(
+        SnowparkDataframeReaderException, match="column T.*offset with seconds"
+    ):
+        conversion.arrow_to_staged_table(
+            pa.table({"t": column}), FieldMatcher(schema), 0
+        )
+
+
+def test_numpy_datetime64_values_are_timestamps_and_dates():
+    np = pytest.importorskip("numpy")
+    ts = conversion._to_timestamp_string
+    assert (
+        ts(np.datetime64("2024-01-02T03:04:05.123456789"))
+        == "2024-01-02T03:04:05.123456789"
+    )
+    assert (
+        ts(np.datetime64("2024-01-02T03:04:05", "s")) == "2024-01-02T03:04:05.000000000"
+    )
+    assert ts(np.datetime64("2024-01-02", "D")) == "2024-01-02T00:00:00.000000000"
+    assert ts(np.datetime64(1500, "ms")) == "1970-01-01T00:00:01.500000000"
+    assert (
+        ts(np.datetime64("1969-12-31T23:59:59.999999999"))
+        == "1969-12-31T23:59:59.999999999"
+    )
+    for bad in (np.datetime64("NaT"), np.datetime64("2024"), np.datetime64("2024-01")):
+        with pytest.raises(ValueError, match="NaT|unit"):
+            ts(bad)
+    with pytest.raises(ValueError, match="is not a timestamp"):
+        ts(np.datetime64("12024-01-01"))
+    to_date = conversion._to_date
+    assert to_date(np.datetime64("2024-01-02T23:59:59.999999999")) == datetime.date(
+        2024, 1, 2
+    )
+    assert to_date(np.datetime64("1969-12-31T23:59:59.999999999")) == datetime.date(
+        1969, 12, 31
+    )
+    assert to_date(np.datetime64("2024-01-02", "D")) == datetime.date(2024, 1, 2)
+    with pytest.raises(ValueError, match="NaT"):
+        to_date(np.datetime64("NaT"))
+    with pytest.raises(ValueError, match="unit"):
+        to_date(np.datetime64("2024-01"))
+    # also through the UDTF converters
+    for datatype in (TimestampType(), DateType()):
+        assert (
+            conversion._udtf_converter(datatype)(np.datetime64("2024-01-02"))
+            is not None
+        )

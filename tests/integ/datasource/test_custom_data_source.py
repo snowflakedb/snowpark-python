@@ -998,3 +998,150 @@ def test_udtf_uploads_modules_used_through_partials_and_methods(
         sys.path.remove(str(tmp_path))
         sys.modules.pop("cds_partial_lib", None)
         sys.modules.pop("cds_method_lib", None)
+
+
+@pytest.fixture
+def session_time_zone(session):
+    previous = session.sql("show parameters like 'TIMEZONE' in session").collect()[0][
+        "value"
+    ]
+
+    def set_time_zone(name):
+        session.sql(f"alter session set timezone='{name}'").collect()
+
+    yield set_time_zone
+    set_time_zone(previous)
+
+
+EXTREMES_SCHEMA = StructType(
+    [
+        StructField("ID", LongType()),
+        StructField("NTZ", TimestampType(TimestampTimeZone.NTZ)),
+        StructField("LTZ", TimestampType(TimestampTimeZone.LTZ)),
+        StructField("TZ", TimestampType(TimestampTimeZone.TZ)),
+    ]
+)
+KOLKATA = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+UTC = datetime.timezone.utc
+
+
+class ExtremesDataSource(DataSource):
+    def schema(self):
+        return EXTREMES_SCHEMA
+
+    def reader(self, schema):
+        return ExtremesReader()
+
+
+class ExtremesReader(DataSourceReader):
+    def partitions(self):
+        return [InputPartition("rows"), InputPartition("arrow")]
+
+    def read(self, partition):
+        if partition.value == "rows":
+            yield (
+                1,
+                datetime.datetime(1, 1, 1),
+                datetime.datetime(1, 1, 1, tzinfo=UTC),
+                datetime.datetime(1, 1, 1, tzinfo=KOLKATA),
+            )
+            yield (
+                2,
+                datetime.datetime(9999, 12, 31, 23, 59, 59, 999999),
+                datetime.datetime(9999, 12, 31, 23, 59, 59, 999999, tzinfo=UTC),
+                datetime.datetime(9999, 12, 31, 23, 59, 59, 999999, tzinfo=KOLKATA),
+            )
+        else:
+            nanos = 946_684_800_123_456_789  # 2000-01-01T00:00:00.123456789Z
+            yield pa.record_batch(
+                {
+                    "id": pa.array([3]),
+                    "ntz": pa.array([nanos], pa.timestamp("ns")),
+                    "ltz": pa.array([nanos], pa.timestamp("ns", tz="UTC")),
+                    "tz": pa.array([nanos], pa.timestamp("ns", tz="Asia/Kolkata")),
+                }
+            )
+
+
+def _check_extremes(df):
+    plain = "YYYY-MM-DD HH24:MI:SS.FF9"
+    # the Python connector can't fetch some of these values
+    rows = (
+        df.select(
+            "ID",
+            to_varchar(df["NTZ"], plain),
+            to_varchar(df["LTZ"], plain + " TZH:TZM"),
+            to_varchar(df["TZ"], plain + " TZH:TZM"),
+        )
+        .sort("ID")
+        .collect()
+    )
+    assert [tuple(r) for r in rows] == [
+        (
+            1,
+            "0001-01-01 00:00:00.000000000",
+            "0001-01-01 00:00:00.000000000 Z",
+            "0001-01-01 00:00:00.000000000 +05:30",
+        ),
+        (
+            2,
+            "9999-12-31 23:59:59.999999000",
+            "9999-12-31 23:59:59.999999000 Z",
+            "9999-12-31 23:59:59.999999000 +05:30",
+        ),
+        (
+            3,
+            "2000-01-01 00:00:00.123456789",
+            "2000-01-01 00:00:00.123456789 Z",
+            "2000-01-01 05:30:00.123456789 +05:30",
+        ),
+    ]
+
+
+def test_extreme_timestamps_and_nanoseconds(session, session_time_zone):
+    session_time_zone("UTC")
+    _check_extremes(session.read.format(ExtremesDataSource).load())
+
+
+def test_extreme_timestamps_and_nanoseconds_udtf(
+    session, session_time_zone, external_access_integration
+):
+    session_time_zone("UTC")
+    _check_extremes(
+        session.read.format(ExtremesDataSource)
+        .option("snowpark.external_access_integration", external_access_integration)
+        .option("snowpark.packages", ["pyarrow"])
+        .load()
+    )
+
+
+def test_timestamp_time_zone_semantics(session, session_time_zone):
+    session_time_zone("America/Los_Angeles")
+
+    class ZonesDataSource(DataSource):
+        def schema(self):
+            return StructType(
+                [
+                    StructField("NTZ", TimestampType(TimestampTimeZone.NTZ)),
+                    StructField("LTZ", TimestampType(TimestampTimeZone.LTZ)),
+                ]
+            )
+
+        def reader(self, schema):
+            return ZonesReader()
+
+    class ZonesReader(DataSourceReader):
+        def read(self, partition):
+            # an offset into NTZ keeps the wall-clock time, and a naive value into LTZ is read
+            # in the session time zone
+            yield (
+                datetime.datetime(2024, 1, 2, 3, 4, 5, tzinfo=KOLKATA),
+                datetime.datetime(2024, 1, 2, 3, 4, 5),
+            )
+
+    df = session.read.format(ZonesDataSource).load()
+    row = df.select(
+        to_varchar(df["NTZ"], "YYYY-MM-DD HH24:MI:SS"),
+        to_varchar(df["LTZ"], "YYYY-MM-DD HH24:MI:SS TZH:TZM"),
+    ).collect()[0]
+    assert tuple(row) == ("2024-01-02 03:04:05", "2024-01-02 03:04:05 -08:00")
