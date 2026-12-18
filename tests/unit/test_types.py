@@ -2914,3 +2914,11 @@ def test_type_string_to_type_object_existing_inputs_are_unchanged(
     type_string, expected
 ):
     assert type_string_to_type_object(type_string) == expected
+
+
+@pytest.mark.parametrize("type_string", ["decimal(0)", "number(39)", "numeric(100)"])
+def test_type_string_to_type_object_rejects_precisions_out_of_range(type_string):
+    with pytest.raises(ValueError, match="not a supported type"):
+        type_string_to_type_object(type_string)
+    assert type_string_to_type_object("decimal(1)") == DecimalType(1, 0)
+    assert type_string_to_type_object("number(38)") == DecimalType(38, 0)

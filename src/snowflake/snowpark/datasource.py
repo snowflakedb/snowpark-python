@@ -274,8 +274,9 @@ class DataSourceReader(ABC):
         days and 10 hours into ``DayTimeIntervalType(DayTimeIntervalType.DAY, DayTimeIntervalType.HOUR)``.
 
         Timestamp columns take ``datetime.datetime`` and ``datetime.date`` values, ``numpy.datetime64``
-        values, and strings like ``YYYY-MM-DD[ HH:MM[:SS[.f]]][Z|±HH:MM]``, with ``T`` or a space
-        between the date and the time and up to 9 fractional digits. Arrow ``timestamp`` columns of any
+        values, and strings like ``YYYY-MM-DD[ HH:MM[:SS[.f]][Z|±HH:MM]]``, with ``T`` or a space
+        between the date and the time and up to 9 fractional digits. ``numpy.datetime64`` values of
+        any unit from years to nanoseconds are accepted. The years 1 to 9999 are supported. Arrow ``timestamp`` columns of any
         unit and time zone are accepted too, and keep their nanoseconds. A time zone offset
         with seconds is an error. A value with an offset keeps its wall-clock time in a
         ``TIMESTAMP_NTZ`` column, and a value without one is read in the session ``TIMEZONE`` in a

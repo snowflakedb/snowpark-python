@@ -154,8 +154,8 @@ def staging_schema(schema: StructType) -> StructType:
     """The schema of the temporary table that staged Parquet files are copied into.
     Semi-structured columns are staged as JSON strings and parsed when the table is read. COPY INTO
     can't load Parquet data into INTERVAL columns, so intervals are staged as strings too and cast.
-    Timestamps are staged as ISO strings and cast with the format AUTO, because COPY INTO would
-    read them with the TIMESTAMP_INPUT_FORMAT of the session."""
+    Timestamps are staged as strings in a fixed format and converted with explicit formats, because
+    COPY INTO would read them with the TIMESTAMP_INPUT_FORMAT of the session."""
     return StructType(
         [
             StructField(
@@ -482,45 +482,18 @@ _OFFSET_WITH_SECONDS = re.compile(
 )
 
 
-def _check_offset_without_seconds(text: str, value: Any) -> None:
-    if _OFFSET_WITH_SECONDS.search(text):
-        raise ValueError(
-            f"{value!r} has a time zone offset with seconds, which Snowflake doesn't support"
-        )
-
-
-def _check_timestamp_string(value: str) -> None:
-    _check_offset_without_seconds(value, value)
-    error = ValueError(
-        f"{value!r} is not a timestamp string in the format "
-        "YYYY-MM-DD[ HH:MM[:SS[.fffffffff]][Z|+HH:MM]]"
+def _offset_with_seconds_error(value: Any) -> ValueError:
+    return ValueError(
+        f"{value!r} has a time zone offset with seconds, which Snowflake doesn't support"
     )
-    match = _TIMESTAMP_PATTERN.fullmatch(value)
-    if match is None:
-        raise error
-    year, month, day, hour, minute, second, fraction, offset = match.groups()
-    try:
-        datetime.datetime(
-            int(year),
-            int(month),
-            int(day),
-            int(hour or 0),
-            int(minute or 0),
-            int(second or 0),
-            int((fraction or "0")[:6].ljust(6, "0")),
-        )
-        if offset and offset != "Z":
-            if int(offset[4:6]) >= 60:
-                raise ValueError("invalid offset")
-            datetime.timezone(
-                datetime.timedelta(hours=int(offset[1:3]), minutes=int(offset[4:6]))
-            )
-    except ValueError:
-        raise error from None
 
 
 def _is_numpy_datetime64(value: Any) -> bool:
     return type(value).__module__ == "numpy" and type(value).__name__ == "datetime64"
+
+
+# the units of numpy.datetime64 values that are points in time
+_NUMPY_DATETIME_UNITS = frozenset(("Y", "M", "W", "D", "h", "m", "s", "ms", "us", "ns"))
 
 
 def _check_numpy_datetime64(value: Any) -> None:
@@ -529,22 +502,10 @@ def _check_numpy_datetime64(value: Any) -> None:
     unit = numpy.datetime_data(value.dtype)[0]
     if numpy.isnat(value):
         raise ValueError(f"{value!r} is not a timestamp, use None for NULL values")
-    if unit not in _NUMPY_TIMEDELTA_UNIT_NANOS:
+    if unit not in _NUMPY_DATETIME_UNITS:
         raise ValueError(
-            f"{value!r} has the unit {unit!r}, which has no fixed length of time or is "
-            "finer than nanoseconds"
-        )
-
-
-def _check_timestamp_input(value: Any) -> None:
-    _reject_missing_marker(value, "a timestamp")
-    if isinstance(value, str):
-        _check_timestamp_string(value)
-    elif _is_numpy_datetime64(value):
-        _check_numpy_datetime64(value)
-    elif not isinstance(value, datetime.date):
-        raise ValueError(
-            f"{value!r} is not a datetime, date, numpy.datetime64 or timestamp string"
+            f"{value!r} has the unit {unit!r}, which is not supported: the units from years "
+            "to nanoseconds are"
         )
 
 
@@ -556,13 +517,47 @@ TIMESTAMP_TZ_FORMAT = TIMESTAMP_FORMAT + "TZH:TZM"
 TIMESTAMP_STRING_LENGTH = 29
 
 
-def _canonical_timestamp_string(text: str) -> Optional[str]:
-    """``YYYY-MM-DDTHH:MM:SS.fffffffff``, with ``+HH:MM`` if the text has an offset, or ``None``
-    if it isn't a timestamp string."""
+def _canonical_timestamp(text: str, value: Any) -> str:
+    """Validates a timestamp string and returns it as ``YYYY-MM-DDTHH:MM:SS.fffffffff``, with
+    ``+HH:MM`` if it has an offset. ``value`` is what the user returned, for the errors."""
     match = _TIMESTAMP_PATTERN.fullmatch(text)
     if match is None:
-        return None
+        if _OFFSET_WITH_SECONDS.search(text):
+            raise _offset_with_seconds_error(value)
+        if isinstance(value, str):
+            raise ValueError(
+                f"{value!r} is not a timestamp string in the format "
+                "YYYY-MM-DD[ HH:MM[:SS[.fffffffff]][Z|+HH:MM]]"
+            )
+        raise ValueError(
+            f"{value!r} is not a timestamp between 0001-01-01 and 9999-12-31"
+        )
     year, month, day, hour, minute, second, fraction, offset = match.groups()
+    error = ValueError(
+        f"{value!r} is not a timestamp string in the format "
+        "YYYY-MM-DD[ HH:MM[:SS[.fffffffff]][Z|+HH:MM]]"
+    )
+    if year == "0000":
+        raise ValueError(
+            f"{value!r} is not a timestamp between 0001-01-01 and 9999-12-31"
+        )
+    try:
+        datetime.datetime(
+            int(year),
+            int(month),
+            int(day),
+            int(hour or 0),
+            int(minute or 0),
+            int(second or 0),
+        )
+        if offset and offset != "Z":
+            if int(offset[4:6]) >= 60:
+                raise ValueError("invalid offset")
+            datetime.timezone(
+                datetime.timedelta(hours=int(offset[1:3]), minutes=int(offset[4:6]))
+            )
+    except ValueError:
+        raise error from None
     result = (
         f"{year}-{month}-{day}T{hour or '00'}:{minute or '00'}:{second or '00'}."
         f"{(fraction or '').ljust(9, '0')}"
@@ -572,24 +567,51 @@ def _canonical_timestamp_string(text: str) -> Optional[str]:
     return result
 
 
+def _format_datetime(value: datetime.datetime) -> str:
+    result = (
+        f"{value.year:04d}-{value.month:02d}-{value.day:02d}T{value.hour:02d}:"
+        f"{value.minute:02d}:{value.second:02d}.{value.microsecond:06d}000"
+    )
+    offset = value.utcoffset() if value.tzinfo is not None else None
+    if offset is None:
+        return result
+    seconds = offset.days * 86400 + offset.seconds
+    if seconds % 60 or offset.microseconds:
+        raise _offset_with_seconds_error(value)
+    minutes = abs(seconds) // 60
+    return (
+        f"{result}{'-' if seconds < 0 else '+'}{minutes // 60:02d}:{minutes % 60:02d}"
+    )
+
+
 def _to_timestamp_string(value: Any) -> Any:
     # timestamps are staged as strings in a fixed format that keeps the nanoseconds and the time
     # zone offset for TIMESTAMP_TZ, and that is interpreted in the session time zone for
     # TIMESTAMP_LTZ if it has no offset
-    _check_timestamp_input(value)
-    if isinstance(value, datetime.date):
-        text = value.isoformat()
-        _check_offset_without_seconds(text, value)
-    elif _is_numpy_datetime64(value):
+    kind = type(value)
+    # the common types, without regular expressions
+    if kind is datetime.datetime:
+        return _format_datetime(value)
+    if kind is datetime.date:
+        return f"{value.year:04d}-{value.month:02d}-{value.day:02d}T00:00:00.000000000"
+    if kind is str:
+        return _canonical_timestamp(value, value)
+    _reject_missing_marker(value, "a timestamp")
+    if isinstance(value, str):
+        return _canonical_timestamp(value, value)
+    if _is_numpy_datetime64(value):
         import numpy
 
-        text = str(numpy.datetime_as_string(value, unit="ns"))
-    else:
-        text = value
-    canonical = _canonical_timestamp_string(text)
-    if canonical is None:
-        raise ValueError(f"{value!r} is not a timestamp that Snowflake supports")
-    return canonical
+        _check_numpy_datetime64(value)
+        return _canonical_timestamp(
+            str(numpy.datetime_as_string(value, unit="ns")), value
+        )
+    if isinstance(value, datetime.date):
+        # subclasses, such as pandas timestamps, which have nanoseconds
+        return _canonical_timestamp(value.isoformat(), value)
+    raise ValueError(
+        f"{value!r} is not a datetime, date, numpy.datetime64 or timestamp string"
+    )
 
 
 _DAY_TIME_FIELD_NANOS = {
@@ -1416,8 +1438,9 @@ def _cast_staged_column(
     column: "snowflake.snowpark.Column", datatype: DataType
 ) -> "snowflake.snowpark.Column":
     """Casts a column of staged strings to the target type: JSON strings are parsed, timestamp
-    strings are converted with explicit formats, and interval strings are cast to the interval type with all fields first. Snowflake only casts a string to
-    a subtype, such as INTERVAL DAY TO HOUR, if the string has just the fields of that subtype."""
+    strings are converted with explicit formats, and interval strings are cast to the interval
+    type with all fields first. Snowflake only casts a string to a subtype, such as
+    INTERVAL DAY TO HOUR, if the string has just the fields of that subtype."""
     if isinstance(datatype, TimestampType):
         from snowflake.snowpark.functions import (
             length,

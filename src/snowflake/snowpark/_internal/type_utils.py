@@ -1918,7 +1918,7 @@ def type_string_to_type_object(type_str: str) -> DataType:
     if precision_scale:
         return DecimalType(*precision_scale)
     precision_only = DECIMAL_PRECISION_RE.match(type_str)
-    if precision_only:
+    if precision_only and 1 <= int(precision_only.group(2)) <= 38:
         return DecimalType(int(precision_only.group(2)), 0)
     length = get_string_length(type_str)
     if length:

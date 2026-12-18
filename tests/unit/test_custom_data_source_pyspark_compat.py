@@ -995,3 +995,30 @@ def test_pyspark_ddl_errors_name_the_original_text():
 
     with pytest.raises(NotImplementedError, match="void"):
         _read_with_mock_session(VoidSource)
+
+
+@pytest.mark.parametrize(
+    "ddl, expected",
+    [
+        ('a int COMMENT "x, y", b string', "a int COMMENT 'x, y', b string"),
+        (
+            'a int COMMENT "it\'s \\"q\\" a""b  c", b int',
+            "a int COMMENT 'it''s \"q\" a\"b  c', b int",
+        ),
+        ('a int comment "x\\\\y"', "a int comment 'x\\\\y'"),
+        # identifiers are not literals
+        ('`c"d` int COMMENT "z"', '"c""d" int COMMENT \'z\''),
+        (
+            'a decimal COMMENT "decimal  collate x"',
+            "a decimal(10, 0) COMMENT 'decimal  collate x'",
+        ),
+    ],
+)
+def test_spark_ddl_double_quoted_comments(ddl, expected):
+    assert pyspark_compat.spark_ddl_to_snowflake_ddl(ddl) == expected
+    DataSourcePartitioner.formatting_custom_schema(expected)  # parses
+
+
+def test_spark_ddl_unterminated_double_quoted_comment():
+    with pytest.raises(ValueError, match="COMMENT literal without a closing quote"):
+        pyspark_compat.spark_ddl_to_snowflake_ddl('a int COMMENT "x')

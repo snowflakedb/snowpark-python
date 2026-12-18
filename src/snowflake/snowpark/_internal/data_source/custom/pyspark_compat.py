@@ -327,6 +327,7 @@ _SPARK_BARE_DECIMAL = re.compile(
 )
 # REAL is a FLOAT in Spark, and a DOUBLE in Snowflake
 _SPARK_REAL = re.compile(r"(?<![\w$.])real" + _TYPE_END, re.I)
+_COMMENT_BEFORE = re.compile(r"(?<![\w$])comment\s*$", re.I)
 _SPARK_VOID = re.compile(r"(?<![\w$.])void" + _TYPE_END, re.I)
 _SPARK_CALENDAR_INTERVAL = re.compile(r"(?<![\w$.])interval" + _TYPE_END, re.I)
 
@@ -375,6 +376,32 @@ def spark_ddl_to_snowflake_ddl(ddl: str) -> str:
             flush()
             result.append(ddl[i : end + 1])
             i = end + 1
+        elif char == '"' and _COMMENT_BEFORE.search("".join(plain)):
+            # a double-quoted COMMENT literal, which Spark accepts, is a single-quoted literal
+            text = []
+            i += 1
+            while True:
+                if i >= len(ddl):
+                    raise ValueError(
+                        f"The DDL schema {ddl!r} has a COMMENT literal without a closing quote."
+                    )
+                if ddl[i] == "\\" and i + 1 < len(ddl):
+                    nxt = ddl[i + 1]
+                    text.append(nxt if nxt in "\"'\\" else "\\" + nxt)
+                    i += 2
+                elif ddl[i] == '"':
+                    if ddl[i + 1 : i + 2] == '"':
+                        text.append('"')
+                        i += 2
+                    else:
+                        i += 1
+                        break
+                else:
+                    text.append(ddl[i])
+                    i += 1
+            literal = "".join(text).replace("\\", "\\\\").replace("'", "''")
+            flush()
+            result.append("'" + literal + "'")
         elif char == "`":
             name = []
             i += 1

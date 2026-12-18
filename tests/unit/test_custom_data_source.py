@@ -3728,9 +3728,8 @@ def test_numpy_datetime64_values_are_timestamps_and_dates():
         ts(np.datetime64("1969-12-31T23:59:59.999999999"))
         == "1969-12-31T23:59:59.999999999"
     )
-    for bad in (np.datetime64("NaT"), np.datetime64("2024"), np.datetime64("2024-01")):
-        with pytest.raises(ValueError, match="NaT|unit"):
-            ts(bad)
+    with pytest.raises(ValueError, match="NaT"):
+        ts(np.datetime64("NaT"))
     with pytest.raises(ValueError, match="is not a timestamp"):
         ts(np.datetime64("12024-01-01"))
     to_date = conversion._to_date
@@ -3743,11 +3742,93 @@ def test_numpy_datetime64_values_are_timestamps_and_dates():
     assert to_date(np.datetime64("2024-01-02", "D")) == datetime.date(2024, 1, 2)
     with pytest.raises(ValueError, match="NaT"):
         to_date(np.datetime64("NaT"))
-    with pytest.raises(ValueError, match="unit"):
-        to_date(np.datetime64("2024-01"))
+    assert to_date(np.datetime64("2024-01")) == datetime.date(2024, 1, 1)
     # also through the UDTF converters
     for datatype in (TimestampType(), DateType()):
         assert (
             conversion._udtf_converter(datatype)(np.datetime64("2024-01-02"))
             is not None
         )
+
+
+def test_numpy_datetime64_years_and_months_are_timestamps():
+    np = pytest.importorskip("numpy")
+    ts = conversion._to_timestamp_string
+    assert ts(np.datetime64("2024-05")) == "2024-05-01T00:00:00.000000000"
+    assert ts(np.datetime64("2024")) == "2024-01-01T00:00:00.000000000"
+    array = np.array(["2024-05-17"], dtype="datetime64[D]").astype("datetime64[M]")
+    assert ts(array[0]) == "2024-05-01T00:00:00.000000000"
+    assert conversion._to_date(np.datetime64("2024-05")) == datetime.date(2024, 5, 1)
+    # the units that are not points in time of fixed length
+    for value in (np.datetime64(5, "ps"), np.datetime64(5, "fs")):
+        with pytest.raises(ValueError, match="units from years to nanoseconds"):
+            ts(value)
+
+
+def test_year_0_and_negative_years_are_rejected():
+    np = pytest.importorskip("numpy")
+    for value in (
+        np.datetime64("0000-01-01"),
+        np.datetime64("0000"),
+        np.datetime64("-0001-01-01"),
+        np.datetime64("10000-01-01"),
+        "0000-01-01",
+        "0000-01-01 03:04:05+08:00",
+    ):
+        with pytest.raises(ValueError, match="between 0001-01-01 and 9999-12-31"):
+            conversion._to_timestamp_string(value)
+    assert conversion._to_timestamp_string("0001-01-01").startswith("0001-01-01T")
+    assert conversion._to_timestamp_string("9999-12-31").startswith("9999-12-31T")
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        (datetime.datetime(2024, 1, 2, 3, 4, 5, 6), "2024-01-02T03:04:05.000006000"),
+        (datetime.datetime(1, 1, 1), "0001-01-01T00:00:00.000000000"),
+        (
+            datetime.datetime(2024, 1, 2, tzinfo=datetime.timezone.utc),
+            "2024-01-02T00:00:00.000000000+00:00",
+        ),
+        (
+            datetime.datetime(
+                2024,
+                1,
+                2,
+                tzinfo=datetime.timezone(datetime.timedelta(hours=-5, minutes=-30)),
+            ),
+            "2024-01-02T00:00:00.000000000-05:30",
+        ),
+        (datetime.date(2024, 1, 2), "2024-01-02T00:00:00.000000000"),
+        ("2024-01-02t03:04", None),  # lowercase t is not accepted
+        (" 2024-01-02", None),
+        ("2024-01-02 ", None),
+        ("2024-01-02z", None),
+        ("2024-01-02Z", None),  # an offset needs a time
+        ("2024-01-02 03:04z", None),
+        ("2024-02-30", None),
+        ("2024-01-02 03:04:05.1234567890", None),
+    ],
+)
+def test_timestamp_conversion_fast_paths_and_strict_strings(value, expected):
+    if expected is None:
+        with pytest.raises(ValueError):
+            conversion._to_timestamp_string(value)
+    else:
+        assert conversion._to_timestamp_string(value) == expected
+
+
+def test_aware_datetimes_of_fixed_and_named_zones_keep_their_offsets():
+    zoneinfo = pytest.importorskip("zoneinfo")
+    value = datetime.datetime(2024, 7, 1, 12, tzinfo=zoneinfo.ZoneInfo("Asia/Kolkata"))
+    assert (
+        conversion._to_timestamp_string(value) == "2024-07-01T12:00:00.000000000+05:30"
+    )
+    # a tzinfo that has no offset for the value is naive
+
+    class NoOffset(datetime.tzinfo):
+        def utcoffset(self, dt):
+            return None
+
+    naive = datetime.datetime(2024, 1, 2, tzinfo=NoOffset())
+    assert conversion._to_timestamp_string(naive) == "2024-01-02T00:00:00.000000000"
