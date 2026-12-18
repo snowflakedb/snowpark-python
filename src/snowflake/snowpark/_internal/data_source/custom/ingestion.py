@@ -66,6 +66,7 @@ from snowflake.snowpark._internal.data_source.custom.pyspark_compat import (
     is_pyspark_input_partition,
     is_pyspark_struct_type,
     pyspark_struct_type_to_snowpark,
+    spark_ddl_to_snowflake_ddl,
     to_pyspark_struct_type,
     uses_pyspark,
     with_spark_timestamp_semantics,
@@ -538,6 +539,8 @@ def read_custom_data_source(
             reader_schema = schema
         schema = pyspark_struct_type_to_snowpark(schema)
     elif isinstance(schema, str):
+        if is_pyspark_source:
+            schema = spark_ddl_to_snowflake_ddl(schema)
         schema = DataSourcePartitioner.formatting_custom_schema(schema)
     elif not isinstance(schema, StructType):
         raise TypeError(

@@ -640,3 +640,51 @@ def test_with_spark_timestamp_semantics_is_recursive():
     assert fields[1].datatype == TimestampType(TimestampTimeZone.NTZ)
     assert fields[2].datatype == ArrayType(MapType(ltz, ltz))
     assert plain.datatype == ArrayType()
+
+
+@pytest.mark.parametrize(
+    "ddl, expected",
+    [
+        ("a int, b string", "a int, b string"),
+        ("`my col` int, `Mixed` string, b int", '"my col" int, "Mixed" string, b int'),
+        ("`a``b` int", '"a`b" int'),
+        ('`q"r` int', '"q""r" int'),
+        ("`x,y: z` int, s struct<`i j`: int>", '"x,y: z" int, s struct<"i j": int>'),
+        ("a int COMMENT 'it''s `x`'", "a int COMMENT 'it''s `x`'"),
+    ],
+)
+def test_spark_ddl_backticks(ddl, expected):
+    assert pyspark_compat.spark_ddl_to_snowflake_ddl(ddl) == expected
+
+
+@pytest.mark.parametrize("ddl", ["`a int", "`` int"])
+def test_spark_ddl_backticks_invalid(ddl):
+    with pytest.raises(ValueError, match="backtick|empty"):
+        pyspark_compat.spark_ddl_to_snowflake_ddl(ddl)
+
+
+def test_read_pyspark_ddl_with_backticks():
+    class BacktickSource(UserSparkSource):
+        def schema(self):
+            return (
+                "`my col` int, `Mixed` string, `a``b` int, b int, s struct<`x y`: int>"
+            )
+
+    _, reader, _, schema, *_ = _read_with_mock_session(BacktickSource)
+    assert [f.name for f in schema.fields] == [
+        '"my col"',
+        '"Mixed"',
+        '"a`b"',
+        "B",
+        "S",
+    ]
+    assert [f["name"] for f in reader.schema.jsonValue()["fields"]] == [
+        "my col",
+        "Mixed",
+        "a`b",
+        "b",
+        "s",
+    ]
+    # a user schema string is converted too
+    _, reader, _, schema, *_ = _read_with_mock_session(UserSparkSource, "`x y` int")
+    assert [f.name for f in schema.fields] == ['"x y"']

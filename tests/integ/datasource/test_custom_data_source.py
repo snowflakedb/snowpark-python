@@ -255,7 +255,7 @@ def _check_all_types(df):
     assert r1["TZ"] == AWARE and r1["TZ"].utcoffset() == datetime.timedelta(hours=-8)
     assert json.loads(r1["A"]) == [1, 2]
     assert json.loads(r1["M"]) == {"k": 1}
-    assert json.loads(r1["O"]) == {"x": 1}
+    assert json.loads(r1["O"]) == {"X": 1}
     assert json.loads(r1["V"]) == {"nested": [1, {"a": None}]}
     assert r1["Quoted"] == "q"
 
@@ -268,7 +268,7 @@ def _check_all_types(df):
     assert r3["TZ"] == AWARE
     assert json.loads(r3["A"]) == [3]
     assert json.loads(r3["M"]) == {"a": 1}
-    assert json.loads(r3["O"]) == {"x": 3}
+    assert json.loads(r3["O"]) == {"X": 3}
     assert json.loads(r3["V"]) == "s"
 
 
@@ -377,6 +377,54 @@ def _check_intervals(df):
     assert r6["DT"] is None and r6["DH"] == TD(0)  # -1 minute truncated to hours
     assert r6["Y"] == "+1"
     assert r7["DT"] == TD(days=100000000)
+
+
+STRUCT_SCHEMA = StructType(
+    [
+        StructField("ID", LongType()),
+        StructField(
+            "S",
+            StructType([StructField("Ab", LongType()), StructField("c", StringType())]),
+        ),
+    ]
+)
+
+
+class StructDataSource(DataSource):
+    def schema(self):
+        return STRUCT_SCHEMA
+
+    def reader(self, schema):
+        return StructReader()
+
+
+class StructReader(DataSourceReader):
+    def partitions(self):
+        return [InputPartition("rows"), InputPartition("arrow")]
+
+    def read(self, partition):
+        if partition.value == "rows":
+            # names are matched case-insensitively and written with the spelling of the schema
+            yield (1, {"ab": 1, "C": "x"})
+            yield (2, Row(AB=2))
+            yield (3, (3, "z"))
+        else:
+            yield pa.record_batch(
+                {
+                    "id": pa.array([4]),
+                    "s": pa.array([{"ab": 4, "c": "w"}]),
+                }
+            )
+
+
+def _check_structs(df):
+    rows = df.sort("ID").collect()
+    assert [json.loads(r["S"]) for r in rows] == [
+        {"AB": 1, "C": "x"},
+        {"AB": 2},
+        {"AB": 3, "C": "z"},
+        {"AB": 4, "C": "w"},
+    ]
 
 
 @pytest.fixture(scope="module")
@@ -524,6 +572,23 @@ def test_interval_wrong_values_name_the_column(session):
         session.read.format(BadIntervalDataSource).load()
 
 
+def test_struct_values_local_ingestion(session):
+    _check_structs(session.read.format(StructDataSource).load())
+
+
+def test_unknown_struct_field_is_an_error(session):
+    class BadStructDataSource(StructDataSource):
+        def reader(self, schema):
+            return BadStructReader()
+
+    class BadStructReader(DataSourceReader):
+        def read(self, partition):
+            yield (1, {"Ab": 1, "zzz": 5})
+
+    with pytest.raises(SnowparkDataframeReaderException, match="zzz"):
+        session.read.format(BadStructDataSource).load()
+
+
 def test_failing_partition(session):
     with pytest.raises(SnowparkDataframeReaderException, match="cannot read 4"):
         session.read.format("range_source").option("n", 10).option("fail", 4).load()
@@ -645,3 +710,13 @@ def test_interval_columns_udtf_ingestion(session, external_access_integration):
         .load()
     )
     _check_intervals(df)
+
+
+def test_struct_values_udtf_ingestion(session, external_access_integration):
+    df = (
+        session.read.format(StructDataSource)
+        .option("snowpark.external_access_integration", external_access_integration)
+        .option("snowpark.packages", ["pyarrow"])
+        .load()
+    )
+    _check_structs(df)

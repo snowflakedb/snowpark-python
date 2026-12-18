@@ -275,3 +275,33 @@ def test_pyspark_intervals_and_collations_udtf_ingestion(
         .option("snowpark.external_access_integration", external_access_integration)
         .load()
     )
+
+
+class SparkBacktickDataSource(pyspark_datasource.DataSource):
+    """A PySpark data source whose DDL schema has backtick-quoted names."""
+
+    def schema(self):
+        return "`my col` int, `Mixed` string, b int"
+
+    def reader(self, schema):
+        return SparkBacktickReader(schema.fieldNames())
+
+
+class SparkBacktickReader(pyspark_datasource.DataSourceReader):
+    def __init__(self, names) -> None:
+        self.names = names
+
+    def read(self, partition):
+        if self.names != ["my col", "Mixed", "b"]:
+            raise ValueError(f"unexpected schema {self.names}")
+        yield (1, "m", 2)
+
+
+def test_pyspark_ddl_with_backticks(session, external_access_integration):
+    for options in (
+        {},
+        {"snowpark.external_access_integration": external_access_integration},
+    ):
+        df = session.read.format(SparkBacktickDataSource).options(options).load()
+        assert df.schema.names == ['"my col"', '"Mixed"', "B"]
+        assert df.collect() == [SnowparkRow(**{"my col": 1, "Mixed": "m", "B": 2})]

@@ -199,13 +199,16 @@ class FieldMatcher:
             if not field.name.startswith('"'):
                 self._lower.setdefault(name.lower(), []).append(idx)
 
-    def match(self, input_names: Sequence[str]) -> Tuple[List[Optional[int]], str]:
+    def match(
+        self, input_names: Sequence[str], allow_missing: bool = False
+    ) -> Tuple[List[Optional[int]], str]:
         """Matches the input names to the schema fields, which must correspond exactly.
 
         Returns, for each schema field, the index of the matching input name or ``None``, and
         a description of the problems: schema fields without a match, input names without a
         match, and input names that match the same field or several fields. It is empty if
-        the names correspond exactly to the schema fields."""
+        the names correspond exactly to the schema fields. With ``allow_missing``, schema fields
+        without a match are not a problem."""
         matched = [[] for _ in self.fields]
         unexpected = []
         ambiguous = []
@@ -225,7 +228,7 @@ class FieldMatcher:
                 matched[idx].append(i)
         problems = []
         missing = [n for n, m in zip(self.names, matched) if not m]
-        if missing:
+        if missing and not allow_missing:
             problems.append(f"is missing the schema fields {missing}")
         if unexpected:
             problems.append(f"has the names {unexpected}, which are not schema fields")
@@ -725,12 +728,19 @@ def _row_fields(value: Any) -> Optional[List[str]]:
     return None
 
 
-def _semi_structured_converter(datatype: DataType) -> Callable[[Any], Any]:
-    """Like PySpark, rows are checked against the Python types of the column type."""
-    if isinstance(datatype, VariantType):
-        return _json_dumps
+def _nested_converter(datatype: DataType) -> Callable[[Any], Any]:
+    """Converts a non-NULL value of a semi-structured type, recursively, into the objects that are
+    written as JSON, and checks it against the Python types of the type like PySpark does. The
+    names of struct values are matched to the fields like the names of rows, case-insensitively
+    unless they are quoted, and written with the spelling of the schema. Unknown names are errors,
+    and missing fields are NULL, like in Spark."""
     if isinstance(datatype, ArrayType):
         expected = "a list, tuple, array.array or numpy.ndarray"
+        element = (
+            _nested_converter(datatype.element_type)
+            if datatype.element_type is not None
+            else None
+        )
 
         def accepts(value: Any) -> bool:
             if _row_fields(value):
@@ -740,44 +750,82 @@ def _semi_structured_converter(datatype: DataType) -> Callable[[Any], Any]:
             )
 
         def to_object(value: Any) -> Any:
-            return value
+            if element is None:
+                return value
+            return [None if v is None else element(v) for v in value]
 
     elif isinstance(datatype, MapType):
         expected = "a dict"
+        item = (
+            _nested_converter(datatype.value_type)
+            if datatype.value_type is not None
+            else None
+        )
 
         def accepts(value: Any) -> bool:
             return isinstance(value, dict)
 
         def to_object(value: Any) -> Any:
-            return value
+            if item is None:
+                return value
+            return {k: None if v is None else item(v) for k, v in value.items()}
 
-    else:
-        field_names = [unquote_if_quoted(f.name) for f in datatype.fields]
+    elif isinstance(datatype, StructType):
+        matcher = FieldMatcher(datatype)
+        keys = matcher.names
+        children = [_nested_converter(f.datatype) for f in datatype.fields]
         expected = (
             "a dict, a Row with field names, or a tuple, list or Row without field names "
-            f"with {len(field_names)} values"
+            f"with {len(keys)} values"
         )
 
         def accepts(value: Any) -> bool:
             if _row_fields(value):
                 return True
             if isinstance(value, (dict, list, tuple)):
-                return isinstance(value, dict) or len(value) == len(field_names)
+                return isinstance(value, dict) or len(value) == len(keys)
             return False
 
         def to_object(value: Any) -> Any:
-            if isinstance(value, (list, tuple)) and not _row_fields(value):
-                return dict(zip(field_names, value))
-            return value
+            fields = _row_fields(value)
+            if fields or isinstance(value, dict):
+                names = fields or list(value.keys())
+                values = list(value) if fields else list(value.values())
+                indices, problems = matcher.match(names, allow_missing=True)
+                if problems:
+                    raise ValueError(
+                        f"The names of {value!r} must be fields of {datatype}, but it "
+                        f"{problems}"
+                    )
+                return {
+                    key: None if values[i] is None else child(values[i])
+                    for key, child, i in zip(keys, children, indices)
+                    if i is not None
+                }
+            return {
+                key: None if v is None else child(v)
+                for key, child, v in zip(keys, children, value)
+            }
+
+    else:
+        return lambda value: value
 
     def convert(value: Any) -> Any:
         if not accepts(value):
             raise ValueError(
                 f"{value!r} is not {expected}, which {datatype} columns require"
             )
-        return _json_dumps(to_object(value))
+        return to_object(value)
 
     return convert
+
+
+def _semi_structured_converter(datatype: DataType) -> Callable[[Any], Any]:
+    """Like PySpark, rows are checked against the Python types of the column type."""
+    if isinstance(datatype, VariantType):
+        return _json_dumps
+    nested = _nested_converter(datatype)
+    return lambda value: _json_dumps(nested(value))
 
 
 def _value_converter(datatype: DataType) -> Optional[Callable[[Any], Any]]:
@@ -1106,8 +1154,12 @@ def arrow_to_staged_table(
             if pa.types.is_null(column.type):
                 column = column.cast(arrow_type)
             elif is_semi_structured(field.datatype):
+                convert = _semi_structured_converter(field.datatype)
                 column = pa.array(
-                    [_json_dumps(v) for v in _arrow_column_to_pylist(column)],
+                    [
+                        None if v is None else convert(v)
+                        for v in _arrow_column_to_pylist(column)
+                    ],
                     type=pa.string(),
                 )
             elif isinstance(field.datatype, DayTimeIntervalType):

@@ -302,6 +302,55 @@ def defines_reader_in_pyspark(cls: type) -> bool:
     return False
 
 
+def spark_ddl_to_snowflake_ddl(ddl: str) -> str:
+    """Converts the identifiers of a Spark DDL string that are quoted with backticks, like
+    ```my col` int```, to double-quoted identifiers, which the DDL parser of Snowpark understands
+    and which keep their spelling. A doubled backtick inside a name is a literal backtick, and
+    quotes inside string literals are not identifiers."""
+    result = []
+    i = 0
+    while i < len(ddl):
+        char = ddl[i]
+        if char == "'":
+            end = i + 1
+            while end < len(ddl):
+                if ddl[end] == "\\":
+                    end += 2
+                elif ddl[end] == "'":
+                    if ddl[end + 1 : end + 2] == "'":
+                        end += 2
+                    else:
+                        break
+                else:
+                    end += 1
+            result.append(ddl[i : end + 1])
+            i = end + 1
+        elif char == "`":
+            name = []
+            i += 1
+            while True:
+                if i >= len(ddl):
+                    raise ValueError(
+                        f"The DDL schema {ddl!r} has a backtick-quoted name without a closing backtick."
+                    )
+                if ddl[i] == "`":
+                    if ddl[i + 1 : i + 2] == "`":
+                        name.append("`")
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                name.append(ddl[i])
+                i += 1
+            if not name:
+                raise ValueError(f"The DDL schema {ddl!r} has an empty quoted name.")
+            result.append('"' + "".join(name).replace('"', '""') + '"')
+        else:
+            result.append(char)
+            i += 1
+    return "".join(result)
+
+
 def with_spark_timestamp_semantics(schema: StructType) -> StructType:
     """Spark's TIMESTAMP has local time zone semantics, so a plain TIMESTAMP in the DDL string
     of a PySpark data source is read as TIMESTAMP_LTZ, also inside arrays, maps and structs."""

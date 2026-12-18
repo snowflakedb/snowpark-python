@@ -71,10 +71,13 @@ Any class that follows the :class:`DataSourceLike` protocol can be passed to
 <snowflake.snowpark.DataFrameReader.format>`, so a ``pyspark.sql.datasource.DataSource``
 subclass works as is. For these data sources:
 
-- ``reader()`` receives a ``pyspark.sql.types.StructType``, and ``schema()`` can return one.
-  ``CHAR(n)`` and ``VARCHAR(n)`` are passed as plain ``StringType``, and string collations, such as
-  ``StringType("UTF8_LCASE")``, are not kept: the column is a plain ``STRING``, so comparisons in
-  Snowflake don't use the collation.
+- ``reader()`` receives the ``pyspark.sql.types.StructType`` that ``schema()`` returned, unchanged.
+  A schema from a DDL string (where names can be quoted with backticks) or from
+  :meth:`DataFrameReader.schema() <snowflake.snowpark.DataFrameReader.schema>` is converted
+  instead, and its ``CHAR(n)`` and ``VARCHAR(n)`` types are passed as plain ``StringType``.
+- String collations, such as ``StringType("UTF8_LCASE")``, are not kept: the column is a plain
+  ``STRING``, so comparisons in Snowflake don't use the collation. Values longer than the length of a
+  ``CHAR(n)`` or ``VARCHAR(n)`` column raise an error.
 - ``TIMESTAMP`` is read as ``TIMESTAMP_LTZ``, following Spark. ``TIME`` columns need PySpark 4.1 or later.
 - ``DayTimeIntervalType`` and ``YearMonthIntervalType`` are supported, but ``CalendarIntervalType``
   and ``NullType`` aren't.
@@ -263,6 +266,10 @@ class DataSourceReader(ABC):
         intervals, and an ``int`` number of months for year-month intervals. Like casts in Snowflake,
         a value is truncated to the fields of its column type, so 2 days and 10.5 hours are read as 2
         days and 10 hours into ``DayTimeIntervalType(DayTimeIntervalType.DAY, DayTimeIntervalType.HOUR)``.
+
+        Values of ``STRUCT`` columns, also nested ones and the ones in Arrow data, are matched to the
+        fields the same way, and written with the spelling of the schema. A name that isn't a field is an
+        error, and a field without a value is ``NULL``.
 
         The columns of a ``RecordBatch`` or ``Table`` are matched to the schema by name only, the
         same way, and must be exactly the schema fields. Like in PySpark, Arrow data is not

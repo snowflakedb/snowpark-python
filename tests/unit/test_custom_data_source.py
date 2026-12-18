@@ -3334,3 +3334,99 @@ def test_cast_staged_columns_casts_in_two_steps():
         conversion.cast_staged_columns(df, StructType([StructField("I", LongType())]))
         is df
     )
+
+
+_STRUCT = StructType(
+    [
+        StructField("Ab", LongType()),
+        StructField("c", StringType()),
+        StructField('"q"', LongType()),
+    ]
+)
+
+
+def _struct_json(value, datatype=_STRUCT):
+    return json.loads(conversion._semi_structured_converter(datatype)(value))
+
+
+def test_struct_values_use_the_schema_spelling():
+    # Ab and c are unquoted, so they match case-insensitively. The names of the schema are AB, C and q.
+    assert _struct_json({"ab": 1, "C": "x", "q": 3}) == {"AB": 1, "C": "x", "q": 3}
+    assert _struct_json({"AB": 1}) == {"AB": 1}  # missing fields are NULL
+    assert _struct_json(Row(ab=1, c=None)) == {"AB": 1, "C": None}
+    assert _struct_json((1, "x", 3)) == {"AB": 1, "C": "x", "q": 3}
+    assert _struct_json([1, None, None]) == {"AB": 1, "C": None, "q": None}
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        {"Ab": 1, "zzz": 5},
+        Row(Ab=1, d=3),
+        {"Q": 1},  # the quoted field "q" matches exactly
+        {"ab": 1, "AB": 2},
+        (1, 2),
+        5,
+        "x",
+    ],
+)
+def test_struct_values_are_checked(value):
+    with pytest.raises(ValueError, match="column|fields|not a dict|which"):
+        _struct_json(value)
+
+
+def test_nested_struct_values_are_checked_recursively():
+    inner = StructType([StructField("X", LongType()), StructField("Y", StringType())])
+    schema = StructType(
+        [
+            StructField("A", ArrayType(inner)),
+            StructField("M", MapType(StringType(), inner)),
+            StructField("S", StructType([StructField("In", inner)])),
+        ]
+    )
+    converter = conversion._semi_structured_converter(schema)
+    assert json.loads(
+        converter(
+            {
+                "a": [{"x": 1}, None, (2, "b")],
+                "m": {"k": Row(y="z")},
+                "s": {"IN": {"X": 3}},
+            }
+        )
+    ) == {
+        "A": [{"X": 1}, None, {"X": 2, "Y": "b"}],
+        "M": {"k": {"Y": "z"}},
+        "S": {"IN": {"X": 3}},
+    }
+    for bad in (
+        {"a": [{"zzz": 1}]},
+        {"m": {"k": {"zzz": 1}}},
+        {"s": {"in": {"X": 1, "w": 2}}},
+        {"a": [5]},
+        {"a": 5},
+    ):
+        with pytest.raises(ValueError):
+            converter(bad)
+
+
+@requires_pyarrow
+def test_arrow_struct_columns_use_the_schema_spelling():
+    matcher = FieldMatcher(StructType([StructField("S", _STRUCT)]))
+    column = pa.array(
+        [{"ab": 1, "c": "x", "Q": None}, None],
+        pa.struct([("ab", pa.int64()), ("c", pa.string()), ("Q", pa.int64())]),
+    )
+    # the Arrow field Q doesn't match the quoted field "q"
+    with pytest.raises(SnowparkDataframeReaderException, match="not schema fields"):
+        conversion.arrow_to_staged_table(pa.table({"s": column}), matcher, 0)
+    column = pa.array(
+        [{"ab": 1, "c": "x", "q": 7}, None],
+        pa.struct([("ab", pa.int64()), ("c", pa.string()), ("q", pa.int64())]),
+    )
+    staged = conversion.arrow_to_staged_table(pa.table({"s": column}), matcher, 0)
+    assert [
+        None if v is None else json.loads(v) for v in staged.column("S").to_pylist()
+    ] == [
+        {"AB": 1, "C": "x", "q": 7},
+        None,
+    ]
