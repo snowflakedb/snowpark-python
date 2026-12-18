@@ -302,12 +302,37 @@ def defines_reader_in_pyspark(cls: type) -> bool:
     return False
 
 
+def defines_streaming_reader(cls: type) -> bool:
+    """Whether a data source class defines ``streamReader()`` or ``simpleStreamReader()`` itself,
+    instead of inheriting the ones of the PySpark base class."""
+    return any(
+        name in vars(c) and not _is_pyspark_module(c.__module__)
+        for c in cls.__mro__
+        for name in ("streamReader", "simpleStreamReader")
+    )
+
+
+_PLAIN_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*", re.ASCII)
+_SPARK_DDL_COLLATE = re.compile(r"(?<=[A-Za-z0-9_)>])\s+collate\s+\w+(?:\.\w+)*", re.I)
+
+
 def spark_ddl_to_snowflake_ddl(ddl: str) -> str:
-    """Converts the identifiers of a Spark DDL string that are quoted with backticks, like
-    ```my col` int```, to double-quoted identifiers, which the DDL parser of Snowpark understands
-    and which keep their spelling. A doubled backtick inside a name is a literal backtick, and
-    quotes inside string literals are not identifiers."""
+    """Converts a Spark DDL string to the syntax that the DDL parser of Snowpark understands.
+
+    Names quoted with backticks, like ```my col` int``` (``StructType.toDDL()`` quotes all names),
+    are written unquoted if they are plain identifiers, like Spark's unquoted names, and as
+    double-quoted names that keep their spelling otherwise. A doubled backtick inside a name is a
+    literal backtick. Collations, such as ``string collate UTF8_LCASE``, are removed, like in the
+    JSON path. Quotes inside string literals are not identifiers."""
     result = []
+    plain = (
+        []
+    )  # the text outside quoted names and literals, which is searched for collations
+
+    def flush() -> None:
+        result.append(_SPARK_DDL_COLLATE.sub("", "".join(plain)))
+        plain.clear()
+
     i = 0
     while i < len(ddl):
         char = ddl[i]
@@ -323,6 +348,7 @@ def spark_ddl_to_snowflake_ddl(ddl: str) -> str:
                         break
                 else:
                     end += 1
+            flush()
             result.append(ddl[i : end + 1])
             i = end + 1
         elif char == "`":
@@ -342,12 +368,18 @@ def spark_ddl_to_snowflake_ddl(ddl: str) -> str:
                     break
                 name.append(ddl[i])
                 i += 1
+            name = "".join(name)
             if not name:
                 raise ValueError(f"The DDL schema {ddl!r} has an empty quoted name.")
-            result.append('"' + "".join(name).replace('"', '""') + '"')
+            flush()
+            if _PLAIN_IDENTIFIER.fullmatch(name):
+                result.append(name)
+            else:
+                result.append('"' + name.replace('"', '""') + '"')
         else:
-            result.append(char)
+            plain.append(char)
             i += 1
+    flush()
     return "".join(result)
 
 

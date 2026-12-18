@@ -62,6 +62,7 @@ from snowflake.snowpark._internal.data_source.custom.options import (
 from snowflake.snowpark._internal.data_source.custom.pyspark_compat import (
     PYSPARK_PACKAGE,
     defines_reader_in_pyspark,
+    defines_streaming_reader,
     is_pyspark_class,
     is_pyspark_input_partition,
     is_pyspark_struct_type,
@@ -542,12 +543,14 @@ def read_custom_data_source(
         if is_pyspark_source:
             schema = spark_ddl_to_snowflake_ddl(schema)
         schema = DataSourcePartitioner.formatting_custom_schema(schema)
+        if is_pyspark_source:
+            # only the DDL strings of PySpark data sources follow Spark: a Snowpark StructType is
+            # used as given, and the types of a PySpark StructType are converted by their names
+            schema = with_spark_timestamp_semantics(schema)
     elif not isinstance(schema, StructType):
         raise TypeError(
             f"{data_source_cls.__name__}.schema() must return a StructType or a DDL string, got {schema!r}."
         )
-    if is_pyspark_source:
-        schema = with_spark_timestamp_semantics(schema)
     validate_schema(schema)
     if reader_schema is None:
         reader_schema = to_pyspark_struct_type(schema) if is_pyspark_source else schema
@@ -558,10 +561,13 @@ def read_custom_data_source(
         # only the base class of PySpark raises it, user code may raise it for other reasons
         if not (is_pyspark_source and defines_reader_in_pyspark(data_source_cls)):
             raise
-        raise NotImplementedError(
+        message = (
             f"{data_source_cls.__name__}.reader() is not implemented. Snowpark only supports "
-            "batch reads of PySpark data sources, not streaming reads."
-        ) from exc
+            "batch reads of PySpark data sources"
+        )
+        if defines_streaming_reader(data_source_cls):
+            message += ", and this data source only has streaming readers"
+        raise NotImplementedError(message + ".") from exc
     if not callable(getattr(reader, "read", None)):
         raise TypeError(
             f"{data_source_cls.__name__}.reader() must return a DataSourceReader, got {reader!r}."

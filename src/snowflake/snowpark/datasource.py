@@ -72,7 +72,8 @@ Any class that follows the :class:`DataSourceLike` protocol can be passed to
 subclass works as is. For these data sources:
 
 - ``reader()`` receives the ``pyspark.sql.types.StructType`` that ``schema()`` returned, unchanged.
-  A schema from a DDL string (where names can be quoted with backticks) or from
+  A schema from a DDL string (where names quoted with backticks are plain names if they are
+  identifiers, as in Spark, and case-sensitive otherwise) or from
   :meth:`DataFrameReader.schema() <snowflake.snowpark.DataFrameReader.schema>` is converted
   instead, and its ``CHAR(n)`` and ``VARCHAR(n)`` types are passed as plain ``StringType``.
 - String collations, such as ``StringType("UTF8_LCASE")``, are not kept: the column is a plain
@@ -267,9 +268,11 @@ class DataSourceReader(ABC):
         a value is truncated to the fields of its column type, so 2 days and 10.5 hours are read as 2
         days and 10 hours into ``DayTimeIntervalType(DayTimeIntervalType.DAY, DayTimeIntervalType.HOUR)``.
 
-        Values of ``STRUCT`` columns, also nested ones and the ones in Arrow data, are matched to the
-        fields the same way, and written with the field names as written in the schema. A name that isn't a field is an
-        error, and a field without a value is ``NULL``.
+        For ``ARRAY``, ``MAP`` and ``STRUCT`` columns, also nested ones and the ones in Arrow data,
+        Snowpark checks the kind of each value (a list, a dict, or a dict, ``Row`` or tuple for
+        structs) and the names of struct fields, but not the types of the elements. Struct field names are
+        matched like the names of rows, and written like the schema has them. A name that isn't a
+        field is an error, and a field without a value is ``NULL``.
 
         The columns of a ``RecordBatch`` or ``Table`` are matched to the schema by name only, the
         same way, and must be exactly the schema fields. Like in PySpark, Arrow data is not

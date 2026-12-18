@@ -646,7 +646,19 @@ def test_with_spark_timestamp_semantics_is_recursive():
     "ddl, expected",
     [
         ("a int, b string", "a int, b string"),
-        ("`my col` int, `Mixed` string, b int", '"my col" int, "Mixed" string, b int'),
+        ("`my col` int, `Mixed` string, b int", '"my col" int, Mixed string, b int'),
+        # StructType.toDDL() quotes all names, and plain ones stay plain names, like in Spark
+        ("`a` int, `B_1$` string, `x y` int", 'a int, B_1$ string, "x y" int'),
+        ("`s` struct<`a`: int, `b c`: int>", 's struct<a: int, "b c": int>'),
+        ("`1a` int, `a-b` int", '"1a" int, "a-b" int'),
+        ("a string collate UTF8_LCASE, b int", "a string, b int"),
+        ("a string COLLATE icu.en_US NOT NULL", "a string NOT NULL"),
+        ("a array<string collate UTF8_LCASE>", "a array<string>"),
+        ("`collate x` string collate UTF8_LCASE", '"collate x" string'),
+        (
+            "a int COMMENT 'x collate y', collate int",
+            "a int COMMENT 'x collate y', collate int",
+        ),
         ("`a``b` int", '"a`b" int'),
         ('`q"r` int', '"q""r" int'),
         ("`x,y: z` int, s struct<`i j`: int>", '"x,y: z" int, s struct<"i j": int>'),
@@ -673,7 +685,7 @@ def test_read_pyspark_ddl_with_backticks():
     _, reader, _, schema, *_ = _read_with_mock_session(BacktickSource)
     assert [f.name for f in schema.fields] == [
         '"my col"',
-        '"Mixed"',
+        "MIXED",
         '"a`b"',
         "B",
         "S",
@@ -688,3 +700,76 @@ def test_read_pyspark_ddl_with_backticks():
     # a user schema string is converted too
     _, reader, _, schema, *_ = _read_with_mock_session(UserSparkSource, "`x y` int")
     assert [f.name for f in schema.fields] == ['"x y"']
+
+
+def test_backtick_names_that_differ_in_case_are_duplicates():
+    class DuplicateSource(UserSparkSource):
+        def schema(self):
+            return "x int, `X` int"
+
+    with pytest.raises(ValueError, match="more than one column named X"):
+        _read_with_mock_session(DuplicateSource)
+
+
+def test_collated_ddl_string():
+    class CollatedSource(UserSparkSource):
+        def schema(self):
+            return "a string collate UTF8_LCASE, b int"
+
+    _, _, _, schema, *_ = _read_with_mock_session(CollatedSource)
+    assert [f.datatype for f in schema.fields] == [StringType(), IntegerType()]
+
+
+def test_spark_timestamp_semantics_apply_to_ddl_strings_only():
+    _, _, _, schema, *_ = _read_with_mock_session(UserSparkSource)
+    assert schema.fields[1].datatype == TimestampType(TimestampTimeZone.LTZ)
+    _, _, _, schema, *_ = _read_with_mock_session(UserSparkSource, "ts TIMESTAMP")
+    assert schema.fields[0].datatype == TimestampType(TimestampTimeZone.LTZ)
+
+    snowpark_schema = StructType(
+        [
+            StructField("a", TimestampType()),
+            StructField("b", TimestampType(TimestampTimeZone.NTZ)),
+        ]
+    )
+    _, _, _, schema, *_ = _read_with_mock_session(UserSparkSource, snowpark_schema)
+    assert [f.datatype for f in schema.fields] == [
+        TimestampType(),
+        TimestampType(TimestampTimeZone.NTZ),
+    ]
+
+    class StructTypeSource(UserSparkSource):
+        def schema(self):
+            return FakeSparkStructType(
+                {
+                    "type": "struct",
+                    "fields": [
+                        {
+                            "name": "t",
+                            "type": "timestamp",
+                            "nullable": True,
+                            "metadata": {},
+                        }
+                    ],
+                }
+            )
+
+    _, _, _, schema, *_ = _read_with_mock_session(StructTypeSource)
+    assert schema.fields[0].datatype == TimestampType(TimestampTimeZone.LTZ)
+
+
+def test_reader_not_implemented_message_mentions_streaming_only_for_streaming_sources():
+    class NoReader(FakeSparkDataSource):
+        pass
+
+    with pytest.raises(NotImplementedError) as info:
+        _read_with_mock_session(NoReader, "id INT")
+    assert "only supports batch reads of PySpark data sources." in str(info.value)
+    assert "streaming" not in str(info.value)
+
+    class StreamingOnly(FakeSparkDataSource):
+        def streamReader(self, schema):
+            raise NotImplementedError
+
+    with pytest.raises(NotImplementedError, match="only has streaming readers"):
+        _read_with_mock_session(StreamingOnly, "id INT")

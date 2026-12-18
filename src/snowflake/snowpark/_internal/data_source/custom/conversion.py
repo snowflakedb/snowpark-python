@@ -500,14 +500,29 @@ def _to_timestamp_string(value: Any) -> Any:
     return value
 
 
-def _format_day_time_interval(nanos: int) -> str:
+_DAY_TIME_FIELD_NANOS = {
+    DayTimeIntervalType.DAY: 86400 * 10**9,
+    DayTimeIntervalType.HOUR: 3600 * 10**9,
+    DayTimeIntervalType.MINUTE: 60 * 10**9,
+    DayTimeIntervalType.SECOND: 10**9,
+}
+_DAY_TIME_FIELD_NAMES = {0: "days", 1: "hours", 2: "minutes", 3: "seconds"}
+
+
+def _format_day_time_interval(
+    nanos: int, start_field: int = DayTimeIntervalType.DAY
+) -> str:
     """The string of an interval of ``nanos`` nanoseconds that Snowflake casts to INTERVAL DAY TO
-    SECOND, like ``-3 04:05:06.123456``. Nanoseconds are only written if the value has them."""
-    days, rest = divmod(abs(nanos), 86400 * 10**9)
-    if days > _MAX_INTERVAL_LEADING_FIELD:
+    SECOND, like ``-3 04:05:06.123456``. Nanoseconds are only written if the value has them.
+    The number of units of the first field of the column type, which are the days if it is the
+    full type, is checked, because Snowflake allows 9 digits for it."""
+    leading = abs(nanos) // _DAY_TIME_FIELD_NANOS[start_field]
+    if leading > _MAX_INTERVAL_LEADING_FIELD:
         raise ValueError(
-            f"{days} days are out of range for an interval, which has at most 9 digits of days"
+            f"{leading} {_DAY_TIME_FIELD_NAMES[start_field]} are out of range for the column type, "
+            f"which has at most 9 digits of {_DAY_TIME_FIELD_NAMES[start_field]}"
         )
+    days, rest = divmod(abs(nanos), 86400 * 10**9)
     seconds, fraction = divmod(rest, 10**9)
     minutes, seconds = divmod(seconds, 60)
     hours, minutes = divmod(minutes, 60)
@@ -516,12 +531,20 @@ def _format_day_time_interval(nanos: int) -> str:
     return f"{sign}{days} {hours:02d}:{minutes:02d}:{seconds:02d}.{fraction_text}"
 
 
-def _format_year_month_interval(months: int) -> str:
-    years, months_of_year = divmod(abs(months), 12)
-    if years > _MAX_INTERVAL_LEADING_FIELD:
+def _format_year_month_interval(
+    months: int, start_field: int = YearMonthIntervalType.YEAR
+) -> str:
+    """The number of units of the first field of the column type is checked, because Snowflake
+    allows 9 digits for it."""
+    leading = (
+        abs(months) // 12 if start_field == YearMonthIntervalType.YEAR else abs(months)
+    )
+    if leading > _MAX_INTERVAL_LEADING_FIELD:
+        unit = "years" if start_field == YearMonthIntervalType.YEAR else "months"
         raise ValueError(
-            f"{years} years are out of range for an interval, which has at most 9 digits of years"
+            f"{leading} {unit} are out of range for the column type, which has at most 9 digits of {unit}"
         )
+    years, months_of_year = divmod(abs(months), 12)
     sign = "-" if months < 0 else "+"
     return f"{sign}{years}-{months_of_year:02d}"
 
@@ -538,13 +561,11 @@ _NUMPY_TIMEDELTA_UNIT_NANOS = {
 }
 
 
-def _to_day_time_interval_string(value: Any) -> str:
+def _to_day_time_nanos(value: Any) -> int:
     if isinstance(value, datetime.timedelta):
         micros = (value.days * 86400 + value.seconds) * 10**6 + value.microseconds
         # pandas.Timedelta has nanoseconds, which are the sub-microsecond part of the value
-        return _format_day_time_interval(
-            micros * 1000 + (getattr(value, "nanoseconds", 0) or 0)
-        )
+        return micros * 1000 + (getattr(value, "nanoseconds", 0) or 0)
     if type(value).__module__ == "numpy" and type(value).__name__ == "timedelta64":
         import numpy
 
@@ -557,16 +578,16 @@ def _to_day_time_interval_string(value: Any) -> str:
                 f"{value!r} has the unit {unit!r}, which has no fixed length of time or is "
                 "finer than nanoseconds"
             )
-        return _format_day_time_interval(int(value.astype("int64")) * nanos_per_unit)
+        return int(value.astype("int64")) * nanos_per_unit
     raise ValueError(
         f"{value!r} is not a datetime.timedelta or numpy.timedelta64, which "
         "day-time interval columns require"
     )
 
 
-def _to_year_month_interval_string(value: Any) -> str:
+def _to_months(value: Any) -> int:
     if isinstance(value, numbers.Integral) and not _is_bool(value):
-        return _format_year_month_interval(int(value))
+        return int(value)
     raise ValueError(
         f"{value!r} is not an int, the total number of months, which year-month interval columns require"
     )
@@ -802,10 +823,10 @@ def _nested_converter(datatype: DataType) -> Callable[[Any], Any]:
                         f"The names of {value!r} must be fields of {datatype}, but it "
                         f"{problems}"
                     )
+                # all the fields are written, because a structured OBJECT needs all its keys
                 return {
-                    key: None if values[i] is None else child(values[i])
+                    key: None if i is None or values[i] is None else child(values[i])
                     for key, child, i in zip(keys, children, indices)
-                    if i is not None
                 }
             return {
                 key: None if v is None else child(v)
@@ -857,9 +878,11 @@ def _value_converter(datatype: DataType) -> Optional[Callable[[Any], Any]]:
     if is_semi_structured(datatype):
         return _semi_structured_converter(datatype)
     if isinstance(datatype, DayTimeIntervalType):
-        return _to_day_time_interval_string
+        start = datatype.start_field
+        return lambda value: _format_day_time_interval(_to_day_time_nanos(value), start)
     if isinstance(datatype, YearMonthIntervalType):
-        return _to_year_month_interval_string
+        start = datatype.start_field
+        return lambda value: _format_year_month_interval(_to_months(value), start)
     raise NotImplementedError(f"Unsupported type {datatype}")  # pragma: no cover
 
 
@@ -1117,14 +1140,18 @@ def _arrow_timestamp_to_pylist(column: "pyarrow.ChunkedArray") -> List[Any]:
 _ARROW_DURATION_UNIT_NANOS = {"s": 10**9, "ms": 10**6, "us": 10**3, "ns": 1}
 
 
-def _arrow_duration_to_strings(column: "pyarrow.ChunkedArray") -> List[Optional[str]]:
+def _arrow_duration_to_strings(
+    column: "pyarrow.ChunkedArray", start_field: int
+) -> List[Optional[str]]:
     """Formats the ``duration`` values of a column as day-time interval strings, keeping the
     nanoseconds of ``duration[ns]`` columns without needing pandas."""
     import pyarrow as pa
 
     nanos_per_unit = _ARROW_DURATION_UNIT_NANOS[column.type.unit]
     return [
-        None if n is None else _format_day_time_interval(n * nanos_per_unit)
+        None
+        if n is None
+        else _format_day_time_interval(n * nanos_per_unit, start_field)
         for n in column.cast(pa.int64()).to_pylist()
     ]
 
@@ -1168,11 +1195,16 @@ def arrow_to_staged_table(
                     type=pa.string(),
                 )
             elif isinstance(field.datatype, DayTimeIntervalType):
-                column = pa.array(_arrow_duration_to_strings(column), type=pa.string())
+                column = pa.array(
+                    _arrow_duration_to_strings(column, field.datatype.start_field),
+                    type=pa.string(),
+                )
             elif isinstance(field.datatype, YearMonthIntervalType):
                 column = pa.array(
                     [
-                        None if v is None else _format_year_month_interval(v)
+                        None
+                        if v is None
+                        else _format_year_month_interval(v, field.datatype.start_field)
                         for v in column.to_pylist()
                     ],
                     type=pa.string(),

@@ -3353,8 +3353,9 @@ def test_struct_values_use_the_schema_spelling():
     # Ab and c are unquoted, so they match case-insensitively, and are written as the schema has
     # them, which structured OBJECT types require
     assert _struct_json({"ab": 1, "C": "x", "q": 3}) == {"Ab": 1, "c": "x", "q": 3}
-    assert _struct_json({"AB": 1}) == {"Ab": 1}  # missing fields are NULL
-    assert _struct_json(Row(ab=1, c=None)) == {"Ab": 1, "c": None}
+    # missing fields are NULL, and written, because structured OBJECTs need all their keys
+    assert _struct_json({"AB": 1}) == {"Ab": 1, "c": None, "q": None}
+    assert _struct_json(Row(ab=1, c=None)) == {"Ab": 1, "c": None, "q": None}
     assert _struct_json((1, "x", 3)) == {"Ab": 1, "c": "x", "q": 3}
     assert _struct_json([1, None, None]) == {"Ab": 1, "c": None, "q": None}
 
@@ -3413,9 +3414,9 @@ def test_nested_struct_values_are_checked_recursively():
             }
         )
     ) == {
-        "A": [{"X": 1}, None, {"X": 2, "Y": "b"}],
-        "M": {"k": {"Y": "z"}},
-        "S": {"In": {"X": 3}},
+        "A": [{"X": 1, "Y": None}, None, {"X": 2, "Y": "b"}],
+        "M": {"k": {"X": None, "Y": "z"}},
+        "S": {"In": {"X": 3, "Y": None}},
     }
     for bad in (
         {"a": [{"zzz": 1}]},
@@ -3449,3 +3450,62 @@ def test_arrow_struct_columns_use_the_schema_spelling():
         {"Ab": 1, "c": "x", "q": 7},
         None,
     ]
+
+
+def test_interval_range_depends_on_the_first_field_of_the_column_type():
+    def check(datatype, value, error=None):
+        converter = conversion._value_converter(datatype)
+        if error is None:
+            return converter(value)
+        with pytest.raises(ValueError, match=error):
+            converter(value)
+
+    second = DayTimeIntervalType(DayTimeIntervalType.SECOND)
+    hour_to_second = DayTimeIntervalType(
+        DayTimeIntervalType.HOUR, DayTimeIntervalType.SECOND
+    )
+    assert (
+        check(second, datetime.timedelta(seconds=999_999_999))
+        == "11574 01:46:39.000000"
+    )
+    check(second, datetime.timedelta(seconds=1_000_000_000), "9 digits of seconds")
+    check(second, datetime.timedelta(days=100000), "9 digits of seconds")
+    check(second, datetime.timedelta(seconds=-1_000_000_000), "9 digits of seconds")
+    # a fraction is not a unit
+    check(second, datetime.timedelta(seconds=999_999_999, microseconds=999999))
+    assert check(hour_to_second, datetime.timedelta(hours=999_999_999))
+    check(hour_to_second, datetime.timedelta(hours=1_000_000_000), "9 digits of hours")
+    check(
+        DayTimeIntervalType(DayTimeIntervalType.MINUTE),
+        datetime.timedelta(minutes=1_000_000_000),
+        "9 digits of minutes",
+    )
+    check(DayTimeIntervalType(), datetime.timedelta(days=999_999_999))
+    month = YearMonthIntervalType(YearMonthIntervalType.MONTH)
+    assert check(month, 999_999_999) == "+83333333-03"
+    check(month, 1_000_000_000, "9 digits of months")
+    check(month, -1_000_000_000, "9 digits of months")
+    check(YearMonthIntervalType(), 12 * 999_999_999)
+    check(YearMonthIntervalType(), 12 * 1_000_000_000, "9 digits of years")
+
+
+@requires_pyarrow
+def test_arrow_interval_range_depends_on_the_column_type():
+    schema = StructType(
+        [
+            StructField("D", DayTimeIntervalType(DayTimeIntervalType.SECOND)),
+            StructField("M", YearMonthIntervalType(YearMonthIntervalType.MONTH)),
+        ]
+    )
+    with pytest.raises(SnowparkDataframeReaderException, match="column D.*seconds"):
+        conversion.arrow_to_staged_table(
+            pa.table({"d": pa.array([10**9], pa.duration("s")), "m": [1]}),
+            FieldMatcher(schema),
+            0,
+        )
+    with pytest.raises(SnowparkDataframeReaderException, match="column M.*months"):
+        conversion.arrow_to_staged_table(
+            pa.table({"d": pa.array([1], pa.duration("s")), "m": [10**9]}),
+            FieldMatcher(schema),
+            0,
+        )

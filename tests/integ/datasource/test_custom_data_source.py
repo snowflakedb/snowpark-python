@@ -421,7 +421,7 @@ def _check_structs(df):
     rows = df.sort("ID").collect()
     assert [json.loads(r["S"]) for r in rows] == [
         {"Ab": 1, "c": "x"},
-        {"Ab": 2},
+        {"Ab": 2, "c": None},
         {"Ab": 3, "c": "z"},
         {"Ab": 4, "c": "w"},
     ]
@@ -457,6 +457,10 @@ class StructuredReader(DataSourceReader):
         if partition.value == "rows":
             yield (1, {"X": 1, "ab": "a"})
             yield (2, Row(x=2, AB="b"))
+            yield (
+                4,
+                {"x": 4},
+            )  # a missing field is NULL, and written, as structured OBJECTs need
         else:
             yield pa.record_batch(
                 {
@@ -473,6 +477,7 @@ def _check_structured(df):
         {"x": 1, "Ab": "a"},
         {"x": 2, "Ab": "b"},
         {"x": 3, "Ab": "c"},
+        {"x": 4, "Ab": None},
     ]
 
 
@@ -627,6 +632,27 @@ def test_struct_values_local_ingestion(session):
 
 def test_structured_target_local_ingestion(session):
     _check_structured(session.read.format(StructuredDataSource).load())
+
+
+def test_interval_range_of_the_column_type(session):
+    class SecondsDataSource(DataSource):
+        def schema(self):
+            return StructType([StructField("S", DayTimeIntervalType(3, 3))])
+
+        def reader(self, schema):
+            return SecondsReader(int(self.options.get("n")))
+
+    class SecondsReader(DataSourceReader):
+        def __init__(self, n) -> None:
+            self.n = n
+
+        def read(self, partition):
+            yield (datetime.timedelta(seconds=self.n),)
+
+    df = session.read.format(SecondsDataSource).option("n", 999_999_999).load()
+    assert df.collect()[0]["S"] == datetime.timedelta(seconds=999_999_999)
+    with pytest.raises(SnowparkDataframeReaderException, match="9 digits of seconds"):
+        session.read.format(SecondsDataSource).option("n", 10**9).load()
 
 
 def test_unknown_struct_field_is_an_error(session):
