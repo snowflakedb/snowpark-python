@@ -255,7 +255,7 @@ def _check_all_types(df):
     assert r1["TZ"] == AWARE and r1["TZ"].utcoffset() == datetime.timedelta(hours=-8)
     assert json.loads(r1["A"]) == [1, 2]
     assert json.loads(r1["M"]) == {"k": 1}
-    assert json.loads(r1["O"]) == {"X": 1}
+    assert json.loads(r1["O"]) == {"x": 1}
     assert json.loads(r1["V"]) == {"nested": [1, {"a": None}]}
     assert r1["Quoted"] == "q"
 
@@ -268,7 +268,7 @@ def _check_all_types(df):
     assert r3["TZ"] == AWARE
     assert json.loads(r3["A"]) == [3]
     assert json.loads(r3["M"]) == {"a": 1}
-    assert json.loads(r3["O"]) == {"X": 3}
+    assert json.loads(r3["O"]) == {"x": 3}
     assert json.loads(r3["V"]) == "s"
 
 
@@ -404,7 +404,7 @@ class StructReader(DataSourceReader):
 
     def read(self, partition):
         if partition.value == "rows":
-            # names are matched case-insensitively and written with the spelling of the schema
+            # names are matched case-insensitively and written like the field names of the schema
             yield (1, {"ab": 1, "C": "x"})
             yield (2, Row(AB=2))
             yield (3, (3, "z"))
@@ -420,10 +420,59 @@ class StructReader(DataSourceReader):
 def _check_structs(df):
     rows = df.sort("ID").collect()
     assert [json.loads(r["S"]) for r in rows] == [
-        {"AB": 1, "C": "x"},
-        {"AB": 2},
-        {"AB": 3, "C": "z"},
-        {"AB": 4, "C": "w"},
+        {"Ab": 1, "c": "x"},
+        {"Ab": 2},
+        {"Ab": 3, "c": "z"},
+        {"Ab": 4, "c": "w"},
+    ]
+
+
+STRUCTURED_SCHEMA = StructType(
+    [
+        StructField("ID", LongType()),
+        StructField(
+            "O",
+            StructType(
+                [StructField("x", LongType()), StructField("Ab", StringType())],
+                structured=True,
+            ),
+        ),
+    ]
+)
+
+
+class StructuredDataSource(DataSource):
+    def schema(self):
+        return STRUCTURED_SCHEMA
+
+    def reader(self, schema):
+        return StructuredReader()
+
+
+class StructuredReader(DataSourceReader):
+    def partitions(self):
+        return [InputPartition("rows"), InputPartition("arrow")]
+
+    def read(self, partition):
+        if partition.value == "rows":
+            yield (1, {"X": 1, "ab": "a"})
+            yield (2, Row(x=2, AB="b"))
+        else:
+            yield pa.record_batch(
+                {
+                    "id": pa.array([3]),
+                    "o": pa.array([{"X": 3, "AB": "c"}]),
+                }
+            )
+
+
+def _check_structured(df):
+    assert isinstance(df.schema.fields[1].datatype, StructType)
+    rows = df.sort("ID").collect()
+    assert [json.loads(r["O"]) for r in rows] == [
+        {"x": 1, "Ab": "a"},
+        {"x": 2, "Ab": "b"},
+        {"x": 3, "Ab": "c"},
     ]
 
 
@@ -576,6 +625,10 @@ def test_struct_values_local_ingestion(session):
     _check_structs(session.read.format(StructDataSource).load())
 
 
+def test_structured_target_local_ingestion(session):
+    _check_structured(session.read.format(StructuredDataSource).load())
+
+
 def test_unknown_struct_field_is_an_error(session):
     class BadStructDataSource(StructDataSource):
         def reader(self, schema):
@@ -720,3 +773,13 @@ def test_struct_values_udtf_ingestion(session, external_access_integration):
         .load()
     )
     _check_structs(df)
+
+
+def test_structured_target_udtf_ingestion(session, external_access_integration):
+    df = (
+        session.read.format(StructuredDataSource)
+        .option("snowpark.external_access_integration", external_access_integration)
+        .option("snowpark.packages", ["pyarrow"])
+        .load()
+    )
+    _check_structured(df)

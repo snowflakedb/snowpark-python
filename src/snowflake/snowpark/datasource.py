@@ -268,7 +268,7 @@ class DataSourceReader(ABC):
         days and 10 hours into ``DayTimeIntervalType(DayTimeIntervalType.DAY, DayTimeIntervalType.HOUR)``.
 
         Values of ``STRUCT`` columns, also nested ones and the ones in Arrow data, are matched to the
-        fields the same way, and written with the spelling of the schema. A name that isn't a field is an
+        fields the same way, and written with the field names as written in the schema. A name that isn't a field is an
         error, and a field without a value is ``NULL``.
 
         The columns of a ``RecordBatch`` or ``Table`` are matched to the schema by name only, the

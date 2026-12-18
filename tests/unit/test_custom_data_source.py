@@ -3350,12 +3350,31 @@ def _struct_json(value, datatype=_STRUCT):
 
 
 def test_struct_values_use_the_schema_spelling():
-    # Ab and c are unquoted, so they match case-insensitively. The names of the schema are AB, C and q.
-    assert _struct_json({"ab": 1, "C": "x", "q": 3}) == {"AB": 1, "C": "x", "q": 3}
-    assert _struct_json({"AB": 1}) == {"AB": 1}  # missing fields are NULL
-    assert _struct_json(Row(ab=1, c=None)) == {"AB": 1, "C": None}
-    assert _struct_json((1, "x", 3)) == {"AB": 1, "C": "x", "q": 3}
-    assert _struct_json([1, None, None]) == {"AB": 1, "C": None, "q": None}
+    # Ab and c are unquoted, so they match case-insensitively, and are written as the schema has
+    # them, which structured OBJECT types require
+    assert _struct_json({"ab": 1, "C": "x", "q": 3}) == {"Ab": 1, "c": "x", "q": 3}
+    assert _struct_json({"AB": 1}) == {"Ab": 1}  # missing fields are NULL
+    assert _struct_json(Row(ab=1, c=None)) == {"Ab": 1, "c": None}
+    assert _struct_json((1, "x", 3)) == {"Ab": 1, "c": "x", "q": 3}
+    assert _struct_json([1, None, None]) == {"Ab": 1, "c": None, "q": None}
+
+
+def test_struct_values_of_ddl_schemas_keep_the_written_case():
+    from snowflake.snowpark._internal.data_source.datasource_partitioner import (
+        DataSourcePartitioner,
+    )
+
+    schema = DataSourcePartitioner.formatting_custom_schema(
+        'o STRUCT<x: INT, Ab: INT, "Mixed": INT>'
+    )
+    datatype = schema.fields[0].datatype
+    assert _struct_json({"X": 1, "AB": 2, "Mixed": 3}, datatype) == {
+        "x": 1,
+        "Ab": 2,
+        "Mixed": 3,
+    }
+    with pytest.raises(ValueError, match="not schema fields"):
+        _struct_json({"mixed": 3}, datatype)  # quoted names match exactly
 
 
 @pytest.mark.parametrize(
@@ -3396,7 +3415,7 @@ def test_nested_struct_values_are_checked_recursively():
     ) == {
         "A": [{"X": 1}, None, {"X": 2, "Y": "b"}],
         "M": {"k": {"Y": "z"}},
-        "S": {"IN": {"X": 3}},
+        "S": {"In": {"X": 3}},
     }
     for bad in (
         {"a": [{"zzz": 1}]},
@@ -3427,6 +3446,6 @@ def test_arrow_struct_columns_use_the_schema_spelling():
     assert [
         None if v is None else json.loads(v) for v in staged.column("S").to_pylist()
     ] == [
-        {"AB": 1, "C": "x", "q": 7},
+        {"Ab": 1, "c": "x", "q": 7},
         None,
     ]

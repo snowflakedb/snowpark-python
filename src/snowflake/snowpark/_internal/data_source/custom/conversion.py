@@ -732,7 +732,7 @@ def _nested_converter(datatype: DataType) -> Callable[[Any], Any]:
     """Converts a non-NULL value of a semi-structured type, recursively, into the objects that are
     written as JSON, and checks it against the Python types of the type like PySpark does. The
     names of struct values are matched to the fields like the names of rows, case-insensitively
-    unless they are quoted, and written with the spelling of the schema. Unknown names are errors,
+    unless they are quoted, and written with the field names as written in the schema. Unknown names are errors,
     and missing fields are NULL, like in Spark."""
     if isinstance(datatype, ArrayType):
         expected = "a list, tuple, array.array or numpy.ndarray"
@@ -772,7 +772,12 @@ def _nested_converter(datatype: DataType) -> Callable[[Any], Any]:
 
     elif isinstance(datatype, StructType):
         matcher = FieldMatcher(datatype)
-        keys = matcher.names
+        # the keys keep the case of the field names as written, which structured OBJECT types
+        # require, while the matching uses the column naming conventions
+        keys = [
+            unquote_if_quoted(f._name) if f._name else name
+            for f, name in zip(datatype.fields, matcher.names)
+        ]
         children = [_nested_converter(f.datatype) for f in datatype.fields]
         expected = (
             "a dict, a Row with field names, or a tuple, list or Row without field names "
