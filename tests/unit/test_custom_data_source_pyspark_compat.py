@@ -935,3 +935,63 @@ def test_deferred_ddl_errors_are_not_recorded_in_the_ast():
         build.assert_not_called()
         reader.schema("a int")
         build.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "ddl, expected",
+    [
+        ("a\tint", "a int"),
+        ("a\n  int,\n\tb   string", "a int, b string"),
+        (
+            "a real, b REAL not null, c array<real>",
+            "a float, b float not null, c array<float>",
+        ),
+        ("real int, `real` string", "real int, real string"),
+        ("'x\ty'", "'x\ty'"),
+    ],
+)
+def test_spark_ddl_whitespace_and_real(ddl, expected):
+    assert pyspark_compat.spark_ddl_to_snowflake_ddl(ddl) == expected
+
+
+def test_spark_ddl_unsupported_types():
+    for ddl in ("a void", "a array<void>", "a int, b VOID NOT NULL"):
+        with pytest.raises(NotImplementedError, match="void.*not supported"):
+            pyspark_compat.spark_ddl_to_snowflake_ddl(ddl)
+    for ddl in ("a interval", "a map<string, interval>"):
+        with pytest.raises(
+            NotImplementedError, match="CalendarIntervalType.*no Snowflake"
+        ):
+            pyspark_compat.spark_ddl_to_snowflake_ddl(ddl)
+    # names are not types
+    assert (
+        pyspark_compat.spark_ddl_to_snowflake_ddl("void int, interval day")
+        == "void int, interval day"
+    )
+    assert (
+        pyspark_compat.spark_ddl_to_snowflake_ddl("a interval day to hour")
+        == "a interval day to hour"
+    )
+
+
+def test_pyspark_ddl_errors_name_the_original_text():
+    class BadSource(UserSparkSource):
+        def schema(self):
+            return "t int,\tm interval month to year"
+
+    with pytest.raises(ValueError, match="m interval month to year"):
+        _read_with_mock_session(BadSource)
+
+    class TabSource(UserSparkSource):
+        def schema(self):
+            return "a\tint, r\treal"
+
+    _, _, _, schema, *_ = _read_with_mock_session(TabSource)
+    assert [f.datatype for f in schema.fields] == [IntegerType(), FloatType()]
+
+    class VoidSource(UserSparkSource):
+        def schema(self):
+            return "t void"
+
+    with pytest.raises(NotImplementedError, match="void"):
+        _read_with_mock_session(VoidSource)

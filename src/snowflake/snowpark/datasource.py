@@ -81,7 +81,10 @@ subclass works as is. For these data sources:
 - String collations, such as ``StringType("UTF8_LCASE")``, are not kept: the column is a plain
   ``STRING``, so comparisons in Snowflake don't use the collation. Values longer than the length of a
   ``CHAR(n)`` or ``VARCHAR(n)`` column raise an error.
-- ``TIMESTAMP`` is read as ``TIMESTAMP_LTZ``, following Spark. ``TIME`` columns need PySpark 4.1 or later.
+- ``TIMESTAMP`` in DDL strings and ``pyspark.sql.types.TimestampType`` are read as ``TIMESTAMP_LTZ``,
+  following Spark. A ``TimestampType()`` without a time zone in a Snowpark ``StructType`` is
+  ``TIMESTAMP_NTZ``, for the column and for the schema that ``reader()`` receives. ``TIME`` columns
+  need PySpark 4.1 or later.
 - ``DayTimeIntervalType`` and ``YearMonthIntervalType`` are supported, but ``CalendarIntervalType``
   and ``NullType`` aren't.
 - ``pyspark.sql.Row`` and ``pyspark.sql.types.VariantVal`` values are supported in ``read()``. A

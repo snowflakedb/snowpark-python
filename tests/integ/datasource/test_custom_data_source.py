@@ -8,12 +8,14 @@ import json
 import pytest
 
 from snowflake.snowpark import Row
+from snowflake.snowpark.functions import to_varchar
 from snowflake.snowpark.datasource import DataSource, DataSourceReader, InputPartition
 from snowflake.snowpark.exceptions import (
     SnowparkDataframeReaderException,
     SnowparkSQLException,
 )
 from snowflake.snowpark.types import (
+    ArrayType,
     BinaryType,
     BooleanType,
     DateType,
@@ -809,3 +811,190 @@ def test_structured_target_udtf_ingestion(session, external_access_integration):
         .load()
     )
     _check_structured(df)
+
+
+TS_SCHEMA = StructType(
+    [
+        StructField("ID", LongType()),
+        StructField("NTZ", TimestampType(TimestampTimeZone.NTZ)),
+        StructField("LTZ", TimestampType(TimestampTimeZone.LTZ)),
+        StructField("TZ", TimestampType(TimestampTimeZone.TZ)),
+        StructField("DEF", TimestampType()),
+    ]
+)
+
+
+class TimestampsDataSource(DataSource):
+    def schema(self):
+        return TS_SCHEMA
+
+    def reader(self, schema):
+        return TimestampsReader()
+
+
+class TimestampsReader(DataSourceReader):
+    def partitions(self):
+        return [InputPartition("rows"), InputPartition("arrow")]
+
+    def read(self, partition):
+        if partition.value == "rows":
+            yield (1, NAIVE, AWARE, AWARE, NAIVE)
+            yield (2, datetime.datetime(1, 1, 1), None, None, None)
+            yield (3, datetime.datetime(9999, 12, 31, 23, 59, 59), None, None, None)
+        else:
+            yield pa.record_batch(
+                {
+                    "id": pa.array([4]),
+                    "ntz": pa.array([1_709_528_767_123_456_789], pa.timestamp("ns")),
+                    "ltz": pa.array([AWARE], pa.timestamp("us", tz="UTC")),
+                    "tz": pa.array(
+                        [AWARE], pa.timestamp("us", tz="America/Los_Angeles")
+                    ),
+                    "def": pa.array([NAIVE], pa.timestamp("us")),
+                }
+            )
+
+
+@pytest.fixture
+def custom_timestamp_input_format(session):
+    previous = session.sql("show parameters like 'TIMESTAMP_INPUT_FORMAT'").collect()[
+        0
+    ]["value"]
+    session.sql(
+        "alter session set timestamp_input_format='DD/MM/YYYY HH24:MI:SS'"
+    ).collect()
+    yield
+    if previous:
+        session.sql(f"alter session set timestamp_input_format='{previous}'").collect()
+    else:
+        session.sql("alter session unset timestamp_input_format").collect()
+
+
+def _check_timestamps(session, df):
+    default_type = (
+        session.sql("select to_timestamp('2024-01-01') as t").schema.fields[0].datatype
+    )
+    assert [f.datatype for f in df.schema.fields] == [
+        LongType(),
+        TimestampType(TimestampTimeZone.NTZ),
+        TimestampType(TimestampTimeZone.LTZ),
+        TimestampType(TimestampTimeZone.TZ),
+        default_type,
+    ]
+    r1, r2, r3, r4 = df.sort("ID").collect()
+    assert r1["NTZ"] == NAIVE and r1["DEF"] == NAIVE
+    assert r1["LTZ"] == AWARE and r1["TZ"] == AWARE
+    assert r2["NTZ"] == datetime.datetime(1, 1, 1)
+    assert r3["NTZ"] == datetime.datetime(9999, 12, 31, 23, 59, 59)
+    assert r4["NTZ"] == datetime.datetime(2024, 3, 4, 5, 6, 7, 123456)
+    # the nanoseconds are kept in Snowflake
+    nanos = df.filter(df["ID"] == 4).select(
+        to_varchar(df["NTZ"], "YYYY-MM-DD HH24:MI:SS.FF9")
+    )
+    assert nanos.collect()[0][0] == "2024-03-04 05:06:07.123456789"
+    assert r4["LTZ"] == AWARE and r4["TZ"] == AWARE
+    assert r4["DEF"] == NAIVE
+
+
+def test_timestamps_ignore_the_timestamp_input_format_of_the_session(
+    session, custom_timestamp_input_format
+):
+    _check_timestamps(session, session.read.format(TimestampsDataSource).load())
+
+
+def test_timestamps_ignore_the_timestamp_input_format_in_the_udtf(
+    session, custom_timestamp_input_format, external_access_integration
+):
+    df = (
+        session.read.format(TimestampsDataSource)
+        .option("snowpark.external_access_integration", external_access_integration)
+        .option("snowpark.packages", ["pyarrow"])
+        .load()
+    )
+    _check_timestamps(session, df)
+
+
+class NanDataSource(DataSource):
+    def schema(self):
+        return StructType(
+            [
+                StructField("ID", LongType()),
+                StructField("A", ArrayType(DoubleType())),
+                StructField("V", VariantType()),
+            ]
+        )
+
+    def reader(self, schema):
+        return NanReader()
+
+
+class NanReader(DataSourceReader):
+    def read(self, partition):
+        yield (1, [1.0, float("nan"), float("inf"), float("-inf")], {"x": float("nan")})
+
+
+def _check_nan(df):
+    row = df.collect()[0]
+    values = json.loads(row["A"])
+    assert values[0] == 1.0 and values[1] != values[1]
+    assert values[2:] == [float("inf"), float("-inf")]
+    assert json.loads(row["V"])["x"] != json.loads(row["V"])["x"]
+
+
+def test_nan_and_infinity_in_semi_structured_columns(session):
+    _check_nan(session.read.format(NanDataSource).load())
+
+
+def test_nan_and_infinity_in_semi_structured_columns_udtf(
+    session, external_access_integration
+):
+    _check_nan(
+        session.read.format(NanDataSource)
+        .option("snowpark.external_access_integration", external_access_integration)
+        .load()
+    )
+
+
+def test_udtf_uploads_modules_used_through_partials_and_methods(
+    session, external_access_integration, tmp_path
+):
+    import functools
+    import sys
+
+    (tmp_path / "cds_partial_lib.py").write_text("def add(a, b):\n    return a + b\n")
+    (tmp_path / "cds_method_lib.py").write_text(
+        "class Helper:\n    def run(self):\n        return 5\n"
+    )
+    sys.path.insert(0, str(tmp_path))
+    try:
+        import cds_method_lib
+        import cds_partial_lib
+
+        class PartialDataSource(DataSource):
+            def schema(self):
+                return "id INT"
+
+            def reader(self, schema):
+                return PartialReader(
+                    functools.partial(cds_partial_lib.add, 10),
+                    cds_method_lib.Helper().run,
+                )
+
+        class PartialReader(DataSourceReader):
+            def __init__(self, add, run) -> None:
+                self.add = add
+                self.run = run
+
+            def read(self, partition):
+                yield (self.add(self.run()),)
+
+        df = (
+            session.read.format(PartialDataSource)
+            .option("snowpark.external_access_integration", external_access_integration)
+            .load()
+        )
+        assert df.collect() == [Row(ID=15)]
+    finally:
+        sys.path.remove(str(tmp_path))
+        sys.modules.pop("cds_partial_lib", None)
+        sys.modules.pop("cds_method_lib", None)

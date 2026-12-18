@@ -303,6 +303,15 @@ def _local_modules_of(
             add(value)
         elif isinstance(value, (types.FunctionType, type)):
             add(sys.modules.get(value.__module__))
+        elif isinstance(value, (functools.partial, functools.partialmethod)):
+            visit(value.func, depth + 1)
+            visit(value.args, depth + 1)
+            visit(value.keywords, depth + 1)
+        elif isinstance(value, types.MethodType):
+            visit(value.__func__, depth + 1)
+            visit(value.__self__, depth + 1)
+        elif isinstance(value, (staticmethod, classmethod)):
+            visit(value.__func__, depth + 1)
         elif isinstance(value, (list, tuple, set, frozenset)):
             # an instance of a subclass, like a NamedTuple, is defined in another module
             add(sys.modules.get(type(value).__module__))
@@ -546,8 +555,17 @@ def read_custom_data_source(
         schema = pyspark_struct_type_to_snowpark(schema)
     elif isinstance(schema, str):
         if is_pyspark_source:
-            schema = spark_ddl_to_snowflake_ddl(schema)
-        schema = DataSourcePartitioner.formatting_custom_schema(schema)
+            ddl = schema
+            try:
+                schema = DataSourcePartitioner.formatting_custom_schema(
+                    spark_ddl_to_snowflake_ddl(ddl)
+                )
+            except ValueError as exc:
+                raise ValueError(
+                    f"The DDL schema {ddl!r} of {data_source_cls.__name__} is not valid: {exc}"
+                ) from exc
+        else:
+            schema = DataSourcePartitioner.formatting_custom_schema(schema)
         if is_pyspark_source:
             # only the DDL strings of PySpark data sources follow Spark: a Snowpark StructType is
             # used as given, and the types of a PySpark StructType are converted by their names

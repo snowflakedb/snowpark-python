@@ -106,6 +106,13 @@ def is_pyspark_struct_type(obj: Any) -> bool:
     )
 
 
+_CALENDAR_INTERVAL_ERROR = (
+    "Spark type 'interval' (CalendarIntervalType) is not supported by Snowpark custom "
+    "data sources, because it has no Snowflake equivalent. Use DayTimeIntervalType "
+    "or YearMonthIntervalType."
+)
+
+
 def _unsupported(spark_type: Any) -> NotImplementedError:
     return NotImplementedError(
         f"Spark type {spark_type!r} is not supported by Snowpark custom data sources."
@@ -151,11 +158,7 @@ def spark_json_to_snowpark_type(spark_type: Any) -> DataType:
         if interval_type is not None:
             return interval_type
         if name == "interval":
-            raise NotImplementedError(
-                "Spark type 'interval' (CalendarIntervalType) is not supported by Snowpark custom "
-                "data sources, because it has no Snowflake equivalent. Use DayTimeIntervalType "
-                "or YearMonthIntervalType."
-            )
+            raise NotImplementedError(_CALENDAR_INTERVAL_ERROR)
         raise _unsupported(spark_type)
     if isinstance(spark_type, dict):
         kind = spark_type.get("type")
@@ -318,9 +321,14 @@ _SPARK_DDL_COLLATE = re.compile(r"(?<=[A-Za-z0-9_)>])\s+collate\s+\w+(?:\.\w+)*"
 
 # DECIMAL, DEC and NUMERIC without precision are DECIMAL(10, 0) in Spark, but (38, 0) in Snowflake.
 # They are types, and not names, if nothing that starts a type follows them.
+_TYPE_END = r"(?=\s*(?:$|,|>|\)|not\b|comment\b))"
 _SPARK_BARE_DECIMAL = re.compile(
-    r"(?<![\w$.])(?:decimal|dec|numeric)(?=\s*(?:$|,|>|\)|not\b|comment\b))", re.I
+    r"(?<![\w$.])(?:decimal|dec|numeric)" + _TYPE_END, re.I
 )
+# REAL is a FLOAT in Spark, and a DOUBLE in Snowflake
+_SPARK_REAL = re.compile(r"(?<![\w$.])real" + _TYPE_END, re.I)
+_SPARK_VOID = re.compile(r"(?<![\w$.])void" + _TYPE_END, re.I)
+_SPARK_CALENDAR_INTERVAL = re.compile(r"(?<![\w$.])interval" + _TYPE_END, re.I)
 
 
 def spark_ddl_to_snowflake_ddl(ddl: str) -> str:
@@ -330,14 +338,22 @@ def spark_ddl_to_snowflake_ddl(ddl: str) -> str:
     are written unquoted if they are plain identifiers, like Spark's unquoted names, and as
     double-quoted names that keep their spelling otherwise. A doubled backtick inside a name is a
     literal backtick. Collations, such as ``string collate UTF8_LCASE``, are removed, like in the
-    JSON path, and ``decimal`` without a precision is ``decimal(10, 0)``. Quotes inside string literals are not identifiers."""
+    JSON path, ``decimal`` without a precision is ``decimal(10, 0)``, and ``real`` is ``float``. Whitespace is
+    normalized, and the types that are not supported raise the errors of the JSON path. Quotes inside string literals are not identifiers."""
     result = []
     plain = (
         []
     )  # the text outside quoted names and literals, which is searched for collations
 
     def flush() -> None:
-        text = _SPARK_DDL_COLLATE.sub("", "".join(plain))
+        # Spark accepts any whitespace between a name and its type
+        text = re.sub(r"\s+", " ", "".join(plain))
+        if _SPARK_VOID.search(text):
+            raise _unsupported("void")
+        if _SPARK_CALENDAR_INTERVAL.search(text):
+            raise NotImplementedError(_CALENDAR_INTERVAL_ERROR)
+        text = _SPARK_DDL_COLLATE.sub("", text)
+        text = _SPARK_REAL.sub("float", text)
         result.append(_SPARK_BARE_DECIMAL.sub("decimal(10, 0)", text))
         plain.clear()
 

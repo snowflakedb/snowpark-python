@@ -40,6 +40,7 @@ from snowflake.snowpark.types import (
     StringType,
     StructField,
     StructType,
+    TimestampTimeZone,
     TimestampType,
     TimeType,
     VariantType,
@@ -142,13 +143,19 @@ def is_semi_structured(datatype: DataType) -> bool:
 
 
 def is_staged_as_string(datatype: DataType) -> bool:
-    return is_semi_structured(datatype) or isinstance(datatype, _AnsiIntervalType)
+    return (
+        is_semi_structured(datatype)
+        or isinstance(datatype, _AnsiIntervalType)
+        or isinstance(datatype, TimestampType)
+    )
 
 
 def staging_schema(schema: StructType) -> StructType:
     """The schema of the temporary table that staged Parquet files are copied into.
     Semi-structured columns are staged as JSON strings and parsed when the table is read. COPY INTO
-    can't load Parquet data into INTERVAL columns, so intervals are staged as strings too and cast."""
+    can't load Parquet data into INTERVAL columns, so intervals are staged as strings too and cast.
+    Timestamps are staged as ISO strings and cast with the format AUTO, because COPY INTO would
+    read them with the TIMESTAMP_INPUT_FORMAT of the session."""
     return StructType(
         [
             StructField(
@@ -167,18 +174,7 @@ def udtf_output_schema(schema: StructType) -> StructType:
     strings with their offsets. A UDTF can only return a naive datetime for TIMESTAMP_LTZ, which Snowflake reads
     in the session time zone, so an aware value would lose its offset.
     :func:`cast_udtf_output_columns` converts them to the target types."""
-    return StructType(
-        [
-            StructField(
-                field.name,
-                StringType()
-                if isinstance(field.datatype, TimestampType)
-                else field.datatype,
-                field.nullable,
-            )
-            for field in staging_schema(schema).fields
-        ]
-    )
+    return staging_schema(schema)
 
 
 def is_arrow_data(item: Any) -> bool:
@@ -391,20 +387,9 @@ def _json_dumps_exact_decimals(value: Any) -> str:
     if isinstance(value, (list, tuple)):
         return "[" + ", ".join(_json_dumps_exact_decimals(v) for v in value) + "]"
     if value is None or isinstance(value, (str, int, float)):
-        return _dumps_json(value)
+        return json.dumps(value)
     # the other types are converted by the encoder, whose result may contain decimals
     return _json_dumps_exact_decimals(PythonObjJSONEncoder().default(value))
-
-
-def _dumps_json(value: Any, **kwargs: Any) -> str:
-    try:
-        return json.dumps(value, allow_nan=False, **kwargs)
-    except ValueError as exc:
-        if "Out of range float" in str(exc):
-            raise ValueError(
-                "NaN and infinity can't be stored in semi-structured columns"
-            ) from None
-        raise
 
 
 def _json_dumps(value: Any) -> Optional[str]:
@@ -414,7 +399,7 @@ def _json_dumps(value: Any) -> Optional[str]:
         return None
     if _contains_decimal(value):
         return _json_dumps_exact_decimals(value)
-    return _dumps_json(value, cls=PythonObjJSONEncoder)
+    return json.dumps(value, cls=PythonObjJSONEncoder)
 
 
 # The formats of Python 3.10's fromisoformat(), which are the only ones that every supported Python
@@ -525,13 +510,37 @@ def _check_timestamp_input(value: Any) -> None:
         raise ValueError(f"{value!r} is not a datetime, date or timestamp string")
 
 
+# The fixed formats of the staged timestamp strings, which are converted with these explicit
+# formats, because the TIMESTAMP_INPUT_FORMAT of the session applies to every other format.
+TIMESTAMP_FORMAT = 'YYYY-MM-DD"T"HH24:MI:SS.FF9'
+TIMESTAMP_TZ_FORMAT = TIMESTAMP_FORMAT + "TZH:TZM"
+# the length of a staged timestamp without an offset
+TIMESTAMP_STRING_LENGTH = 29
+
+
+def _canonical_timestamp_string(text: str) -> Optional[str]:
+    """``YYYY-MM-DDTHH:MM:SS.fffffffff``, with ``+HH:MM`` if the text has an offset, or ``None``
+    if it isn't a timestamp string."""
+    match = _TIMESTAMP_PATTERN.fullmatch(text)
+    if match is None:
+        return None
+    year, month, day, hour, minute, second, fraction, offset = match.groups()
+    result = (
+        f"{year}-{month}-{day}T{hour or '00'}:{minute or '00'}:{second or '00'}."
+        f"{(fraction or '').ljust(9, '0')}"
+    )
+    if offset:
+        result += "+00:00" if offset == "Z" else offset
+    return result
+
+
 def _to_timestamp_string(value: Any) -> Any:
-    # timestamps are staged as ISO strings so that COPY INTO keeps the time zone offset for
-    # TIMESTAMP_TZ and interprets naive values in the session time zone for TIMESTAMP_LTZ
+    # timestamps are staged as strings in a fixed format that keeps the nanoseconds and the time
+    # zone offset for TIMESTAMP_TZ, and that is interpreted in the session time zone for
+    # TIMESTAMP_LTZ if it has no offset
     _check_timestamp_input(value)
-    if isinstance(value, datetime.date):
-        return value.isoformat()
-    return value
+    text = value.isoformat() if isinstance(value, datetime.date) else value
+    return _canonical_timestamp_string(text) or text
 
 
 _DAY_TIME_FIELD_NANOS = {
@@ -657,7 +666,10 @@ def _decimal_converter(precision: int, scale: int) -> Callable[[Any], Any]:
         elif isinstance(value, numbers.Real):
             value = context.create_decimal(str(float(value)))
         elif isinstance(value, str):
-            value = context.create_decimal(value)
+            try:
+                value = context.create_decimal(value)
+            except decimal.InvalidOperation:
+                raise ValueError(f"{value!r} is not a decimal number") from None
         if isinstance(value, decimal.Decimal):
             if not value.is_finite():
                 raise ValueError(f"{value!r} is not a finite number")
@@ -1354,9 +1366,31 @@ def udtf_rows(
 def _cast_staged_column(
     column: "snowflake.snowpark.Column", datatype: DataType
 ) -> "snowflake.snowpark.Column":
-    """Casts a column of staged strings to the target type: JSON strings are parsed, and interval
-    strings are cast to the interval type with all fields first. Snowflake only casts a string to
+    """Casts a column of staged strings to the target type: JSON strings are parsed, timestamp
+    strings are converted with explicit formats, and interval strings are cast to the interval type with all fields first. Snowflake only casts a string to
     a subtype, such as INTERVAL DAY TO HOUR, if the string has just the fields of that subtype."""
+    if isinstance(datatype, TimestampType):
+        from snowflake.snowpark.functions import (
+            length,
+            lit,
+            to_timestamp,
+            to_timestamp_ltz,
+            to_timestamp_ntz,
+            to_timestamp_tz,
+            when,
+        )
+
+        convert = {
+            TimestampTimeZone.NTZ: to_timestamp_ntz,
+            TimestampTimeZone.LTZ: to_timestamp_ltz,
+            TimestampTimeZone.TZ: to_timestamp_tz,
+        }.get(datatype.tz, to_timestamp)
+        # the formats are explicit, because the TIMESTAMP_INPUT_FORMAT of the session applies to
+        # the others, and the offset is the only difference of the two formats
+        return when(
+            length(column) == TIMESTAMP_STRING_LENGTH,
+            convert(column, lit(TIMESTAMP_FORMAT)),
+        ).otherwise(convert(column, lit(TIMESTAMP_TZ_FORMAT)))
     if isinstance(datatype, _AnsiIntervalType):
         full_type = type(datatype)()
         column = column.cast(full_type)
@@ -1379,17 +1413,12 @@ def cast_udtf_output_columns(
     timestamp columns, parsing the semi-structured JSON columns and casting the interval strings."""
     from snowflake.snowpark.functions import col
 
-    if not any(
-        isinstance(f.datatype, TimestampType) or is_staged_as_string(f.datatype)
-        for f in schema.fields
-    ):
+    if not any(is_staged_as_string(f.datatype) for f in schema.fields):
         return df
     columns = []
     for field in schema.fields:
         column = col(field.name)
-        if isinstance(field.datatype, TimestampType):
-            column = column.cast(field.datatype)
-        elif is_staged_as_string(field.datatype):
+        if is_staged_as_string(field.datatype):
             column = _cast_staged_column(column, field.datatype)
         columns.append(column.alias(field.name))
     return df.select(columns, _emit_ast=_emit_ast)
