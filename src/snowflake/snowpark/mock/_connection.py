@@ -479,6 +479,7 @@ class MockServerConnection:
         source_compression: str = "AUTO_DETECT",
         overwrite: bool = False,
         is_in_udf: bool = False,
+        statement_params: Optional[Dict[str, str]] = None,
     ) -> Optional[Dict[str, Any]]:
         if compress_data:
             self.log_not_supported_error(

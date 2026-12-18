@@ -16,11 +16,14 @@ from snowflake.snowpark._internal.utils import (
     is_in_stored_procedure,
     is_single_quoted,
     normalize_local_file,
+    escape_quotes_and_backslashes,
     normalize_remote_file_or_dir,
     result_set_to_rows,
     split_path,
+    validate_object_name,
     validate_stage_location,
 )
+from snowflake.snowpark.row import Row
 
 
 class PutResult(NamedTuple):
@@ -267,6 +270,7 @@ class FileOperation:
         auto_compress: bool = True,
         source_compression: str = "AUTO_DETECT",
         overwrite: bool = False,
+        statement_params: Optional[Dict[str, str]] = None,
     ) -> PutResult:
         """Uploads local files to the stage via a file stream.
 
@@ -285,6 +289,7 @@ class FileOperation:
             source_compression: Specifies the method of compression used on already-compressed files that are being staged.
                 Values can be 'AUTO_DETECT', 'GZIP', 'BZ2', 'BROTLI', 'ZSTD', 'DEFLATE', 'RAW_DEFLATE', 'NONE'. Defaults to "AUTO_DETECT".
             overwrite: Specifies whether Snowflake will overwrite an existing file with the same name during upload. Defaults to False.
+            statement_params: Dictionary of statement level parameters to be set while executing this action.
 
         Returns:
             An object of :class:`PutResult` which represents the results of an uploaded file.
@@ -317,6 +322,7 @@ class FileOperation:
                 compress_data=auto_compress,
                 source_compression=source_compression,
                 overwrite=overwrite,
+                statement_params=statement_params,
             )
             result_data = put_result["data"]
 
@@ -600,3 +606,53 @@ class FileOperation:
             data["sha1"] = data.get("sha1", None)  # sha1 is not used for stage
             results.append(ListResult(**data))
         return results
+
+    def refresh_directory(
+        self,
+        stage_name: str,
+        *,
+        subpath: Optional[str] = None,
+        statement_params: Optional[Dict[str, str]] = None,
+    ) -> List[Row]:
+        """Refreshes the directory table of a stage so that it reflects the files currently on the stage.
+
+        Directory tables on internal stages are not updated automatically. Call this method after files
+        are added to or removed from the stage and before querying the directory table with
+        :meth:`Session.directory`.
+
+        References: `Snowflake ALTER STAGE command <https://docs.snowflake.com/en/sql-reference/sql/alter-stage>`_.
+
+        Example::
+
+            >>> _ = session.sql("create or replace temp stage mystage directory = (enable = true)").collect()
+            >>> _ = session.file.put("tests/resources/testCSV.csv", "@mystage/prefix1", auto_compress=False)
+            >>> _ = session.file.put("tests/resources/testJson.json", "@mystage/prefix2", auto_compress=False)
+            >>> # Refresh the whole directory table.
+            >>> refreshed = session.file.refresh_directory("mystage")
+            >>> session.directory("mystage").count()
+            2
+            >>> # Refresh only the files under a subpath.
+            >>> refreshed = session.file.refresh_directory("mystage", subpath="prefix1")
+
+        Args:
+            stage_name: The name of the stage, optionally qualified with database and schema names.
+                A leading ``@`` is accepted and ignored.
+            subpath: Limits the refresh to the files under this path of the stage.
+                Default: ``None`` (the whole stage is refreshed).
+            statement_params: Dictionary of statement level parameters to be set while executing this action.
+
+        Returns:
+            A ``list`` of :class:`Row` objects with the columns ``file``, ``status`` and ``description``
+            for each file that was registered, removed or updated in the directory table.
+        """
+        stage_name = stage_name.strip()
+        if stage_name.startswith("@"):
+            stage_name = stage_name[1:]
+        validate_object_name(stage_name)
+
+        query = f"ALTER STAGE {stage_name} REFRESH"
+        if subpath is not None:
+            query += f" SUBPATH = '{escape_quotes_and_backslashes(subpath)}'"
+        return self._session.sql(query, _emit_ast=False)._internal_collect_with_tag(
+            statement_params=statement_params
+        )
