@@ -49,6 +49,7 @@ from snowflake.snowpark.types import (
     BinaryType,
     BooleanType,
     DateType,
+    DayTimeIntervalType,
     DecFloatType,
     DecimalType,
     DoubleType,
@@ -62,6 +63,7 @@ from snowflake.snowpark.types import (
     TimestampType,
     TimeType,
     VariantType,
+    YearMonthIntervalType,
 )
 
 try:
@@ -3061,3 +3063,274 @@ def test_udtf_ingestion_error_names_the_unpicklable_partition(tmp_path):
     finally:
         sys.path.remove(str(tmp_path))
         sys.modules.pop("cds_lock_glob_mod", None)
+
+
+_INTERVAL_SCHEMA = StructType(
+    [
+        StructField("D", DayTimeIntervalType()),
+        StructField(
+            "H", DayTimeIntervalType(DayTimeIntervalType.DAY, DayTimeIntervalType.HOUR)
+        ),
+        StructField("Y", YearMonthIntervalType()),
+        StructField("M", YearMonthIntervalType(YearMonthIntervalType.MONTH)),
+        StructField("I", LongType()),
+    ]
+)
+
+
+def test_interval_schemas_and_validation():
+    validate_schema(_INTERVAL_SCHEMA)
+    assert [f.datatype for f in staging_schema(_INTERVAL_SCHEMA).fields] == [
+        StringType(),
+        StringType(),
+        StringType(),
+        StringType(),
+        LongType(),
+    ]
+    assert [f.datatype for f in udtf_output_schema(_INTERVAL_SCHEMA).fields] == [
+        StringType(),
+        StringType(),
+        StringType(),
+        StringType(),
+        LongType(),
+    ]
+    for nested in (
+        ArrayType(DayTimeIntervalType()),
+        MapType(StringType(), YearMonthIntervalType()),
+        StructType([StructField("X", DayTimeIntervalType())]),
+        ArrayType(ArrayType(YearMonthIntervalType())),
+    ):
+        with pytest.raises(
+            NotImplementedError, match="yet in arrays, maps and structs"
+        ):
+            validate_schema(StructType([StructField("N", nested)]))
+    with pytest.raises(NotImplementedError, match="A key of column N"):
+        validate_schema(
+            StructType([StructField("N", MapType(DayTimeIntervalType(), StringType()))])
+        )
+
+
+def _day_time(value):
+    return conversion._value_converter(DayTimeIntervalType())(value)
+
+
+def _year_month(value):
+    return conversion._value_converter(YearMonthIntervalType())(value)
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        (datetime.timedelta(0), "0 00:00:00.000000"),
+        (
+            datetime.timedelta(
+                days=3, hours=4, minutes=5, seconds=6, microseconds=123456
+            ),
+            "3 04:05:06.123456",
+        ),
+        (datetime.timedelta(microseconds=1), "0 00:00:00.000001"),
+        # Python normalizes -1us to days=-1, seconds=86399, microseconds=999999
+        (datetime.timedelta(microseconds=-1), "-0 00:00:00.000001"),
+        (datetime.timedelta(days=-2, hours=-3), "-2 03:00:00.000000"),
+        (datetime.timedelta(days=-1, seconds=1), "-0 23:59:59.000000"),
+        (datetime.timedelta.max, "999999999 23:59:59.999999"),
+        (datetime.timedelta.min, "-999999999 00:00:00.000000"),
+    ],
+)
+def test_day_time_interval_converter(value, expected):
+    assert _day_time(value) == expected
+
+
+@pytest.mark.parametrize(
+    "value", [True, 1, 1.5, "1 00:00:00", b"1", datetime.time(1), (1,)]
+)
+def test_day_time_interval_converter_rejects(value):
+    with pytest.raises(ValueError, match="timedelta"):
+        _day_time(value)
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        (0, "+0-00"),
+        (14, "+1-02"),
+        (-14, "-1-02"),
+        (11, "+0-11"),
+        (-1, "-0-01"),
+        (12 * 999_999_999 + 11, "+999999999-11"),
+    ],
+)
+def test_year_month_interval_converter(value, expected):
+    assert _year_month(value) == expected
+
+
+@pytest.mark.parametrize(
+    "value", [True, 1.0, "1-02", datetime.timedelta(days=1), decimal.Decimal(1)]
+)
+def test_year_month_interval_converter_rejects(value):
+    with pytest.raises(ValueError, match="months"):
+        _year_month(value)
+
+
+def test_interval_leading_field_is_limited_to_9_digits():
+    with pytest.raises(ValueError, match="9 digits of years"):
+        _year_month(12 * 10**9)
+    with pytest.raises(ValueError, match="9 digits of years"):
+        _year_month(-12 * 10**9)
+
+
+def test_numpy_and_pandas_intervals():
+    np = pytest.importorskip("numpy")
+    assert _year_month(np.int32(-14)) == "-1-02"
+    assert _year_month(np.int64(3)) == "+0-03"
+    with pytest.raises(ValueError, match="months"):
+        _year_month(np.bool_(True))
+    with pytest.raises(ValueError, match="months"):
+        _year_month(np.float64(1))
+    assert _day_time(np.timedelta64(90, "m")) == "0 01:30:00.000000"
+    assert _day_time(np.timedelta64(-1, "D")) == "-1 00:00:00.000000"
+    assert _day_time(np.timedelta64(1, "W")) == "7 00:00:00.000000"
+    assert _day_time(np.timedelta64(1500, "ms")) == "0 00:00:01.500000"
+    assert _day_time(np.timedelta64(1, "ns")) == "0 00:00:00.000000001"
+    assert _day_time(np.timedelta64(-1, "ns")) == "-0 00:00:00.000000001"
+    assert _day_time(np.timedelta64(2000, "ns")) == "0 00:00:00.000002"
+    with pytest.raises(ValueError, match="use None"):
+        _day_time(np.timedelta64("NaT"))
+    with pytest.raises(ValueError, match="unit"):
+        _day_time(np.timedelta64(1, "M"))
+    with pytest.raises(ValueError, match="9 digits of days"):
+        _day_time(np.timedelta64(10**9 + 1, "D"))
+    pd = pytest.importorskip("pandas")
+    assert (
+        _day_time(pd.Timedelta("1 days 00:00:00.000000001")) == "1 00:00:00.000000001"
+    )
+    assert _day_time(pd.Timedelta(-1, "ns")) == "-0 00:00:00.000000001"
+    assert _day_time(pd.Timedelta(hours=1)) == "0 01:00:00.000000"
+    with pytest.raises(ValueError, match="timedelta"):
+        _day_time(pd.NaT)
+
+
+def test_interval_rows_are_converted_in_udtf_and_report_the_column():
+    converters = udtf_row_converters(_INTERVAL_SCHEMA)
+    row = convert_row(
+        (
+            datetime.timedelta(days=1, seconds=1),
+            datetime.timedelta(hours=-5),
+            14,
+            -1,
+            7,
+        ),
+        converters,
+        _INTERVAL_SCHEMA.fields,
+        0,
+    )
+    assert row == ("1 00:00:01.000000", "-0 05:00:00.000000", "+1-02", "-0-01", 7)
+    with pytest.raises(SnowparkDataframeReaderException, match="column D"):
+        convert_row((1, None, None, None, 1), converters, _INTERVAL_SCHEMA.fields, 0)
+
+
+@requires_pyarrow
+@pytest.mark.parametrize(
+    "unit, values, expected",
+    [
+        ("s", [1, -1, None], ["0 00:00:01.000000", "-0 00:00:01.000000", None]),
+        ("ms", [1500, None], ["0 00:00:01.500000", None]),
+        (
+            "us",
+            [1, -1, 86400 * 10**6],
+            ["0 00:00:00.000001", "-0 00:00:00.000001", "1 00:00:00.000000"],
+        ),
+        (
+            "ns",
+            [1, -1, 1000, 86400 * 10**9 + 5, None],
+            [
+                "0 00:00:00.000000001",
+                "-0 00:00:00.000000001",
+                "0 00:00:00.000001",
+                "1 00:00:00.000000005",
+                None,
+            ],
+        ),
+    ],
+)
+def test_arrow_durations_are_staged_as_interval_strings(unit, values, expected):
+    schema = StructType([StructField("D", DayTimeIntervalType())])
+    table = pa.table({"d": pa.array(values, pa.duration(unit))})
+    # no pandas, which UDTFs often don't have
+    with mock.patch.dict("sys.modules", {"pandas": None}):
+        staged = conversion.arrow_to_staged_table(table, FieldMatcher(schema), 0)
+    assert staged.schema.field("D").type == pa.string()
+    assert staged.column("D").to_pylist() == expected
+
+
+@requires_pyarrow
+def test_arrow_year_month_intervals_and_type_checks():
+    schema = StructType(
+        [
+            StructField("Y", YearMonthIntervalType()),
+            StructField("D", DayTimeIntervalType()),
+        ]
+    )
+    matcher = FieldMatcher(schema)
+    staged = conversion.arrow_to_staged_table(
+        pa.table(
+            {
+                "y": pa.array([14, -14, None, 0], pa.int32()),
+                "d": pa.array([None, None, None, None], pa.null()),
+            }
+        ),
+        matcher,
+        0,
+    )
+    assert staged.column("Y").to_pylist() == ["+1-02", "-1-02", None, "+0-00"]
+    assert staged.column("D").to_pylist() == [None] * 4
+    with pytest.raises(SnowparkDataframeReaderException, match="Y"):
+        conversion.arrow_to_staged_table(
+            pa.table({"y": pa.array([1.0]), "d": pa.array([1], pa.duration("s"))}),
+            matcher,
+            0,
+        )
+    with pytest.raises(SnowparkDataframeReaderException, match="D"):
+        conversion.arrow_to_staged_table(
+            pa.table({"y": pa.array([1]), "d": pa.array([1])}), matcher, 0
+        )
+    with pytest.raises(SnowparkDataframeReaderException, match="9 digits"):
+        conversion.arrow_to_staged_table(
+            pa.table(
+                {"y": pa.array([12 * 10**9]), "d": pa.array([1], pa.duration("s"))}
+            ),
+            matcher,
+            0,
+        )
+
+
+@requires_pyarrow
+def test_interval_rows_are_staged_as_strings():
+    matcher = FieldMatcher(_INTERVAL_SCHEMA)
+    table = conversion.rows_to_arrow_table(
+        [
+            (datetime.timedelta(days=1), datetime.timedelta(hours=2), 14, 5, 1),
+            (None, None, None, None, None),
+        ],
+        matcher,
+        0,
+    )
+    assert table.column("D").to_pylist() == ["1 00:00:00.000000", None]
+    assert table.column("H").to_pylist() == ["0 02:00:00.000000", None]
+    assert table.column("Y").to_pylist() == ["+1-02", None]
+    assert table.column("M").to_pylist() == ["+0-05", None]
+    assert table.schema.field("D").type == pa.string()
+
+
+def test_cast_staged_columns_casts_in_two_steps():
+    for func in (conversion.cast_staged_columns, conversion.cast_udtf_output_columns):
+        df = mock.MagicMock()
+        func(df, _INTERVAL_SCHEMA)
+        sql = [str(c._expression) for c in df.select.call_args[0][0]]
+        assert len(sql) == 5
+    # a table without intervals is returned as is
+    df = mock.MagicMock()
+    assert (
+        conversion.cast_staged_columns(df, StructType([StructField("I", LongType())]))
+        is df
+    )

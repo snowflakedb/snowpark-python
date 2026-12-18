@@ -11,6 +11,7 @@ import pytest
 from snowflake.snowpark import Row as SnowparkRow
 from snowflake.snowpark.types import (
     ArrayType,
+    DayTimeIntervalType,
     DecimalType,
     IntegerType,
     LongType,
@@ -21,6 +22,7 @@ from snowflake.snowpark.types import (
     TimestampTimeZone,
     TimestampType,
     VariantType,
+    YearMonthIntervalType,
 )
 
 try:
@@ -33,6 +35,7 @@ pyspark_datasource = pytest.importorskip("pyspark.sql.datasource")
 from pyspark.sql import Row  # noqa: E402
 from pyspark.sql.types import (  # noqa: E402
     ArrayType as SparkArrayType,
+    DayTimeIntervalType as SparkDayTimeIntervalType,
     DecimalType as SparkDecimalType,
     IntegerType as SparkIntegerType,
     MapType as SparkMapType,
@@ -42,6 +45,7 @@ from pyspark.sql.types import (  # noqa: E402
     TimestampType as SparkTimestampType,
     VariantType as SparkVariantType,
     VariantVal,
+    YearMonthIntervalType as SparkYearMonthIntervalType,
 )
 
 pytestmark = [
@@ -202,6 +206,72 @@ def test_pyspark_data_source_udtf_ingestion(session, external_access_integration
 def test_pyspark_data_source_types_udtf_ingestion(session, external_access_integration):
     _check_types(
         session.read.format(SparkTypesDataSource)
+        .option("snowpark.external_access_integration", external_access_integration)
+        .load()
+    )
+
+
+class SparkIntervalsDataSource(pyspark_datasource.DataSource):
+    """A PySpark data source with a collated string and interval columns."""
+
+    def schema(self):
+        return SparkStructType(
+            [
+                SparkStructField("id", SparkIntegerType()),
+                SparkStructField("name", SparkStringType("UTF8_LCASE")),
+                SparkStructField("dt", SparkDayTimeIntervalType()),
+                SparkStructField("dh", SparkDayTimeIntervalType(0, 1)),
+                SparkStructField("ym", SparkYearMonthIntervalType()),
+                SparkStructField("m", SparkYearMonthIntervalType(1, 1)),
+            ]
+        )
+
+    def reader(self, schema):
+        assert isinstance(schema["dh"].dataType, SparkDayTimeIntervalType)
+        return SparkIntervalsReader()
+
+
+class SparkIntervalsReader(pyspark_datasource.DataSourceReader):
+    def read(self, partition):
+        yield (
+            1,
+            "Mixed",
+            datetime.timedelta(days=1, hours=2, microseconds=3),
+            datetime.timedelta(days=-2, hours=-3),
+            14,
+            -14,
+        )
+        yield (2, None, None, None, None, None)
+
+
+def _check_intervals(df):
+    types = [f.datatype for f in df.schema.fields]
+    assert isinstance(types.pop(1), StringType)  # without a collation
+    assert types == [
+        LongType(),
+        DayTimeIntervalType(0, 3),
+        DayTimeIntervalType(0, 1),
+        YearMonthIntervalType(0, 1),
+        YearMonthIntervalType(1, 1),
+    ]
+    r1, r2 = df.sort("id").collect()
+    assert r1["NAME"] == "Mixed"
+    assert r1["DT"] == datetime.timedelta(days=1, hours=2, microseconds=3)
+    assert r1["DH"] == datetime.timedelta(days=-2, hours=-3)
+    assert r1["YM"] == "+1-02"
+    assert r1["M"] == "-14"
+    assert list(r2)[1:] == [None] * 5
+
+
+def test_pyspark_intervals_and_collations_local_ingestion(session):
+    _check_intervals(session.read.format(SparkIntervalsDataSource).load())
+
+
+def test_pyspark_intervals_and_collations_udtf_ingestion(
+    session, external_access_integration
+):
+    _check_intervals(
+        session.read.format(SparkIntervalsDataSource)
         .option("snowpark.external_access_integration", external_access_integration)
         .load()
     )

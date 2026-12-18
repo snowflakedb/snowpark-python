@@ -74,6 +74,9 @@ subclass works as is. For these data sources:
 - ``reader()`` receives a ``pyspark.sql.types.StructType``, and ``schema()`` can return one.
 - ``TIMESTAMP`` is read as ``TIMESTAMP_LTZ``, following Spark.
 - ``pyspark.sql.Row`` and ``pyspark.sql.types.VariantVal`` values are supported in ``read()``.
+- String collations, such as ``StringType("UTF8_LCASE")``, are not kept: the column is a plain
+  ``STRING``, so comparisons in Snowflake don't use the collation. ``DayTimeIntervalType`` and
+  ``YearMonthIntervalType`` are supported, but ``CalendarIntervalType`` and ``NullType`` aren't.
 - In server-side ingestion, the ``pyspark`` package is added to ``snowpark.packages`` automatically.
   Installed libraries that define the data source, such as ``pyspark-data-sources``, and their
   dependencies must also be available in the UDTF: add them to ``snowpark.packages`` (with
@@ -250,12 +253,19 @@ class DataSourceReader(ABC):
         extra or duplicated name raises an error. Like in PySpark, values of any type are
         converted into ``STRING`` columns with ``str()``, except that booleans become ``true`` or ``false``.
 
+        Interval columns (``DayTimeIntervalType`` and ``YearMonthIntervalType``, but not inside
+        arrays, maps or structs) take ``datetime.timedelta`` or ``numpy.timedelta64`` values for day-time
+        intervals, and an ``int`` number of months for year-month intervals. Like casts in Snowflake,
+        a value is truncated to the fields of its column type, so 2 days and 10.5 hours are read as 2
+        days and 10 hours into ``DayTimeIntervalType(DayTimeIntervalType.DAY, DayTimeIntervalType.HOUR)``.
+
         The columns of a ``RecordBatch`` or ``Table`` are matched to the schema by name only, the
         same way, and must be exactly the schema fields. Like in PySpark, Arrow data is not
         converted between kinds of types, so a column type must match the schema type. Only lossless
         widenings are accepted: integers of any width for integer columns, and also for decimal
         columns if the values fit; floats of any width for float columns; ``string`` or ``large_string``
-        for ``STRING``. Dictionary and view types are decoded, and a ``null`` column fits any column.
+        for ``STRING``; ``duration`` for day-time intervals; integers (months) for year-month intervals.
+        Dictionary and view types are decoded, and a ``null`` column fits any column.
 
         Args:
             partition: One of the partitions returned by :meth:`partitions`, or ``None`` if there

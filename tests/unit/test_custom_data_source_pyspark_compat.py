@@ -37,7 +37,6 @@ from snowflake.snowpark.datasource import (
     DataSourceReader,
     DataSourceReaderLike,
     DataSourceRegistration,
-    InputPartition,
     _validate_data_source_class,
 )
 from snowflake.snowpark.types import (
@@ -46,6 +45,7 @@ from snowflake.snowpark.types import (
     BooleanType,
     ByteType,
     DateType,
+    DayTimeIntervalType,
     DecimalType,
     DoubleType,
     FloatType,
@@ -61,6 +61,7 @@ from snowflake.snowpark.types import (
     TimestampType,
     TimeType,
     VariantType,
+    YearMonthIntervalType,
 )
 
 # Fake classes that look like PySpark's to Snowpark, so that these tests don't need PySpark.
@@ -220,6 +221,11 @@ def test_detection():
         ("variant", VariantType()),
         ("time(6)", TimeType()),
         ({"type": "udt", "sqlType": "binary"}, BinaryType()),
+        # collations are dropped
+        ("string collate UTF8_LCASE", StringType()),
+        ("string collate UNICODE_CI", StringType()),
+        ("varchar(10) collate UTF8_LCASE", StringType(10)),
+        ("char(3) collate UTF8_LCASE", StringType(3)),
     ],
 )
 def test_spark_json_to_snowpark_type(spark_type, expected):
@@ -228,11 +234,58 @@ def test_spark_json_to_snowpark_type(spark_type, expected):
 
 @pytest.mark.parametrize(
     "spark_type",
-    ["interval day to second", "void", "calendarinterval", {"type": "udt"}, 1],
+    [
+        "void",
+        "calendarinterval",
+        "interval",
+        "interval second to day",
+        "interval year to day",
+        "interval day to year",
+        {"type": "udt"},
+        1,
+    ],
 )
 def test_spark_json_to_snowpark_type_unsupported(spark_type):
     with pytest.raises(NotImplementedError, match="not supported"):
         spark_json_to_snowpark_type(spark_type)
+
+
+def test_calendar_interval_error_explains():
+    with pytest.raises(NotImplementedError, match="CalendarIntervalType.*no Snowflake"):
+        spark_json_to_snowpark_type("interval")
+
+
+_DAY_TIME_SUBTYPES = [
+    ("interval day to second", 0, 3),
+    ("interval day to minute", 0, 2),
+    ("interval day to hour", 0, 1),
+    ("interval day", 0, 0),
+    ("interval hour to second", 1, 3),
+    ("interval hour to minute", 1, 2),
+    ("interval hour", 1, 1),
+    ("interval minute to second", 2, 3),
+    ("interval minute", 2, 2),
+    ("interval second", 3, 3),
+]
+_YEAR_MONTH_SUBTYPES = [
+    ("interval year to month", 0, 1),
+    ("interval year", 0, 0),
+    ("interval month", 1, 1),
+]
+
+
+@pytest.mark.parametrize("name, start, end", _DAY_TIME_SUBTYPES)
+def test_day_time_interval_json_round_trip(name, start, end):
+    datatype = spark_json_to_snowpark_type(name)
+    assert datatype == DayTimeIntervalType(start, end)
+    assert snowpark_type_to_spark_json(datatype) == name
+
+
+@pytest.mark.parametrize("name, start, end", _YEAR_MONTH_SUBTYPES)
+def test_year_month_interval_json_round_trip(name, start, end):
+    datatype = spark_json_to_snowpark_type(name)
+    assert datatype == YearMonthIntervalType(start, end)
+    assert snowpark_type_to_spark_json(datatype) == name
 
 
 def test_spark_json_to_snowpark_schema():
@@ -462,3 +515,30 @@ def test_spark_rows_in_semi_structured_columns():
     assert json.loads(convert(struct, FakeSparkRow(X=1))) == {"X": 1}
     with pytest.raises(ValueError, match="which"):
         convert(ArrayType(), FakeSparkRow(X=1))
+
+
+def test_pyspark_interval_and_collated_schema():
+    pyspark_types = pytest.importorskip("pyspark.sql.types")
+    spark_schema = pyspark_types.StructType(
+        [
+            pyspark_types.StructField(
+                "a", pyspark_types.StringType("UTF8_LCASE"), False
+            ),
+            pyspark_types.StructField("b", pyspark_types.DayTimeIntervalType(0, 1)),
+            pyspark_types.StructField("c", pyspark_types.YearMonthIntervalType(1, 1)),
+        ]
+    )
+    schema = pyspark_compat.pyspark_struct_type_to_snowpark(spark_schema)
+    assert [f.datatype for f in schema.fields] == [
+        StringType(),
+        DayTimeIntervalType(0, 1),
+        YearMonthIntervalType(1, 1),
+    ]
+    back = pyspark_compat.to_pyspark_struct_type(schema)
+    assert back["b"].dataType == pyspark_types.DayTimeIntervalType(0, 1)
+    assert back["c"].dataType == pyspark_types.YearMonthIntervalType(1, 1)
+    for spark_type in (pyspark_types.CalendarIntervalType(), pyspark_types.NullType()):
+        with pytest.raises(NotImplementedError, match="not supported"):
+            pyspark_compat.pyspark_struct_type_to_snowpark(
+                pyspark_types.StructType([pyspark_types.StructField("x", spark_type)])
+            )

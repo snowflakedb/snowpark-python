@@ -18,6 +18,7 @@ from snowflake.snowpark.types import (
     ByteType,
     DataType,
     DateType,
+    DayTimeIntervalType,
     DecimalType,
     DoubleType,
     FloatType,
@@ -32,6 +33,7 @@ from snowflake.snowpark.types import (
     TimestampType,
     TimeType,
     VariantType,
+    YearMonthIntervalType,
 )
 
 PYSPARK_PACKAGE = "pyspark"
@@ -53,6 +55,21 @@ _SPARK_SIMPLE_TYPES = {
 _SPARK_DECIMAL = re.compile(r"decimal\(\s*(\d+)\s*,\s*(-?\d+)\s*\)")
 _SPARK_CHAR = re.compile(r"(?:var)?char\(\s*(\d+)\s*\)")
 _SPARK_TIME = re.compile(r"time(?:\(\s*\d+\s*\))?")
+# Collations aren't kept: the values are the same, only their comparisons differ
+_SPARK_COLLATION = re.compile(r"\s+collate\s+\S+")
+_SPARK_INTERVAL = re.compile(
+    r"interval\s+(year|month|day|hour|minute|second)(?:\s+to\s+(year|month|day|hour|minute|second))?"
+)
+_YEAR_MONTH_FIELDS = {
+    "year": YearMonthIntervalType.YEAR,
+    "month": YearMonthIntervalType.MONTH,
+}
+_DAY_TIME_FIELDS = {
+    "day": DayTimeIntervalType.DAY,
+    "hour": DayTimeIntervalType.HOUR,
+    "minute": DayTimeIntervalType.MINUTE,
+    "second": DayTimeIntervalType.SECOND,
+}
 
 
 def _is_pyspark_module(module_name: Optional[str]) -> bool:
@@ -95,10 +112,24 @@ def _unsupported(spark_type: Any) -> NotImplementedError:
     )
 
 
+def _spark_interval_to_snowpark_type(name: str) -> Optional[DataType]:
+    match = _SPARK_INTERVAL.fullmatch(name)
+    if match is None:
+        return None
+    start, end = match.group(1), match.group(2) or match.group(1)
+    for fields, interval_type in (
+        (_YEAR_MONTH_FIELDS, YearMonthIntervalType),
+        (_DAY_TIME_FIELDS, DayTimeIntervalType),
+    ):
+        if start in fields and end in fields and fields[start] <= fields[end]:
+            return interval_type(fields[start], fields[end])
+    return None
+
+
 def spark_json_to_snowpark_type(spark_type: Any) -> DataType:
     """Converts a type in Spark's JSON schema format (``DataType.jsonValue()``) to a Snowpark type."""
     if isinstance(spark_type, str):
-        name = spark_type.strip().lower()
+        name = _SPARK_COLLATION.sub("", spark_type.strip().lower())
         if name in _SPARK_SIMPLE_TYPES:
             return _SPARK_SIMPLE_TYPES[name]()
         if name == "timestamp":
@@ -116,6 +147,15 @@ def spark_json_to_snowpark_type(spark_type: Any) -> DataType:
             return StringType(int(match.group(1)))
         if _SPARK_TIME.fullmatch(name):
             return TimeType()
+        interval_type = _spark_interval_to_snowpark_type(name)
+        if interval_type is not None:
+            return interval_type
+        if name == "interval":
+            raise NotImplementedError(
+                "Spark type 'interval' (CalendarIntervalType) is not supported by Snowpark custom "
+                "data sources, because it has no Snowflake equivalent. Use DayTimeIntervalType "
+                "or YearMonthIntervalType."
+            )
         raise _unsupported(spark_type)
     if isinstance(spark_type, dict):
         kind = spark_type.get("type")
@@ -200,6 +240,8 @@ def snowpark_type_to_spark_json(datatype: DataType) -> Any:
         return "timestamp_ntz" if datatype.tz == TimestampTimeZone.NTZ else "timestamp"
     if isinstance(datatype, TimeType):
         return "time(6)"
+    if isinstance(datatype, (YearMonthIntervalType, DayTimeIntervalType)):
+        return datatype.simple_string()
     for name, snowpark_type in _SPARK_SIMPLE_TYPES.items():
         if type(datatype) is snowpark_type:
             return name

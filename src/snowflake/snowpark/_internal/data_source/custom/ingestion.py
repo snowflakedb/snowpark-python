@@ -42,10 +42,10 @@ from snowflake.snowpark._internal.data_source.custom.conversion import (
     FieldMatcher,
     arrow_table_to_parquet_bytesio,
     arrow_to_staged_table,
+    cast_staged_columns,
     cast_udtf_output_columns,
     is_arrow_data,
     iterate_read_result,
-    parse_semi_structured_columns,
     rows_to_arrow_table,
     staging_schema,
     to_row_tuple,
@@ -686,7 +686,7 @@ def _local_ingestion(
         _emit_ast=_emit_ast,
     )
     df = session.table(snowflake_table_name, _emit_ast=_emit_ast)
-    return parse_semi_structured_columns(df, schema, _emit_ast)
+    return cast_staged_columns(df, schema, _emit_ast)
 
 
 def _build_udtf_handler(

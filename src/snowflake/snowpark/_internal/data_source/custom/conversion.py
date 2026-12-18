@@ -34,6 +34,7 @@ from snowflake.snowpark.types import (
     BooleanType,
     DataType,
     DateType,
+    DayTimeIntervalType,
     DecimalType,
     MapType,
     StringType,
@@ -42,6 +43,8 @@ from snowflake.snowpark.types import (
     TimestampType,
     TimeType,
     VariantType,
+    YearMonthIntervalType,
+    _AnsiIntervalType,
     _FractionalType,
     _IntegralType,
 )
@@ -53,23 +56,38 @@ if TYPE_CHECKING:
 
 _SEMI_STRUCTURED_TYPES = (VariantType, ArrayType, MapType, StructType)
 _SUPPORTED_TYPES = (
-    _IntegralType,
-    _FractionalType,
-    StringType,
-    BinaryType,
-    BooleanType,
-    DateType,
-    TimeType,
-    TimestampType,
-) + _SEMI_STRUCTURED_TYPES
+    (
+        _IntegralType,
+        _FractionalType,
+        StringType,
+        BinaryType,
+        BooleanType,
+        DateType,
+        TimeType,
+        TimestampType,
+    )
+    + _SEMI_STRUCTURED_TYPES
+    + (YearMonthIntervalType, DayTimeIntervalType)
+)
+
+# Snowflake's INTERVAL types hold at most 9 digits in their leading field
+_MAX_INTERVAL_LEADING_FIELD = 999_999_999
 
 
-def _validate_datatype(datatype: Optional[DataType], description: str) -> None:
+def _validate_datatype(
+    datatype: Optional[DataType], description: str, nested: bool = False
+) -> None:
     from snowflake.snowpark.types import DecFloatType
 
     if not isinstance(datatype, _SUPPORTED_TYPES) or isinstance(datatype, DecFloatType):
         raise NotImplementedError(
             f"{description} has type {datatype}, which custom data sources don't support yet."
+        )
+    if nested and isinstance(datatype, _AnsiIntervalType):
+        # nested values are staged as JSON, which can't hold intervals
+        raise NotImplementedError(
+            f"{description} has type {datatype}, which custom data sources don't support yet "
+            "in arrays, maps and structs."
         )
     if isinstance(datatype, DecimalType):
         if (
@@ -84,15 +102,15 @@ def _validate_datatype(datatype: Optional[DataType], description: str) -> None:
     inner = description[0].lower() + description[1:]
     if isinstance(datatype, ArrayType):
         if datatype.element_type is not None:
-            _validate_datatype(datatype.element_type, f"An element of {inner}")
+            _validate_datatype(datatype.element_type, f"An element of {inner}", True)
     elif isinstance(datatype, MapType):
         if datatype.key_type is not None:
-            _validate_datatype(datatype.key_type, f"A key of {inner}")
+            _validate_datatype(datatype.key_type, f"A key of {inner}", True)
         if datatype.value_type is not None:
-            _validate_datatype(datatype.value_type, f"A value of {inner}")
+            _validate_datatype(datatype.value_type, f"A value of {inner}", True)
     elif isinstance(datatype, StructType):
         for field in datatype.fields:
-            _validate_datatype(field.datatype, f"Field {field.name} of {inner}")
+            _validate_datatype(field.datatype, f"Field {field.name} of {inner}", True)
 
 
 def validate_schema(schema: StructType) -> None:
@@ -116,14 +134,19 @@ def is_semi_structured(datatype: DataType) -> bool:
     return isinstance(datatype, _SEMI_STRUCTURED_TYPES)
 
 
+def is_staged_as_string(datatype: DataType) -> bool:
+    return is_semi_structured(datatype) or isinstance(datatype, _AnsiIntervalType)
+
+
 def staging_schema(schema: StructType) -> StructType:
     """The schema of the temporary table that staged Parquet files are copied into.
-    Semi-structured columns are staged as JSON strings and parsed when the table is read."""
+    Semi-structured columns are staged as JSON strings and parsed when the table is read. COPY INTO
+    can't load Parquet data into INTERVAL columns, so intervals are staged as strings too and cast."""
     return StructType(
         [
             StructField(
                 field.name,
-                StringType() if is_semi_structured(field.datatype) else field.datatype,
+                StringType() if is_staged_as_string(field.datatype) else field.datatype,
                 field.nullable,
             )
             for field in schema.fields
@@ -133,8 +156,8 @@ def staging_schema(schema: StructType) -> StructType:
 
 def udtf_output_schema(schema: StructType) -> StructType:
     """The output schema of the UDTF of server-side reads. Like in staged reads, semi-structured
-    columns are returned as JSON strings, and timestamp columns are returned as ISO strings with
-    their offsets. A UDTF can only return a naive datetime for TIMESTAMP_LTZ, which Snowflake reads
+    columns are returned as JSON strings, interval columns as strings, and timestamp columns as ISO
+    strings with their offsets. A UDTF can only return a naive datetime for TIMESTAMP_LTZ, which Snowflake reads
     in the session time zone, so an aware value would lose its offset.
     :func:`cast_udtf_output_columns` converts them to the target types."""
     return StructType(
@@ -474,6 +497,78 @@ def _to_timestamp_string(value: Any) -> Any:
     return value
 
 
+def _format_day_time_interval(nanos: int) -> str:
+    """The string of an interval of ``nanos`` nanoseconds that Snowflake casts to INTERVAL DAY TO
+    SECOND, like ``-3 04:05:06.123456``. Nanoseconds are only written if the value has them."""
+    days, rest = divmod(abs(nanos), 86400 * 10**9)
+    if days > _MAX_INTERVAL_LEADING_FIELD:
+        raise ValueError(
+            f"{days} days are out of range for an interval, which has at most 9 digits of days"
+        )
+    seconds, fraction = divmod(rest, 10**9)
+    minutes, seconds = divmod(seconds, 60)
+    hours, minutes = divmod(minutes, 60)
+    fraction_text = f"{fraction:09d}" if fraction % 1000 else f"{fraction // 1000:06d}"
+    sign = "-" if nanos < 0 else ""
+    return f"{sign}{days} {hours:02d}:{minutes:02d}:{seconds:02d}.{fraction_text}"
+
+
+def _format_year_month_interval(months: int) -> str:
+    years, months_of_year = divmod(abs(months), 12)
+    if years > _MAX_INTERVAL_LEADING_FIELD:
+        raise ValueError(
+            f"{years} years are out of range for an interval, which has at most 9 digits of years"
+        )
+    sign = "-" if months < 0 else "+"
+    return f"{sign}{years}-{months_of_year:02d}"
+
+
+_NUMPY_TIMEDELTA_UNIT_NANOS = {
+    "W": 7 * 86400 * 10**9,
+    "D": 86400 * 10**9,
+    "h": 3600 * 10**9,
+    "m": 60 * 10**9,
+    "s": 10**9,
+    "ms": 10**6,
+    "us": 10**3,
+    "ns": 1,
+}
+
+
+def _to_day_time_interval_string(value: Any) -> str:
+    if isinstance(value, datetime.timedelta):
+        micros = (value.days * 86400 + value.seconds) * 10**6 + value.microseconds
+        # pandas.Timedelta has nanoseconds, which are the sub-microsecond part of the value
+        return _format_day_time_interval(
+            micros * 1000 + (getattr(value, "nanoseconds", 0) or 0)
+        )
+    if type(value).__module__ == "numpy" and type(value).__name__ == "timedelta64":
+        import numpy
+
+        unit = numpy.datetime_data(value.dtype)[0]
+        if numpy.isnat(value):
+            raise ValueError(f"{value!r} is not a time delta, use None for NULL values")
+        nanos_per_unit = _NUMPY_TIMEDELTA_UNIT_NANOS.get(unit)
+        if nanos_per_unit is None:
+            raise ValueError(
+                f"{value!r} has the unit {unit!r}, which has no fixed length of time or is "
+                "finer than nanoseconds"
+            )
+        return _format_day_time_interval(int(value.astype("int64")) * nanos_per_unit)
+    raise ValueError(
+        f"{value!r} is not a datetime.timedelta or numpy.timedelta64, which "
+        "day-time interval columns require"
+    )
+
+
+def _to_year_month_interval_string(value: Any) -> str:
+    if isinstance(value, numbers.Integral) and not _is_bool(value):
+        return _format_year_month_interval(int(value))
+    raise ValueError(
+        f"{value!r} is not an int, the total number of months, which year-month interval columns require"
+    )
+
+
 def _is_bool(value: Any) -> bool:
     return isinstance(value, bool) or type(value).__name__ in ("bool_", "bool")
 
@@ -708,6 +803,10 @@ def _value_converter(datatype: DataType) -> Optional[Callable[[Any], Any]]:
         return _to_timestamp_string
     if is_semi_structured(datatype):
         return _semi_structured_converter(datatype)
+    if isinstance(datatype, DayTimeIntervalType):
+        return _to_day_time_interval_string
+    if isinstance(datatype, YearMonthIntervalType):
+        return _to_year_month_interval_string
     raise NotImplementedError(f"Unsupported type {datatype}")  # pragma: no cover
 
 
@@ -918,6 +1017,10 @@ def _arrow_source_type_allowed(
         return pat.is_time(arrow_type)
     if isinstance(datatype, TimestampType):
         return pat.is_timestamp(arrow_type)
+    if isinstance(datatype, DayTimeIntervalType):
+        return pat.is_duration(arrow_type)
+    if isinstance(datatype, YearMonthIntervalType):
+        return pat.is_integer(arrow_type)
     if isinstance(datatype, ArrayType):
         return _is_list_like(arrow_type)
     if isinstance(datatype, MapType):
@@ -958,6 +1061,21 @@ def _arrow_timestamp_to_pylist(column: "pyarrow.ChunkedArray") -> List[Any]:
     return result
 
 
+_ARROW_DURATION_UNIT_NANOS = {"s": 10**9, "ms": 10**6, "us": 10**3, "ns": 1}
+
+
+def _arrow_duration_to_strings(column: "pyarrow.ChunkedArray") -> List[Optional[str]]:
+    """Formats the ``duration`` values of a column as day-time interval strings, keeping the
+    nanoseconds of ``duration[ns]`` columns without needing pandas."""
+    import pyarrow as pa
+
+    nanos_per_unit = _ARROW_DURATION_UNIT_NANOS[column.type.unit]
+    return [
+        None if n is None else _format_day_time_interval(n * nanos_per_unit)
+        for n in column.cast(pa.int64()).to_pylist()
+    ]
+
+
 def arrow_to_staged_table(
     data: Any, matcher: FieldMatcher, partition_idx: int
 ) -> "pyarrow.Table":
@@ -990,6 +1108,16 @@ def arrow_to_staged_table(
             elif is_semi_structured(field.datatype):
                 column = pa.array(
                     [_json_dumps(v) for v in _arrow_column_to_pylist(column)],
+                    type=pa.string(),
+                )
+            elif isinstance(field.datatype, DayTimeIntervalType):
+                column = pa.array(_arrow_duration_to_strings(column), type=pa.string())
+            elif isinstance(field.datatype, YearMonthIntervalType):
+                column = pa.array(
+                    [
+                        None if v is None else _format_year_month_interval(v)
+                        for v in column.to_pylist()
+                    ],
                     type=pa.string(),
                 )
             elif isinstance(field.datatype, TimestampType):
@@ -1062,9 +1190,21 @@ def udtf_rows(
             )
 
 
-def _parse_semi_structured(
+def _cast_staged_column(
     column: "snowflake.snowpark.Column", datatype: DataType
 ) -> "snowflake.snowpark.Column":
+    """Casts a column of staged strings to the target type: JSON strings are parsed, and interval
+    strings are cast to the interval type with all fields first. Snowflake only casts a string to
+    a subtype, such as INTERVAL DAY TO HOUR, if the string has just the fields of that subtype."""
+    if isinstance(datatype, _AnsiIntervalType):
+        full_type = type(datatype)()
+        column = column.cast(full_type)
+        if (datatype.start_field, datatype.end_field) != (
+            full_type.start_field,
+            full_type.end_field,
+        ):
+            column = column.cast(datatype)
+        return column
     from snowflake.snowpark.functions import parse_json
 
     column = parse_json(column)
@@ -1075,11 +1215,11 @@ def cast_udtf_output_columns(
     df: "snowflake.snowpark.DataFrame", schema: StructType, _emit_ast: bool = False
 ) -> "snowflake.snowpark.DataFrame":
     """Projects the output of the UDTF of server-side reads to the target schema, casting the
-    timestamp columns and parsing the semi-structured JSON columns."""
+    timestamp columns, parsing the semi-structured JSON columns and casting the interval strings."""
     from snowflake.snowpark.functions import col
 
     if not any(
-        isinstance(f.datatype, TimestampType) or is_semi_structured(f.datatype)
+        isinstance(f.datatype, TimestampType) or is_staged_as_string(f.datatype)
         for f in schema.fields
     ):
         return df
@@ -1088,24 +1228,25 @@ def cast_udtf_output_columns(
         column = col(field.name)
         if isinstance(field.datatype, TimestampType):
             column = column.cast(field.datatype)
-        elif is_semi_structured(field.datatype):
-            column = _parse_semi_structured(column, field.datatype)
+        elif is_staged_as_string(field.datatype):
+            column = _cast_staged_column(column, field.datatype)
         columns.append(column.alias(field.name))
     return df.select(columns, _emit_ast=_emit_ast)
 
 
-def parse_semi_structured_columns(
+def cast_staged_columns(
     df: "snowflake.snowpark.DataFrame", schema: StructType, _emit_ast: bool = False
 ) -> "snowflake.snowpark.DataFrame":
-    """Projects the staged table back to the target schema, parsing semi-structured JSON columns."""
+    """Projects the staged table back to the target schema, parsing semi-structured JSON columns
+    and casting the interval strings."""
     from snowflake.snowpark.functions import col
 
-    if not any(is_semi_structured(f.datatype) for f in schema.fields):
+    if not any(is_staged_as_string(f.datatype) for f in schema.fields):
         return df
     columns = []
     for field in schema.fields:
         column = col(field.name)
-        if is_semi_structured(field.datatype):
-            column = _parse_semi_structured(column, field.datatype)
+        if is_staged_as_string(field.datatype):
+            column = _cast_staged_column(column, field.datatype)
         columns.append(column.alias(field.name))
     return df.select(columns, _emit_ast=_emit_ast)

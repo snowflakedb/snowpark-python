@@ -17,6 +17,7 @@ from snowflake.snowpark.types import (
     BinaryType,
     BooleanType,
     DateType,
+    DayTimeIntervalType,
     DecimalType,
     DoubleType,
     LongType,
@@ -27,6 +28,7 @@ from snowflake.snowpark.types import (
     TimestampType,
     TimeType,
     VariantType,
+    YearMonthIntervalType,
 )
 from tests.utils import RUNNING_ON_GH, RUNNING_ON_JENKINS
 
@@ -270,6 +272,113 @@ def _check_all_types(df):
     assert json.loads(r3["V"]) == "s"
 
 
+INTERVAL_SCHEMA = StructType(
+    [
+        StructField("ID", LongType()),
+        StructField("DT", DayTimeIntervalType()),
+        StructField("DH", DayTimeIntervalType(0, 1)),
+        StructField("HS", DayTimeIntervalType(1, 3)),
+        StructField("YM", YearMonthIntervalType()),
+        StructField("Y", YearMonthIntervalType(0, 0)),
+        StructField("M", YearMonthIntervalType(1, 1)),
+    ]
+)
+TD = datetime.timedelta
+
+
+class IntervalDataSource(DataSource):
+    def schema(self):
+        return INTERVAL_SCHEMA
+
+    def reader(self, schema):
+        return IntervalReader()
+
+
+class IntervalReader(DataSourceReader):
+    def partitions(self):
+        return [InputPartition("rows"), InputPartition("arrow")]
+
+    def read(self, partition):
+        if partition.value == "rows":
+            yield (
+                1,
+                TD(days=3, hours=4, minutes=5, seconds=6, microseconds=123456),
+                TD(days=2, hours=10, minutes=30),
+                TD(days=2, hours=10, minutes=30, seconds=15),
+                14,
+                14,
+                14,
+            )
+            yield (
+                2,
+                TD(microseconds=-1),
+                TD(days=-1, hours=-5),
+                TD(hours=-1),
+                -14,
+                -14,
+                -14,
+            )
+            yield (3, TD(0), TD(0), TD(0), 0, 0, 0)
+            yield (4, None, None, None, None, None, None)
+        else:
+            yield pa.record_batch(
+                {
+                    "id": pa.array([5, 6]),
+                    "dt": pa.array([1_500_000, None], pa.duration("us")),
+                    "dh": pa.array([90 * 3600, -60], pa.duration("s")),
+                    "hs": pa.array([3_723_000, None], pa.duration("ms")),
+                    "ym": pa.array([25, None], pa.int32()),
+                    "y": pa.array([-30, 12]),
+                    "m": pa.array([5, None], pa.int64()),
+                }
+            )
+            yield {
+                "ID": 7,
+                "DT": TD(days=100000000),
+                "DH": None,
+                "HS": None,
+                "YM": 1,
+                "Y": 0,
+                "M": 0,
+            }
+
+
+def _check_intervals(df):
+    assert [f.datatype for f in df.schema.fields] == [
+        LongType(),
+        DayTimeIntervalType(0, 3),
+        DayTimeIntervalType(0, 1),
+        DayTimeIntervalType(1, 3),
+        YearMonthIntervalType(0, 1),
+        YearMonthIntervalType(0, 0),
+        YearMonthIntervalType(1, 1),
+    ]
+    rows = df.sort("ID").collect()
+    assert len(rows) == 7
+    r1, r2, r3, r4, r5, r6, r7 = rows
+    assert r1["DT"] == TD(days=3, hours=4, minutes=5, seconds=6, microseconds=123456)
+    assert r1["DH"] == TD(days=2, hours=10)  # the lower fields are truncated
+    assert r1["HS"] == TD(hours=58, minutes=30, seconds=15)
+    assert r1["YM"] == "+1-02"
+    assert r1["Y"] == "+1"
+    assert r1["M"] == "+14"
+    assert r2["DT"] == TD(microseconds=-1)
+    assert r2["DH"] == TD(days=-1, hours=-5)
+    assert r2["HS"] == TD(hours=-1)
+    assert r2["YM"] == "-1-02"
+    assert r2["Y"] == "-1"
+    assert r2["M"] == "-14"
+    assert r3["DT"] == TD(0) and r3["YM"] == "+0-00"
+    assert all(v is None for k, v in r4.as_dict().items() if k != "ID")
+    assert r5["DT"] == TD(seconds=1, microseconds=500000)
+    assert r5["DH"] == TD(days=3, hours=18)
+    assert r5["HS"] == TD(hours=1, minutes=2, seconds=3)
+    assert r5["YM"] == "+2-01" and r5["Y"] == "-2" and r5["M"] == "+5"
+    assert r6["DT"] is None and r6["DH"] == TD(0)  # -1 minute truncated to hours
+    assert r6["Y"] == "+1"
+    assert r7["DT"] == TD(days=100000000)
+
+
 @pytest.fixture(scope="module")
 def external_access_integration(session, db_parameters):
     # on CI, the session fixture creates an integration that the test role can use. The role can
@@ -376,6 +485,43 @@ def test_arrow_data(session):
 
 def test_all_types_local_ingestion(session):
     _check_all_types(session.read.format(AllTypesDataSource).load())
+
+
+def test_interval_columns_local_ingestion(session):
+    _check_intervals(session.read.format(IntervalDataSource).load())
+
+
+def test_interval_ddl_schema(session):
+    class DdlIntervalDataSource(DataSource):
+        def schema(self):
+            return "id INT, d INTERVAL DAY TO SECOND"
+
+        def reader(self, schema):
+            return DdlIntervalReader()
+
+    class DdlIntervalReader(DataSourceReader):
+        def read(self, partition):
+            yield (1, TD(hours=1))
+
+    df = session.read.format(DdlIntervalDataSource).load()
+    assert df.schema.fields[1].datatype == DayTimeIntervalType(0, 3)
+    assert df.collect()[0]["D"] == TD(hours=1)
+
+
+def test_interval_wrong_values_name_the_column(session):
+    class BadIntervalDataSource(DataSource):
+        def schema(self):
+            return StructType([StructField("D", DayTimeIntervalType())])
+
+        def reader(self, schema):
+            return BadIntervalReader()
+
+    class BadIntervalReader(DataSourceReader):
+        def read(self, partition):
+            yield (5,)
+
+    with pytest.raises(SnowparkDataframeReaderException, match="column D.*timedelta"):
+        session.read.format(BadIntervalDataSource).load()
 
 
 def test_failing_partition(session):
@@ -489,3 +635,13 @@ def test_udtf_ingestion_reader_keeps_options(session, external_access_integratio
         .load()
     )
     assert df.collect() == [Row(KEY="prefix", VALUE="abc")]
+
+
+def test_interval_columns_udtf_ingestion(session, external_access_integration):
+    df = (
+        session.read.format(IntervalDataSource)
+        .option("snowpark.external_access_integration", external_access_integration)
+        .option("snowpark.packages", ["pyarrow"])
+        .load()
+    )
+    _check_intervals(df)
