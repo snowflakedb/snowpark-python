@@ -90,6 +90,46 @@ def test_generate_python_code_exception():
         assert "Source code comment could not be generated" in generated_code
 
 
+def _func_with_dollar_quote_delimiter(x: str) -> str:
+    return x.replace("$$", "")
+
+
+@pytest.mark.parametrize(
+    "object_type", [TempObjectType.FUNCTION, TempObjectType.PROCEDURE]
+)
+def test_generate_python_code_source_contains_dollar_quote_delimiter(object_type):
+    # the generated code becomes the $$-quoted body of CREATE FUNCTION/PROCEDURE,
+    # which the first "$$" inside it would end
+    generated_code = generate_python_code(
+        func=_func_with_dollar_quote_delimiter,
+        arg_names=["x"],
+        object_type=object_type,
+        is_pandas_udf=False,
+        is_dataframe_input=False,
+        source_code_display=True,
+    )
+    assert "$$" not in generated_code
+    assert "Source code comment could not be generated" in generated_code
+    assert "func = pickle.loads(bytes.fromhex(" in generated_code
+
+
+def test_generate_python_code_exception_contains_dollar_quote_delimiter():
+    with mock.patch(
+        "snowflake.snowpark._internal.code_generation.generate_source_code",
+        side_effect=Exception("fake error at '$$'"),
+    ):
+        generated_code = generate_python_code(
+            func=lambda: None,
+            arg_names=[],
+            object_type=TempObjectType.FUNCTION,
+            is_pandas_udf=False,
+            is_dataframe_input=False,
+            source_code_display=True,
+        )
+    assert "$$" not in generated_code
+    assert "Source code comment could not be generated" in generated_code
+
+
 def test_udf_init_once_decorator_simple():
     """Test @udf_init_once as simple decorator (same API as _snowflake.udf_init_once)."""
     from snowflake.snowpark.functions import udf_init_once
