@@ -1016,6 +1016,80 @@ def snow_type_to_dtype_str(snow_type: DataType) -> str:
     raise TypeError(f"invalid DataType {snow_type}")
 
 
+def _find_func_from_source(
+    file_path: str,
+    func_name: str,
+    class_name: Optional[str],
+    source: Optional[str],
+) -> Optional[ast.FunctionDef]:
+    if not source:
+        with open(file_path) as f:
+            source = f.read()
+
+    scope: Union[ast.Module, ast.ClassDef] = ast.parse(source)
+    if class_name:
+
+        class ClassNodeVisitor(ast.NodeVisitor):
+            node = None
+
+            def visit_ClassDef(self, node):
+                if node.name == class_name:
+                    self.node = node
+
+            def visit_FunctionDef(self, node):
+                pass
+
+        class_visitor = ClassNodeVisitor()
+        class_visitor.visit(scope)
+        if class_visitor.node is None:
+            return None
+        scope = class_visitor.node
+
+    class FuncNodeVisitor(ast.NodeVisitor):
+        def __init__(self, include_classes: bool = False) -> None:
+            self.nodes: List[ast.FunctionDef] = []
+            self.include_classes = include_classes
+
+        def visit_FunctionDef(self, node):
+            if node.name == func_name:
+                self.nodes.append(node)
+
+        def visit_ClassDef(self, node):
+            if self.include_classes:
+                self.generic_visit(node)
+
+    visitor = FuncNodeVisitor()
+    for statement in reversed(scope.body):
+        visitor.visit(statement)
+        if isinstance(statement, ast.FunctionDef) and statement.name == func_name:
+            # A direct definition supersedes earlier definitions, but later
+            # conditional definitions may still replace it at runtime.
+            break
+    if not visitor.nodes and not class_name:
+        # Preserve lookup of an unqualified method when no module function exists.
+        visitor = FuncNodeVisitor(include_classes=True)
+        visitor.visit(scope)
+    if not visitor.nodes:
+        return None
+
+    node = visitor.nodes[0]
+    if len(visitor.nodes) > 1:
+        signature = (
+            ast.dump(node.args),
+            ast.dump(node.returns) if node.returns else None,
+        )
+        if any(
+            (ast.dump(other.args), ast.dump(other.returns) if other.returns else None)
+            != signature
+            for other in visitor.nodes[1:]
+        ):
+            raise TypeError(
+                f"Cannot determine the signature of {func_name!r} from multiple "
+                "conditional definitions"
+            )
+    return node
+
+
 def retrieve_func_defaults_from_source(
     file_path: str,
     func_name: str,
@@ -1055,6 +1129,15 @@ def retrieve_func_defaults_from_source(
             if value.value is None:
                 return None
             return f"{value.value}"
+        # Python represents signed numeric literals as unary operations.
+        if (
+            isinstance(value, ast.UnaryOp)
+            and isinstance(value.op, (ast.UAdd, ast.USub))
+            and isinstance(value.operand, ast.Constant)
+            and type(value.operand.value) in (int, float)
+        ):
+            sign = "-" if isinstance(value.op, ast.USub) else ""
+            return f"{sign}{value.operand.value}"
         # extract value.id from Name
         if isinstance(value, ast.Name):
             return value.id
@@ -1074,42 +1157,10 @@ def retrieve_func_defaults_from_source(
             return f"{parse_default_value(value.func)}({combined_parsed_input})"
         raise TypeError(f"invalid default value: {value}")
 
-    class FuncNodeVisitor(ast.NodeVisitor):
-        default_values = []
-        func_exist = False
-
-        def visit_FunctionDef(self, node):
-            if node.name == func_name:
-                for value in node.args.defaults:
-                    self.default_values.append(parse_default_value(value))
-                self.func_exist = True
-
-    if not _source:
-        with open(file_path) as f:
-            _source = f.read()
-
-    if class_name:
-
-        class ClassNodeVisitor(ast.NodeVisitor):
-            class_node = None
-
-            def visit_ClassDef(self, node):
-                if node.name == class_name:
-                    self.class_node = node
-
-        class_visitor = ClassNodeVisitor()
-        class_visitor.visit(ast.parse(_source))
-        if class_visitor.class_node is None:
-            return None
-        to_visit_node_for_func = class_visitor.class_node
-    else:
-        to_visit_node_for_func = ast.parse(_source)
-
-    visitor = FuncNodeVisitor()
-    visitor.visit(to_visit_node_for_func)
-    if not visitor.func_exist:
+    node = _find_func_from_source(file_path, func_name, class_name, _source)
+    if node is None:
         return None
-    return visitor.default_values
+    return [parse_default_value(value) for value in node.args.defaults]
 
 
 def retrieve_func_type_hints_from_source(
@@ -1138,45 +1189,17 @@ def retrieve_func_type_hints_from_source(
             return annotation.id
         raise TypeError(f"invalid type annotation: {annotation}")
 
-    class FuncNodeVisitor(ast.NodeVisitor):
-        type_hints = {}
-        func_exist = False
-
-        def visit_FunctionDef(self, node):
-            if node.name == func_name:
-                for arg in node.args.args:
-                    if arg.annotation:
-                        self.type_hints[arg.arg] = parse_arg_annotation(arg.annotation)
-                if node.returns:
-                    self.type_hints["return"] = parse_arg_annotation(node.returns)
-                self.func_exist = True
-
-    if not _source:
-        with open(file_path) as f:
-            _source = f.read()
-
-    if class_name:
-
-        class ClassNodeVisitor(ast.NodeVisitor):
-            class_node = None
-
-            def visit_ClassDef(self, node):
-                if node.name == class_name:
-                    self.class_node = node
-
-        class_visitor = ClassNodeVisitor()
-        class_visitor.visit(ast.parse(_source))
-        if class_visitor.class_node is None:
-            return None
-        to_visit_node_for_func = class_visitor.class_node
-    else:
-        to_visit_node_for_func = ast.parse(_source)
-
-    visitor = FuncNodeVisitor()
-    visitor.visit(to_visit_node_for_func)
-    if not visitor.func_exist:
+    node = _find_func_from_source(file_path, func_name, class_name, _source)
+    if node is None:
         return None
-    return visitor.type_hints
+    type_hints = {
+        arg.arg: parse_arg_annotation(arg.annotation)
+        for arg in node.args.args
+        if arg.annotation
+    }
+    if node.returns:
+        type_hints["return"] = parse_arg_annotation(node.returns)
+    return type_hints
 
 
 def retrieve_func_arg_names_from_source(
@@ -1190,41 +1213,10 @@ def retrieve_func_arg_names_from_source(
     Returns None if the function is not found.
     """
 
-    class FuncNodeVisitor(ast.NodeVisitor):
-        arg_names: List[str] = []
-        func_exist = False
-
-        def visit_FunctionDef(self, node):
-            if node.name == func_name:
-                self.arg_names = [arg.arg for arg in node.args.args]
-                self.func_exist = True
-
-    if not _source:
-        with open(file_path) as f:
-            _source = f.read()
-
-    if class_name:
-
-        class ClassNodeVisitor(ast.NodeVisitor):
-            class_node = None
-
-            def visit_ClassDef(self, node):
-                if node.name == class_name:
-                    self.class_node = node
-
-        class_visitor = ClassNodeVisitor()
-        class_visitor.visit(ast.parse(_source))
-        if class_visitor.class_node is None:
-            return None
-        to_visit_node_for_func = class_visitor.class_node
-    else:
-        to_visit_node_for_func = ast.parse(_source)
-
-    visitor = FuncNodeVisitor()
-    visitor.visit(to_visit_node_for_func)
-    if not visitor.func_exist:
+    node = _find_func_from_source(file_path, func_name, class_name, _source)
+    if node is None:
         return None
-    return visitor.arg_names
+    return [arg.arg for arg in node.args.args]
 
 
 # Get a mapping from type string to type object, for cast() function
