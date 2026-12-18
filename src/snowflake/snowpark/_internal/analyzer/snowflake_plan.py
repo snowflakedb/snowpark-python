@@ -120,6 +120,9 @@ from snowflake.snowpark._internal.analyzer.snowflake_plan_node import (
     TableCreationSource,
     WithQueryBlock,
 )
+from snowflake.snowpark._internal.analyzer.unary_plan_node import (
+    CreateDynamicTableCommand,
+)
 from snowflake.snowpark._internal.compiler.cte_utils import (
     encode_node_id_with_query,
     find_duplicate_subtrees,
@@ -1881,6 +1884,14 @@ class SnowflakePlanBuilder:
         copy_grants: bool = False,
     ) -> SnowflakePlan:
         child = self.find_and_update_table_function_plan(child)
+        if context._enable_trace_sql_errors_to_dataframe and isinstance(
+            source_plan, CreateDynamicTableCommand
+        ):
+            # The table-function rewrite copies the child, including its interval owners.
+            # Keep the command's traversal on that executed copy, not the original plan.
+            source_plan = copy.copy(source_plan)
+            source_plan.child = child
+            source_plan.children = [child]
 
         if len(child.queries) != 1:
             raise SnowparkClientExceptionMessages.PLAN_CREATE_DYNAMIC_TABLE_FROM_DDL_DML_OPERATIONS()
@@ -1918,6 +1929,9 @@ class SnowflakePlanBuilder:
                 child=x,
                 iceberg_config=iceberg_config,
                 copy_grants=copy_grants,
+                child_uuid=child.uuid
+                if context._enable_trace_sql_errors_to_dataframe
+                else None,
             ),
             child,
             source_plan,

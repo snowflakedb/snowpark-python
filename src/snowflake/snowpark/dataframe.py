@@ -6210,9 +6210,7 @@ class DataFrame:
             copy_grants=copy_grants,
         )
 
-        return self._session._conn.execute(
-            self._session._analyzer.resolve(cmd), **kwargs
-        )
+        return self._session._conn.execute(self._with_plan(cmd)._plan, **kwargs)
 
     @overload
     @publicapi
