@@ -665,7 +665,12 @@ class DataFrameReader:
         self, session: "snowflake.snowpark.session.Session", _emit_ast: bool = True
     ) -> None:
         self._session = session
-        self._user_schema: Optional[StructType] = None
+        self._user_schema_value: Optional[StructType] = None
+        # the DDL string that the user schema was parsed from, which data sources written with
+        # PySpark parse again with the rules of Spark
+        self._user_schema_string: Optional[str] = None
+        # the error of a DDL string that only Spark's rules accept, raised when the schema is used
+        self._user_schema_error: Optional[Exception] = None
         self._cur_options: dict[str, Any] = {}
         self._file_path: Optional[str] = None
         self._file_type: Optional[str] = None
@@ -1001,7 +1006,9 @@ class DataFrameReader:
                 is case-sensitive, and an unquoted name is case-insensitive, except that JSON,
                 Parquet and XML reads match it exactly as written. ``TIMESTAMP`` follows the
                 ``TIMESTAMP_TYPE_MAPPING`` of the session, and ``COMMENT '...'`` after a
-                column is accepted.
+                column is accepted. For data sources written with PySpark, the DDL string
+                follows the rules of Spark instead, such as backtick-quoted names and
+                ``TIMESTAMP`` being ``TIMESTAMP_LTZ``.
 
                 The type names in a DDL string map to Snowpark types as follows:
 
@@ -1014,19 +1021,53 @@ class DataFrameReader:
                 - ``FLOAT8``, ``DOUBLE``, ``REAL``: :class:`~snowflake.snowpark.types.DoubleType`
                 - ``CHAR``, ``CHARACTER``: :class:`~snowflake.snowpark.types.StringType` of length 1, unless a length is given
                 - ``VARCHAR``, ``STRING``: :class:`~snowflake.snowpark.types.StringType`
+                - ``INTERVAL YEAR TO MONTH`` and ``INTERVAL DAY TO SECOND``, also with other fields,
+                  such as ``INTERVAL DAY TO HOUR``: :class:`~snowflake.snowpark.types.YearMonthIntervalType`
+                  and :class:`~snowflake.snowpark.types.DayTimeIntervalType`
 
         Returns:
             a :class:`DataFrameReader` instance with the specified schema configuration for the data to be read.
         """
-        if isinstance(schema, str):
-            schema = DataSourcePartitioner.formatting_custom_schema(schema)
+        schema_string = schema if isinstance(schema, str) else None
+        error = None
+        if schema_string is not None:
+            try:
+                schema = DataSourcePartitioner.formatting_custom_schema(schema_string)
+            except Exception as exc:
+                from snowflake.snowpark._internal.data_source.custom.pyspark_compat import (
+                    spark_ddl_to_snowflake_ddl,
+                )
+
+                # the DDL strings of PySpark data sources can use syntax that is only valid in
+                # Spark, such as collations. Other readers raise the error when they use the schema.
+                try:
+                    spark_schema = DataSourcePartitioner.formatting_custom_schema(
+                        spark_ddl_to_snowflake_ddl(schema_string)
+                    )
+                except Exception:
+                    raise exc
+                schema, error = spark_schema, exc
 
         # AST.
         if _emit_ast and self._ast is not None:
             build_proto_from_struct_type(schema, self._ast.dataframe_reader.schema)
 
         self._user_schema = schema
+        self._user_schema_string = schema_string
+        self._user_schema_error = error
         return self
+
+    @property
+    def _user_schema(self) -> Optional[StructType]:
+        if self._user_schema_error is not None:
+            raise self._user_schema_error
+        return self._user_schema_value
+
+    @_user_schema.setter
+    def _user_schema(self, schema: Optional[StructType]) -> None:
+        self._user_schema_value = schema
+        self._user_schema_string = None
+        self._user_schema_error = None
 
     @publicapi
     def with_metadata(
@@ -1791,6 +1832,18 @@ class DataFrameReader:
         self._raw_options[key] = value
         return self
 
+    def _custom_data_source_user_schema(self) -> Optional[Union[StructType, str]]:
+        from snowflake.snowpark._internal.data_source.custom.pyspark_compat import (
+            is_pyspark_class,
+        )
+
+        # the DDL strings of PySpark data sources follow the rules of Spark
+        if self._user_schema_string is not None and is_pyspark_class(
+            self._custom_data_source_cls
+        ):
+            return self._user_schema_string
+        return self._user_schema
+
     def _load_custom_data_source(
         self, path: Optional[str], _emit_ast: bool = True
     ) -> DataFrame:
@@ -1806,7 +1859,7 @@ class DataFrameReader:
             self._session,
             self._custom_data_source_cls,
             options,
-            self._user_schema,
+            self._custom_data_source_user_schema(),
             # Like for session.read.dbapi, the AST is a session.table call on the temporary table
             # that the data was ingested into, because the custom data source is not known to the
             # server. UDTF ingestion emits a session.sql call on the UDTF instead.

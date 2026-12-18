@@ -2129,7 +2129,7 @@ def test_validate_schema_rejects_duplicates_bad_decimals_and_nested_types():
     validate_schema(
         StructType(
             [
-                StructField("A", DecimalType(38, 38)),
+                StructField("A", DecimalType(38, 37)),
                 StructField("B", ArrayType()),
                 StructField("C", MapType(StringType(), ArrayType(LongType()))),
                 StructField("D", StructType([StructField("X", DateType())])),
@@ -3509,3 +3509,62 @@ def test_arrow_interval_range_depends_on_the_column_type():
             FieldMatcher(schema),
             0,
         )
+
+
+def test_decimal_scale_is_at_most_37():
+    validate_schema(StructType([StructField("D", DecimalType(38, 37))]))
+    validate_schema(StructType([StructField("D", DecimalType(10, 10))]))
+    with pytest.raises(ValueError, match="scale"):
+        validate_schema(StructType([StructField("D", DecimalType(38, 38))]))
+
+
+def test_nested_field_names_that_differ_only_in_case_are_rejected():
+    inner = StructType([StructField("A", LongType()), StructField("a", LongType())])
+    for datatype in (inner, ArrayType(inner), MapType(StringType(), inner)):
+        with pytest.raises(ValueError, match="more than one field named A"):
+            validate_schema(StructType([StructField("S", datatype)]))
+    # quoted names are different fields
+    validate_schema(
+        StructType(
+            [
+                StructField(
+                    "S",
+                    StructType(
+                        [StructField("A", LongType()), StructField('"a"', LongType())]
+                    ),
+                )
+            ]
+        )
+    )
+
+
+def test_struct_fast_paths_are_equivalent_to_the_matching_rules():
+    schema = StructType(
+        [
+            StructField("Ab", LongType()),
+            StructField("c", StringType()),
+            StructField("D", ArrayType(StructType([StructField("x", LongType())]))),
+        ]
+    )
+    expected = {"Ab": 1, "c": "x", "D": [{"x": 2}]}
+    values = [
+        {"Ab": 1, "c": "x", "D": [{"x": 2}]},
+        {"D": [{"x": 2}], "c": "x", "Ab": 1},  # another order
+        {"ab": 1, "C": "x", "d": [{"X": 2}]},  # other cases
+        Row(Ab=1, c="x", D=[Row(x=2)]),
+        Row(ab=1, c="x", d=[{"x": 2}]),
+        (1, "x", [(2,)]),
+    ]
+    for value in values * 2:  # twice, for the caches
+        assert _struct_json(value, schema) == expected
+    # the fast paths don't hide missing, unknown and None values
+    assert _struct_json({"Ab": None, "c": "x", "D": None}, schema) == {
+        "Ab": None,
+        "c": "x",
+        "D": None,
+    }
+    assert _struct_json({"Ab": 1}, schema) == {"Ab": 1, "c": None, "D": None}
+    for bad in ({"Ab": 1, "c": "x", "D": None, "e": 1}, Row(Ab=1, c=2, zz=3)):
+        for _ in range(2):
+            with pytest.raises(ValueError):
+                _struct_json(bad, schema)

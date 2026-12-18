@@ -773,3 +773,93 @@ def test_reader_not_implemented_message_mentions_streaming_only_for_streaming_so
 
     with pytest.raises(NotImplementedError, match="only has streaming readers"):
         _read_with_mock_session(StreamingOnly, "id INT")
+
+
+def _reader_with_schema(schema, *more_schemas):
+    from snowflake.snowpark.dataframe_reader import DataFrameReader
+
+    session = mock.MagicMock()
+    reader = DataFrameReader(session, _emit_ast=False)
+    reader.schema(schema, _emit_ast=False)
+    for more in more_schemas:
+        reader.schema(more, _emit_ast=False)
+    return reader
+
+
+def _loaded_schema(reader, data_source_cls):
+    reader._custom_data_source_cls = data_source_cls
+    with mock.patch(
+        "snowflake.snowpark._internal.data_source.custom.ingestion.read_custom_data_source"
+    ) as read:
+        reader._load_custom_data_source(None, _emit_ast=False)
+    return read.call_args.args[3]
+
+
+def test_dataframe_reader_keeps_the_ddl_string_for_pyspark_sources():
+    ddl = "`a b` int, ts timestamp"
+    reader = _reader_with_schema(ddl)
+    # other readers get the schema parsed as before
+    assert isinstance(reader._user_schema, StructType)
+    assert reader._user_schema_string == ddl
+    assert _loaded_schema(reader, UserSparkSource) == ddl
+    # a data source that doesn't use PySpark gets the schema parsed by Snowpark
+
+    class NativeSource:
+        pass
+
+    assert _loaded_schema(reader, NativeSource) is reader._user_schema
+    # a StructType replaces the string
+    struct = StructType([StructField("x", LongType())])
+    reader = _reader_with_schema(ddl, struct)
+    assert reader._user_schema_string is None
+    assert _loaded_schema(reader, UserSparkSource) is struct
+
+
+def test_pyspark_sources_read_ddl_strings_of_dataframe_reader_with_spark_rules():
+    for ddl, fields in [
+        ("`a b` int, ts timestamp", ['"a b"', "TS"]),
+        ("a int, ts timestamp", ["A", "TS"]),
+        ("a string collate UTF8_LCASE", ["A"]),
+    ]:
+        reader = _reader_with_schema(ddl)
+        _, _, _, schema, *_ = _read_with_mock_session(
+            UserSparkSource, _loaded_schema(reader, UserSparkSource)
+        )
+        assert [f.name for f in schema.fields] == fields
+        if "timestamp" in ddl:
+            assert schema.fields[1].datatype == TimestampType(TimestampTimeZone.LTZ)
+        if "collate" in ddl:
+            assert schema.fields[0].datatype == StringType()
+
+
+def test_ddl_strings_that_only_spark_accepts_fail_for_other_readers():
+    ddl = "a string collate UTF8_LCASE"
+    with pytest.raises(ValueError) as expected:
+        DataSourcePartitioner.formatting_custom_schema(ddl)
+    reader = _reader_with_schema(ddl)  # no error yet
+    with pytest.raises(ValueError) as error:
+        reader._user_schema
+    assert str(error.value) == str(expected.value)
+
+    class NativeSource:
+        pass
+
+    with pytest.raises(ValueError, match="not a supported type"):
+        _loaded_schema(reader, NativeSource)
+    # an invalid string for Spark too raises at once, with the original error
+    with pytest.raises(ValueError, match="not a supported type"):
+        _reader_with_schema("a nosuchtype collate x")
+    # a new schema clears the error
+    reader.schema(StructType([StructField("x", LongType())]), _emit_ast=False)
+    assert reader._user_schema is not None
+
+
+def test_interval_ddl_strings():
+    schema = DataSourcePartitioner.formatting_custom_schema(
+        "a interval day to hour, b interval year, c decimal(10)"
+    )
+    assert [f.datatype for f in schema.fields] == [
+        DayTimeIntervalType(0, 1),
+        YearMonthIntervalType(0, 0),
+        DecimalType(10, 0),
+    ]

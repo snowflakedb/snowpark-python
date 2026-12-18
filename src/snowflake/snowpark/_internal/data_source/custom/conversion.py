@@ -90,13 +90,12 @@ def _validate_datatype(
             "in arrays, maps and structs."
         )
     if isinstance(datatype, DecimalType):
-        if (
-            not 1 <= datatype.precision <= 38
-            or not 0 <= datatype.scale <= datatype.precision
+        if not 1 <= datatype.precision <= 38 or not 0 <= datatype.scale <= min(
+            datatype.precision, 37
         ):
             raise ValueError(
                 f"{description} has type {datatype}, but the precision of a decimal must be between "
-                "1 and 38, and its scale between 0 and the precision."
+                "1 and 38, and its scale between 0 and the precision, and at most 37."
             )
     # the description of the enclosing type within a sentence, e.g. "an element of column A"
     inner = description[0].lower() + description[1:]
@@ -109,7 +108,15 @@ def _validate_datatype(
         if datatype.value_type is not None:
             _validate_datatype(datatype.value_type, f"A value of {inner}", True)
     elif isinstance(datatype, StructType):
+        seen = set()
         for field in datatype.fields:
+            name = unquote_if_quoted(field.name)
+            if name in seen:
+                raise ValueError(
+                    f"{description} has more than one field named {name}, and field names "
+                    "are case-insensitive unless they are quoted."
+                )
+            seen.add(name)
             _validate_datatype(field.datatype, f"Field {field.name} of {inner}", True)
 
 
@@ -310,7 +317,12 @@ def _is_numpy_array(value: Any) -> bool:
     return type(value).__module__ == "numpy" and type(value).__name__ == "ndarray"
 
 
+_JSON_LEAF_TYPES = (str, int, float, bool, type(None))
+
+
 def _to_json_compatible(value: Any) -> Any:
+    if type(value) in _JSON_LEAF_TYPES:
+        return value
     # json encodes tuples (and so Rows) as arrays without calling the encoder, so Rows with
     # field names are converted to dicts first
     if isinstance(value, Row):
@@ -337,6 +349,8 @@ def _to_json_compatible(value: Any) -> Any:
 
 
 def _contains_decimal(value: Any) -> bool:
+    if type(value) in _JSON_LEAF_TYPES:
+        return False
     if isinstance(value, decimal.Decimal):
         return True
     if isinstance(value, dict):
@@ -749,6 +763,10 @@ def _row_fields(value: Any) -> Optional[List[str]]:
     return None
 
 
+def _identity(value: Any) -> Any:
+    return value
+
+
 def _nested_converter(datatype: DataType) -> Callable[[Any], Any]:
     """Converts a non-NULL value of a semi-structured type, recursively, into the objects that are
     written as JSON, and checks it against the Python types of the type like PySpark does. The
@@ -800,6 +818,12 @@ def _nested_converter(datatype: DataType) -> Callable[[Any], Any]:
             for f, name in zip(datatype.fields, matcher.names)
         ]
         children = [_nested_converter(f.datatype) for f in datatype.fields]
+        # the converters of values that are written as they are are skipped
+        steps = [(None if c is _identity else c) for c in children]
+        key_set = set(keys)
+        key_tuple = tuple(keys)
+        # the indices of the matched names of values with names that are not the keys, by names
+        indices_cache = {}
         expected = (
             "a dict, a Row with field names, or a tuple, list or Row without field names "
             f"with {len(keys)} values"
@@ -813,28 +837,51 @@ def _nested_converter(datatype: DataType) -> Callable[[Any], Any]:
             return False
 
         def to_object(value: Any) -> Any:
+            # the common case: names that are exactly the keys, in any order
+            if type(value) is dict and value.keys() == key_set:
+                return {
+                    key: None
+                    if value[key] is None
+                    else (value[key] if step is None else step(value[key]))
+                    for key, step in zip(keys, steps)
+                }
+            if (
+                type(value) is Row
+                and value._fields
+                and tuple(value._fields) == key_tuple
+            ):
+                return {
+                    key: None if v is None else (v if step is None else step(v))
+                    for key, step, v in zip(keys, steps, value)
+                }
             fields = _row_fields(value)
             if fields or isinstance(value, dict):
-                names = fields or list(value.keys())
+                names = tuple(fields or value.keys())
                 values = list(value) if fields else list(value.values())
-                indices, problems = matcher.match(names, allow_missing=True)
-                if problems:
-                    raise ValueError(
-                        f"The names of {value!r} must be fields of {datatype}, but it "
-                        f"{problems}"
-                    )
+                indices = indices_cache.get(names)
+                if indices is None:
+                    indices, problems = matcher.match(names, allow_missing=True)
+                    if problems:
+                        raise ValueError(
+                            f"The names of {value!r} must be fields of {datatype}, but it "
+                            f"{problems}"
+                        )
+                    if len(indices_cache) < 64:
+                        indices_cache[names] = indices
                 # all the fields are written, because a structured OBJECT needs all its keys
                 return {
-                    key: None if i is None or values[i] is None else child(values[i])
-                    for key, child, i in zip(keys, children, indices)
+                    key: None
+                    if i is None or values[i] is None
+                    else (values[i] if step is None else step(values[i]))
+                    for key, step, i in zip(keys, steps, indices)
                 }
             return {
-                key: None if v is None else child(v)
-                for key, child, v in zip(keys, children, value)
+                key: None if v is None else (v if step is None else step(v))
+                for key, step, v in zip(keys, steps, value)
             }
 
     else:
-        return lambda value: value
+        return _identity
 
     def convert(value: Any) -> Any:
         if not accepts(value):

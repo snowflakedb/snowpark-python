@@ -306,3 +306,37 @@ def test_pyspark_ddl_with_backticks(session, external_access_integration):
         df = session.read.format(SparkBacktickDataSource).options(options).load()
         assert df.schema.names == ['"my col"', "MIXED", "B"]
         assert df.collect() == [SnowparkRow(**{"my col": 1, "MIXED": "m", "B": 2})]
+
+
+class SparkSchemaDataSource(pyspark_datasource.DataSource):
+    """A PySpark data source whose schema comes from DataFrameReader.schema()."""
+
+    def reader(self, schema):
+        return SparkSchemaReader(schema.fieldNames())
+
+
+class SparkSchemaReader(pyspark_datasource.DataSourceReader):
+    def __init__(self, names) -> None:
+        self.names = names
+
+    def read(self, partition):
+        if self.names != ["a b", "ts"]:
+            raise ValueError(f"unexpected schema {self.names}")
+        yield (1, TS)
+
+
+def test_pyspark_ddl_string_schema_follows_spark(session, external_access_integration):
+    for options in (
+        {},
+        {"snowpark.external_access_integration": external_access_integration},
+    ):
+        df = (
+            session.read.format(SparkSchemaDataSource)
+            .schema("`a b` int, ts timestamp")
+            .options(options)
+            .load()
+        )
+        assert df.schema.names == ['"a b"', "TS"]
+        # TIMESTAMP is read as TIMESTAMP_LTZ, like in Spark
+        assert df.schema.fields[1].datatype == TimestampType(TimestampTimeZone.LTZ)
+        assert df.collect() == [SnowparkRow(**{"a b": 1, "TS": TS})]

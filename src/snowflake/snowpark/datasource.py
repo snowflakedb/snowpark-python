@@ -72,10 +72,12 @@ Any class that follows the :class:`DataSourceLike` protocol can be passed to
 subclass works as is. For these data sources:
 
 - ``reader()`` receives the ``pyspark.sql.types.StructType`` that ``schema()`` returned, unchanged.
-  A schema from a DDL string (where names quoted with backticks are plain names if they are
-  identifiers, as in Spark, and case-sensitive otherwise) or from
-  :meth:`DataFrameReader.schema() <snowflake.snowpark.DataFrameReader.schema>` is converted
-  instead, and its ``CHAR(n)`` and ``VARCHAR(n)`` types are passed as plain ``StringType``.
+  A schema from a DDL string, returned by ``schema()`` or passed to
+  :meth:`DataFrameReader.schema() <snowflake.snowpark.DataFrameReader.schema>`, follows the
+  rules of Spark (names quoted with backticks are plain names if they are identifiers, and
+  case-sensitive otherwise) and is converted instead, as is a Snowpark ``StructType`` passed to
+  ``DataFrameReader.schema()``. ``CHAR(n)`` and ``VARCHAR(n)`` types of converted schemas are passed
+  as plain ``StringType``.
 - String collations, such as ``StringType("UTF8_LCASE")``, are not kept: the column is a plain
   ``STRING``, so comparisons in Snowflake don't use the collation. Values longer than the length of a
   ``CHAR(n)`` or ``VARCHAR(n)`` column raise an error.
@@ -84,8 +86,8 @@ subclass works as is. For these data sources:
   and ``NullType`` aren't.
 - ``pyspark.sql.Row`` and ``pyspark.sql.types.VariantVal`` values are supported in ``read()``. A
   ``VariantVal`` holding JSON ``null`` is read as SQL ``NULL``.
-- Field names that differ only in case, such as ``a`` and ``A``, are rejected, unlike in Spark,
-  because Snowflake column names are case-insensitive unless quoted.
+- Field names that differ only in case, such as ``a`` and ``A``, are rejected, also in nested
+  structs, unlike in Spark, because Snowflake names are case-insensitive unless quoted.
 - In server-side ingestion, the ``pyspark`` package is added to ``snowpark.packages`` automatically.
   Installed libraries that define the data source, such as ``pyspark-data-sources``, and their
   dependencies must also be available in the UDTF: add them to ``snowpark.packages`` (with
