@@ -13649,6 +13649,7 @@ def ai_extract(
     response_format: Union[dict, list],
     scores: Optional[bool] = None,
     config: Optional[dict] = None,
+    citation: Optional[bool] = None,
     _emit_ast: bool = True,
 ) -> Column:
     """
@@ -13712,9 +13713,16 @@ def ai_extract(
             Only valid when ``input`` is a FILE column. Requires the named-argument SQL syntax;
             providing this parameter automatically switches to named-argument form.
 
+        citation: Optional boolean. When ``True``, the returned JSON includes a ``citations``
+            object alongside ``response`` with source references for extracted values (text spans
+            for text inputs; bounding boxes and page numbers for file inputs). Requires
+            cross-region inference to be enabled. Default is ``None`` (no citations).
+
     Returns:
         A Column containing a JSON object with the extracted information. When ``scores=True``,
         the object also includes a ``scoring`` sub-object with per-field confidence scores.
+        When ``citation=True``, the object also includes a ``citations`` sub-object with
+        source references.
 
     Note:
         - You can either ask questions in natural language or describe information to be extracted
@@ -13878,6 +13886,9 @@ def ai_extract(
     """
     sql_func_name = "ai_extract"
 
+    if citation is not None and not isinstance(citation, bool):
+        raise TypeError(f"'citation' must be a bool, got {type(citation).__name__}")
+
     # Convert input to column if it's a string literal
     if isinstance(input, str):
         input_col = lit(input)
@@ -13892,6 +13903,8 @@ def ai_extract(
             _pos.append(scores)
         if config is not None:
             _kw["config"] = config
+        if citation is not None:
+            _kw["citation"] = citation
         build_builtin_fn_apply(ast, sql_func_name, *_pos, **_kw)
     else:
         ast = None
@@ -13912,6 +13925,13 @@ def ai_extract(
         call_args.append(
             sql_expr(
                 f"config => {_python_obj_to_sql_literal(config)}", is_constant=True
+            )
+        )
+    if citation is not None:
+        call_args.append(
+            sql_expr(
+                f"citation => {_python_obj_to_sql_literal(citation)}",
+                is_constant=True,
             )
         )
     return _call_function(

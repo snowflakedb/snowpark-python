@@ -1291,6 +1291,7 @@ class DataFrameAIFunctions:
         response_format: Optional[Union[Dict[str, Any], List]] = None,
         scores: Optional[bool] = None,
         config: Optional[Dict] = None,
+        citation: Optional[bool] = None,
         output_column: Optional[str] = None,
         _emit_ast: bool = True,
     ) -> "snowflake.snowpark.DataFrame":
@@ -1347,12 +1348,17 @@ class DataFrameAIFunctions:
                 - ``scale_factor``: Numeric value 1.0–4.0 to scale pages before processing,
                   improving OCR quality for dense or small-text documents.
 
+            citation: When ``True``, the output JSON includes a ``citations`` object alongside
+                ``response`` with source references for extracted values (text spans for text
+                inputs; bounding boxes and page numbers for file inputs). Requires cross-region
+                inference to be enabled. Default is ``None`` (no citations).
             output_column: The name of the output column to be appended.
                 If not provided, a column named ``AI_EXTRACT_OUTPUT`` is appended.
 
         Returns:
             A new DataFrame with an appended JSON object containing the extracted fields
-            under ``response``.
+            under ``response`` (plus ``scoring`` when ``scores=True`` and ``citations``
+            when ``citation=True``).
 
         Examples::
 
@@ -1509,8 +1515,17 @@ class DataFrameAIFunctions:
 
         output_column_name = output_column or "AI_EXTRACT_OUTPUT"
 
-        stmt = None
         input_col = _to_col_if_str(input_column, "DataFrame.ai.extract")
+        result_col = ai_extract(
+            input=input_col,
+            response_format=response_format,
+            scores=scores,
+            config=config,
+            citation=citation,
+            _emit_ast=False,
+        )
+
+        stmt = None
         if _emit_ast:
             stmt = self._dataframe._session._ast_batch.bind()
             ast = with_src_position(stmt.expr.dataframe_ai_extract, stmt)
@@ -1522,15 +1537,9 @@ class DataFrameAIFunctions:
                 ast.scores.value = scores
             if config is not None:
                 build_expr_from_python_val(ast.config, config)
+            if citation is not None:
+                ast.citation.value = citation
             ast.output_column.value = output_column_name
-
-        result_col = ai_extract(
-            input=input_col,
-            response_format=response_format,
-            scores=scores,
-            config=config,
-            _emit_ast=False,
-        )
 
         df = self._dataframe.with_column(
             output_column_name, result_col, _emit_ast=False

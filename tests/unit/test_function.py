@@ -273,6 +273,26 @@ def test_ai_functions_ast_optional_args_use_named_args():
     assert pos == ["string_val", "seq_map_val", "bool_val"]
     assert named == []
 
+    # Cover citation AST branch (named arg after config)
+    pos, named = _ast_pos_and_named(
+        ai_extract("text", {"a": "q"}, citation=True, _emit_ast=emit)
+    )
+    assert pos == ["string_val", "seq_map_val"]
+    assert named == ["citation"]
+
+    pos, named = _ast_pos_and_named(
+        ai_extract(
+            "text",
+            {"a": "q"},
+            scores=True,
+            config={"scale_factor": 2.0},
+            citation=False,
+            _emit_ast=emit,
+        )
+    )
+    assert pos == ["string_val", "seq_map_val", "bool_val"]
+    assert sorted(named) == ["citation", "config"]
+
     pos, named = _ast_pos_and_named(
         ai_sentiment("text", return_error_details=True, _emit_ast=emit)
     )
@@ -443,10 +463,17 @@ def test_ai_extract_list_value_special_characters_escaped():
     assert sql.count("'") % 2 == 0
 
 
-def _render_ai_extract_sql_with_opts(response_format, scores=None, config=None):
-    """Like _render_ai_extract_sql but also accepts scores/config."""
+def _render_ai_extract_sql_with_opts(
+    response_format, scores=None, config=None, citation=None
+):
+    """Like _render_ai_extract_sql but also accepts scores/config/citation."""
     column = ai_extract(
-        "INPUT_TEXT", response_format, scores=scores, config=config, _emit_ast=False
+        "INPUT_TEXT",
+        response_format,
+        scores=scores,
+        config=config,
+        citation=citation,
+        _emit_ast=False,
     )
     expr = column._expression
     children = [
@@ -489,6 +516,52 @@ def test_ai_extract_scores_and_config_named_arg_sql():
     assert "scale_factor" in sql
     assert sql.index("<input>") < sql.index("scores =>")
     assert sql.index("<input>") < sql.index("config =>")
+
+
+@pytest.mark.parametrize(
+    "citation, expected_fragment",
+    [
+        (True, "citation => true"),
+        (False, "citation => false"),
+    ],
+)
+def test_ai_extract_citation_named_arg_sql(citation, expected_fragment):
+    sql = _render_ai_extract_sql_with_opts({"city": "What city?"}, citation=citation)
+    assert sql.startswith("ai_extract(<input>, ")
+    assert expected_fragment in sql
+    assert sql.index("<input>") < sql.index("citation =>")
+
+
+def test_ai_extract_citation_none_omitted_from_sql():
+    sql = _render_ai_extract_sql_with_opts({"city": "What city?"}, citation=None)
+    assert "citation =>" not in sql
+
+
+def test_ai_extract_scores_config_and_citation_named_arg_sql():
+    sql = _render_ai_extract_sql_with_opts(
+        {"city": "What city?"},
+        scores=True,
+        config={"scale_factor": 1.5},
+        citation=True,
+    )
+    assert sql.startswith("ai_extract(<input>, ")
+    assert "scores => true" in sql
+    assert "config => " in sql
+    assert "citation => true" in sql
+    assert sql.index("<input>") < sql.index("scores =>")
+    assert sql.index("<input>") < sql.index("config =>")
+    assert sql.index("<input>") < sql.index("citation =>")
+
+
+@pytest.mark.parametrize("bad_citation", ["true", 1, 0, {"enabled": True}])
+def test_ai_extract_invalid_citation_raises(bad_citation):
+    with pytest.raises(TypeError, match="'citation' must be a bool"):
+        ai_extract(
+            "INPUT_TEXT",
+            {"city": "What city?"},
+            citation=bad_citation,
+            _emit_ast=False,
+        )
 
 
 @pytest.mark.parametrize(

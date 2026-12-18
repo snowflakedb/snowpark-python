@@ -853,6 +853,7 @@ message DataframeAiExtract {
   SrcPosition src = 5;
   google.protobuf.BoolValue scores = 6;
   Expr config = 7;
+  google.protobuf.BoolValue citation = 8;
 }
 
 // dataframe-ai.ir:19

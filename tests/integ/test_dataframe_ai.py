@@ -1301,6 +1301,77 @@ def test_dataframe_ai_extract_file_column_referenced_from_earlier_step_with_conf
     assert data["response"]["amount"] == "USD $950.00"
 
 
+def test_dataframe_ai_extract_text_with_citation(session):
+    """Test DataFrame.ai.extract with citation=True (and combined with scores=True)."""
+    df = session.create_dataframe(
+        [["John Smith lives in San Francisco."]], schema=["text"]
+    )
+
+    result_df = df.ai.extract(
+        input_column="text",
+        response_format={"city": "What city?"},
+        citation=True,
+        output_column="extracted",
+    )
+    results = result_df.collect(_emit_ast=False)
+    data = json.loads(results[0]["EXTRACTED"]) if results[0]["EXTRACTED"] else {}
+    assert isinstance(data, dict) and "response" in data
+    assert data["response"]["city"] == "San Francisco"
+    assert "citations" in data
+
+    combined_df = df.ai.extract(
+        input_column="text",
+        response_format={"city": "What city?"},
+        scores=True,
+        citation=True,
+        output_column="extracted",
+    )
+    combined_results = combined_df.collect(_emit_ast=False)
+    combined_data = (
+        json.loads(combined_results[0]["EXTRACTED"])
+        if combined_results[0]["EXTRACTED"]
+        else {}
+    )
+    assert isinstance(combined_data, dict) and "response" in combined_data
+    assert "scoring" in combined_data
+    assert "citations" in combined_data
+
+
+def test_dataframe_ai_extract_file_column_referenced_from_earlier_step_with_citation(
+    session, resources_path
+):
+    """A FILE column computed in an earlier step must still route to AI_EXTRACT's
+    file input when citation is supplied as a trailing named SQL argument."""
+    stage_name = Utils.random_stage_name()
+    _ = session.sql(
+        f"CREATE OR REPLACE TEMP STAGE {stage_name} ENCRYPTION = (TYPE = 'SNOWFLAKE_SSE')"
+    ).collect()
+    file_local = TestFiles(resources_path).test_invoice_pdf
+    _ = session.file.put(file_local, f"@{stage_name}", auto_compress=False)
+
+    df = session.create_dataframe(
+        [[f"@{stage_name}/invoice.pdf"]], schema=["file_path"]
+    )
+    file_df = df.select(to_file(col("file_path")).alias("F"))
+
+    result_df = file_df.ai.extract(
+        input_column="F",
+        response_format=[
+            ["date", "What is the invoice date?"],
+            ["amount", "What is the amount?"],
+        ],
+        citation=True,
+        output_column="info",
+    )
+
+    results = result_df.collect(_emit_ast=False)
+    data = json.loads(results[0]["INFO"]) if results[0]["INFO"] else {}
+    assert isinstance(data, dict) and isinstance(data.get("response", {}), dict)
+    assert data["response"]["date"] == "Nov 26, 2016"
+    assert data["response"]["amount"] == "USD $950.00"
+    assert "citations" in data
+
+
 def test_dataframe_ai_extract_error_handling(session):
     """Test error handling in DataFrame.ai.extract."""
     df = session.create_dataframe([["text"]], schema=["col"])
@@ -1308,6 +1379,12 @@ def test_dataframe_ai_extract_error_handling(session):
         df.ai.extract(
             input_column=123,  # Invalid type
             response_format={"a": "What is a?"},
+        )
+    with pytest.raises(TypeError, match="'citation' must be a bool"):
+        df.ai.extract(
+            input_column="col",
+            response_format={"a": "What is a?"},
+            citation="true",
         )
 
 

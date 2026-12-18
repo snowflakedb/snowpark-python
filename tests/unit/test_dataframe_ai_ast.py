@@ -84,15 +84,41 @@ def test_dataframe_ai_ast_optional_params(session):
         )
         assert out._ast_id is not None
 
-        # extract: scores + config AST fields
+        # extract: scores + config + citation AST fields
         out = df.ai.extract(
             input_column="text",
             response_format={"name": "What is the name?"},
             scores=True,
             config={"scale_factor": 2.0},
+            citation=True,
             _emit_ast=emit,
         )
         assert out._ast_id is not None
+        extract_ast = session._ast_batch._bind_stmt_cache[
+            out._ast_id
+        ].bind.expr.dataframe_ai_extract
+        assert extract_ast.HasField("citation")
+        assert extract_ast.citation.value is True
+
+        # extract: citation=None omits citation AST field
+        out_no_citation = df.ai.extract(
+            input_column="text",
+            response_format={"name": "What is the name?"},
+            _emit_ast=emit,
+        )
+        assert out_no_citation._ast_id is not None
+        no_cit_ast = session._ast_batch._bind_stmt_cache[
+            out_no_citation._ast_id
+        ].bind.expr.dataframe_ai_extract
+        assert not no_cit_ast.HasField("citation")
+
+        with pytest.raises(TypeError, match="'citation' must be a bool"):
+            df.ai.extract(
+                input_column="text",
+                response_format={"name": "What is the name?"},
+                citation="true",
+                _emit_ast=emit,
+            )
 
         # multi_embed: full AST bind path including kwargs
         out = df.ai.multi_embed(
