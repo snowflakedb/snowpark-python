@@ -32,6 +32,7 @@ from snowflake.snowpark._internal.data_source.drivers import (
     PymysqlDriver,
 )
 from snowflake.snowpark._internal.data_source import DataSourceReader
+from snowflake.snowpark._internal.analyzer.analyzer_utils import quote_name
 from snowflake.snowpark._internal.type_utils import convert_sp_to_sf_type
 from snowflake.snowpark._internal.utils import get_temp_type_for_object
 from snowflake.snowpark.context import _PYPI_SHARED_REPOSITORY
@@ -471,8 +472,11 @@ def worker_process(
             # No more work available, exit gracefully
             break
         except Exception as e:
-            # Put error information in queue to signal failure
-            parquet_queue.put((PARTITION_TASK_ERROR_SIGNAL, e))
+            # Put error information in queue to signal failure. Don't block once the stop event is set:
+            # nothing drains the queue then, and the executor shutdown would join this thread forever.
+            _put_unless_stopped(
+                parquet_queue, (PARTITION_TASK_ERROR_SIGNAL, e), stop_event
+            )
             break
 
 
@@ -690,7 +694,7 @@ def create_data_source_table_and_stage(
         f"{snowflake_table_type} "
         "TABLE "
         f"identifier(?) "
-        f"""({" , ".join([f'{field.name} {convert_sp_to_sf_type(field.datatype)} {"NOT NULL" if not field.nullable else ""}' for field in schema.fields])})"""
+        f"""({" , ".join([f'{quote_name(field.name)} {convert_sp_to_sf_type(field.datatype)} {"NOT NULL" if not field.nullable else ""}' for field in schema.fields])})"""
         f"""{DATA_SOURCE_SQL_COMMENT}"""
     )
     params = (snowflake_table_name,)

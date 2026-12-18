@@ -39,6 +39,8 @@
 - Fixed SQL error tracing, enabled with `context.configure_development_features(enable_trace_sql_errors_to_dataframe=True)` (Experimental), reporting no Python source location, or the enclosing call instead of the failing DataFrame operation, for errors in the input of `limit` after `sort`, `rename`, `stat.sample_by`, set operations such as `union_all`, view creation, `Table.update`, `Table.delete`, `Table.merge` and `DataFrameWriter.copy_into_location`.
 - Fixed a bug in `DataFrameReader.jdbc` where a `query` ending with `;` (optionally followed by `--` or `/* */` comments) or with a `--` comment failed with a syntax error.
 - Fixed a bug in `DataFrameReader.jdbc` where partitioning on a timestamp column, including an Oracle `DATE` column, was rejected. An unquoted partition `column` now matches the source column case-insensitively and raises an error if it matches none or several; pass a double-quoted name for an exact match.
+- Fixed a bug where `DataFrameReader.dbapi` could hang in thread mode when a partition failed while uploads were failing.
+- Fixed a bug where `DataFrameReader.dbapi` failed to create its temporary table when a column name was a reserved word.
 
 ### Snowpark Local Testing Updates
 
