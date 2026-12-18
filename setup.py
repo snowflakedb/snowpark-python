@@ -43,10 +43,10 @@ if os.getenv("SNOWFLAKE_IS_PYTHON_RUNTIME_TEST", False):
     REQUIRED_PYTHON_VERSION = ">=3.10"
 
 PANDAS_REQUIREMENTS = [
-    # Same bounds as the [pandas] extra of snowflake-connector-python 4.8.1, declared
-    # here directly so the pandas range no longer depends on the connector's extra.
-    "pandas>=1.0.0,<3.0.0; python_version < '3.13'",
-    "pandas>=2.1.2,<3.0.0; python_version >= '3.13'",
+    # Declared here directly so the pandas range does not depend on the connector's
+    # extra. Keep the pandas bounds in sync with run_constrained in recipe/meta.yaml.
+    "pandas>=1.0.0,<4.0.0; python_version < '3.13'",
+    "pandas>=2.1.2,<4.0.0; python_version >= '3.13'",
     "pyarrow>=14.0.1,<24; python_version >= '3.14'",
     "pyarrow>=14.0.1; python_version < '3.14'",
 ]
