@@ -542,3 +542,101 @@ def test_pyspark_interval_and_collated_schema():
             pyspark_compat.pyspark_struct_type_to_snowpark(
                 pyspark_types.StructType([pyspark_types.StructField("x", spark_type)])
             )
+
+
+def test_time_columns_need_pyspark_4_1():
+    schema = StructType(
+        [
+            StructField("id", LongType()),
+            StructField("arr", ArrayType(TimeType())),
+        ]
+    )
+    fake_types = mock.MagicMock(spec=["StructType"])
+    with mock.patch.dict("sys.modules", {"pyspark.sql.types": fake_types}):
+        with pytest.raises(
+            NotImplementedError, match="Column ARR.*PySpark 4.1 or later"
+        ):
+            pyspark_compat.to_pyspark_struct_type(schema)
+        fake_types.StructType.fromJson.assert_not_called()
+        # schemas without TIME still convert
+        pyspark_compat.to_pyspark_struct_type(
+            StructType([StructField("id", LongType())])
+        )
+    # a PySpark with TimeType converts the schema
+    fake_types = mock.MagicMock()
+    with mock.patch.dict("sys.modules", {"pyspark.sql.types": fake_types}):
+        pyspark_compat.to_pyspark_struct_type(schema)
+    fake_types.StructType.fromJson.assert_called_once()
+
+
+def test_time_columns_with_installed_pyspark():
+    pyspark_types = pytest.importorskip("pyspark.sql.types")
+    schema = StructType([StructField("t", MapType(StringType(), TimeType()))])
+    if hasattr(pyspark_types, "TimeType"):
+        pyspark_compat.to_pyspark_struct_type(schema)
+    else:
+        with pytest.raises(NotImplementedError, match="Column T.*PySpark 4.1"):
+            pyspark_compat.to_pyspark_struct_type(schema)
+
+
+def test_failed_schema_conversion_names_the_error():
+    fake_types = mock.MagicMock()
+    fake_types.StructType.fromJson.side_effect = ValueError()
+    with mock.patch.dict("sys.modules", {"pyspark.sql.types": fake_types}):
+        with pytest.raises(NotImplementedError, match="ValueError: .*Spark JSON is"):
+            pyspark_compat.to_pyspark_struct_type(
+                StructType([StructField("g", LongType())])
+            )
+
+
+def test_reader_errors_are_only_translated_for_the_pyspark_base_class():
+    class NoReader(FakeSparkDataSource):
+        pass
+
+    with pytest.raises(NotImplementedError, match="only supports batch reads"):
+        _read_with_mock_session(NoReader, "id INT")
+
+    class FailingReader(FakeSparkDataSource):
+        def reader(self, schema):
+            raise NotImplementedError("unsupported option")
+
+    with pytest.raises(NotImplementedError, match="^unsupported option$"):
+        _read_with_mock_session(FailingReader, "id INT")
+
+    class SubclassOfImplementer(UserSparkSource):
+        pass
+
+    _read_with_mock_session(SubclassOfImplementer)
+
+
+def test_with_spark_timestamp_semantics_is_recursive():
+    ts = TimestampType()
+    schema = StructType(
+        [
+            StructField("a", ArrayType(ts, contains_null=False), False),
+            StructField("m", MapType(StringType(), ts, value_contains_null=False)),
+            StructField(
+                "s",
+                StructType(
+                    [
+                        StructField("ts", ts, False),
+                        StructField("ntz", TimestampType(TimestampTimeZone.NTZ)),
+                        StructField("inner", ArrayType(MapType(ts, ts))),
+                    ]
+                ),
+            ),
+            StructField("plain", ArrayType()),
+        ]
+    )
+    ltz = TimestampType(TimestampTimeZone.LTZ)
+    a, m, s, plain = with_spark_timestamp_semantics(schema).fields
+    assert a.datatype == ArrayType(ltz, contains_null=False) and a.nullable is False
+    assert a.datatype.contains_null is False
+    assert m.datatype == MapType(StringType(), ltz, value_contains_null=False)
+    assert m.datatype.value_contains_null is False
+    fields = s.datatype.fields
+    assert [f._name for f in fields] == ["ts", "ntz", "inner"]
+    assert fields[0].datatype == ltz and fields[0].nullable is False
+    assert fields[1].datatype == TimestampType(TimestampTimeZone.NTZ)
+    assert fields[2].datatype == ArrayType(MapType(ltz, ltz))
+    assert plain.datatype == ArrayType()

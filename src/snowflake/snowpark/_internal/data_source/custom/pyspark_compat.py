@@ -258,20 +258,53 @@ def to_pyspark_struct_type(schema: StructType) -> Any:
         raise ImportError(
             "pyspark.sql.types must be imported to read a data source written with PySpark."
         )
+    version = getattr(sys.modules.get(PYSPARK_PACKAGE), "__version__", "")
+    if not hasattr(types_module, "TimeType"):
+        for field in schema.fields:
+            if _contains_time_type(field.datatype):
+                raise NotImplementedError(
+                    f"Column {field.name} has type {field.datatype}, which contains a TIME type. "
+                    f"TIME columns need PySpark 4.1 or later, and this is PySpark {version}."
+                )
+    spark_json = snowpark_type_to_spark_json(schema)
     try:
-        return types_module.StructType.fromJson(snowpark_type_to_spark_json(schema))
-    except NotImplementedError:
-        raise
+        return types_module.StructType.fromJson(spark_json)
     except Exception as exc:
         raise NotImplementedError(
             f"The schema {schema} can't be converted to a PySpark schema with PySpark "
-            f"{getattr(sys.modules.get(PYSPARK_PACKAGE), '__version__', '')}: {exc!r}"
+            f"{version}: {type(exc).__name__}: {exc}. The Spark JSON is {spark_json}"
         ) from exc
+
+
+def _contains_time_type(datatype: DataType) -> bool:
+    if isinstance(datatype, TimeType):
+        return True
+    if isinstance(datatype, ArrayType):
+        return datatype.element_type is not None and _contains_time_type(
+            datatype.element_type
+        )
+    if isinstance(datatype, MapType):
+        return any(
+            t is not None and _contains_time_type(t)
+            for t in (datatype.key_type, datatype.value_type)
+        )
+    if isinstance(datatype, StructType):
+        return any(_contains_time_type(f.datatype) for f in datatype.fields)
+    return False
+
+
+def defines_reader_in_pyspark(cls: type) -> bool:
+    """Whether the ``reader`` of a data source class is the one of a PySpark base class, which
+    means that the data source didn't implement it."""
+    for c in cls.__mro__:
+        if "reader" in vars(c):
+            return _is_pyspark_module(c.__module__)
+    return False
 
 
 def with_spark_timestamp_semantics(schema: StructType) -> StructType:
     """Spark's TIMESTAMP has local time zone semantics, so a plain TIMESTAMP in the DDL string
-    of a PySpark data source is read as TIMESTAMP_LTZ."""
+    of a PySpark data source is read as TIMESTAMP_LTZ, also inside arrays, maps and structs."""
 
     def convert(datatype: DataType) -> DataType:
         if (
@@ -279,8 +312,31 @@ def with_spark_timestamp_semantics(schema: StructType) -> StructType:
             and datatype.tz == TimestampTimeZone.DEFAULT
         ):
             return TimestampType(TimestampTimeZone.LTZ)
+        if isinstance(datatype, ArrayType) and datatype.element_type is not None:
+            return ArrayType(
+                convert(datatype.element_type),
+                getattr(datatype, "structured", None),
+                getattr(datatype, "contains_null", True),
+            )
+        if (
+            isinstance(datatype, MapType)
+            and datatype.key_type is not None
+            and datatype.value_type is not None
+        ):
+            return MapType(
+                convert(datatype.key_type),
+                convert(datatype.value_type),
+                getattr(datatype, "structured", None),
+                getattr(datatype, "value_contains_null", True),
+            )
+        if isinstance(datatype, StructType):
+            return StructType(
+                [
+                    StructField(f._name, convert(f.datatype), f.nullable)
+                    for f in datatype.fields
+                ],
+                getattr(datatype, "structured", False),
+            )
         return datatype
 
-    return StructType(
-        [StructField(f._name, convert(f.datatype), f.nullable) for f in schema.fields]
-    )
+    return convert(schema)

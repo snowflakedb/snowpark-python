@@ -72,11 +72,16 @@ Any class that follows the :class:`DataSourceLike` protocol can be passed to
 subclass works as is. For these data sources:
 
 - ``reader()`` receives a ``pyspark.sql.types.StructType``, and ``schema()`` can return one.
-- ``TIMESTAMP`` is read as ``TIMESTAMP_LTZ``, following Spark.
-- ``pyspark.sql.Row`` and ``pyspark.sql.types.VariantVal`` values are supported in ``read()``.
-- String collations, such as ``StringType("UTF8_LCASE")``, are not kept: the column is a plain
-  ``STRING``, so comparisons in Snowflake don't use the collation. ``DayTimeIntervalType`` and
-  ``YearMonthIntervalType`` are supported, but ``CalendarIntervalType`` and ``NullType`` aren't.
+  ``CHAR(n)`` and ``VARCHAR(n)`` are passed as plain ``StringType``, and string collations, such as
+  ``StringType("UTF8_LCASE")``, are not kept: the column is a plain ``STRING``, so comparisons in
+  Snowflake don't use the collation.
+- ``TIMESTAMP`` is read as ``TIMESTAMP_LTZ``, following Spark. ``TIME`` columns need PySpark 4.1 or later.
+- ``DayTimeIntervalType`` and ``YearMonthIntervalType`` are supported, but ``CalendarIntervalType``
+  and ``NullType`` aren't.
+- ``pyspark.sql.Row`` and ``pyspark.sql.types.VariantVal`` values are supported in ``read()``. A
+  ``VariantVal`` holding JSON ``null`` is read as SQL ``NULL``.
+- Field names that differ only in case, such as ``a`` and ``A``, are rejected, unlike in Spark,
+  because Snowflake column names are case-insensitive unless quoted.
 - In server-side ingestion, the ``pyspark`` package is added to ``snowpark.packages`` automatically.
   Installed libraries that define the data source, such as ``pyspark-data-sources``, and their
   dependencies must also be available in the UDTF: add them to ``snowpark.packages`` (with

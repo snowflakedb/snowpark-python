@@ -61,6 +61,7 @@ from snowflake.snowpark._internal.data_source.custom.options import (
 )
 from snowflake.snowpark._internal.data_source.custom.pyspark_compat import (
     PYSPARK_PACKAGE,
+    defines_reader_in_pyspark,
     is_pyspark_class,
     is_pyspark_input_partition,
     is_pyspark_struct_type,
@@ -551,7 +552,8 @@ def read_custom_data_source(
     try:
         reader = data_source.reader(reader_schema)
     except NotImplementedError as exc:
-        if not is_pyspark_source:
+        # only the base class of PySpark raises it, user code may raise it for other reasons
+        if not (is_pyspark_source and defines_reader_in_pyspark(data_source_cls)):
             raise
         raise NotImplementedError(
             f"{data_source_cls.__name__}.reader() is not implemented. Snowpark only supports "
