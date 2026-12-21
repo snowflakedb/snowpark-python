@@ -11,14 +11,19 @@ if IS_V5_DRIVER:
     from snowflake.connector._common.extras import pandas  # noqa: F401
     from snowflake.connector._common.extras import ModuleLikeObject  # noqa: F401
     from snowflake.connector._common.extras import installed_pandas  # noqa: F401
-    from snowflake.connector._common.extras import pyarrow  # noqa: F401
-    from snowflake.connector._common.extras import MissingOptionalDependency
+    from snowflake.connector._common.extras import (
+        MissingOptionalDependency,
+        pyarrow,
+    )
 else:
     from snowflake.connector.options import pandas  # noqa: F401
     from snowflake.connector.options import ModuleLikeObject  # noqa: F401
     from snowflake.connector.options import installed_pandas  # noqa: F401
-    from snowflake.connector.options import pyarrow  # noqa: F401
-    from snowflake.connector.options import MissingOptionalDependency, MissingPandas
+    from snowflake.connector.options import (  # noqa: F401
+        MissingOptionalDependency,
+        MissingPandas,
+        pyarrow,
+    )
 
 
 def _missing_pandas() -> MissingOptionalDependency:
