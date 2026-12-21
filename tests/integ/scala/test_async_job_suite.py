@@ -136,7 +136,19 @@ def test_async_error_context_lifetime(session, trace):
         )
 
 
-@pytest.mark.parametrize("action", ["row", "pandas", "no_result"])
+@pytest.mark.parametrize(
+    "action",
+    [
+        "row",
+        pytest.param(
+            "pandas",
+            marks=pytest.mark.skipif(
+                not is_pandas_available, reason="pandas is not available"
+            ),
+        ),
+        "no_result",
+    ],
+)
 def test_async_traced_multistatement_result(session, action):
     from snowflake.snowpark._internal.analyzer.snowflake_plan import Query
     from snowflake.snowpark.async_job import _AsyncResultType

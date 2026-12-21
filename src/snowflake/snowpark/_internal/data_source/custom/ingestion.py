@@ -612,13 +612,13 @@ def _local_ingestion(
     telemetry_json_string: Dict[str, Any],
     _emit_ast: bool,
 ) -> "snowflake.snowpark.DataFrame":
-    from snowflake.snowpark._internal.options import installed_pyarrow
-
-    if not installed_pyarrow:
+    try:
+        import pyarrow  # noqa: F401
+    except ImportError as e:
         raise ImportError(
             "pyarrow is required to read custom data sources. Install it with "
             "'pip install \"snowflake-snowpark-python[pandas]\"'."
-        )
+        ) from e
 
     pickled_reader = _dumps(reader, "DataSourceReader")
     pickled_partitions = [
