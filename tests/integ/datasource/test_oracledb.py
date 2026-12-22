@@ -36,7 +36,7 @@ from tests.resources.test_data_source_dir.test_data_source_data import (
     oracledb_unicode_schema,
     oracledb_double_quoted_schema,
 )
-from tests.utils import Utils, RUNNING_ON_JENKINS
+from tests.utils import Utils, IS_MACOS, RUNNING_ON_JENKINS
 
 DEPENDENCIES_PACKAGE_UNAVAILABLE = True
 try:
@@ -49,8 +49,9 @@ except ImportError:
 
 
 pytestmark = [
-    pytest.mark.skip(
-        reason="CASEC-11000: Oracle test database temporarily unavailable"
+    pytest.mark.skipif(
+        IS_MACOS,
+        reason="CASEC-11000: the Oracle test database only allows static-IP CI runners",
     ),
     pytest.mark.skipif(
         "config.getoption('local_testing_mode', default=False)",

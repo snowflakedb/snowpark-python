@@ -199,6 +199,86 @@ jobs:
           SNOWPARK_PYTHON_API_TEST_BUCKET_PATH: ${{ secrets.SNOWPARK_PYTHON_API_TEST_BUCKET_PATH }}
           SNOWPARK_PYTHON_API_S3_STORAGE_INTEGRATION: ${{ vars.SNOWPARK_PYTHON_API_S3_STORAGE_INTEGRATION }}
         shell: bash
+      - name: Combine coverages
+        run: python -m tox -e coverage --skip-missing-interpreters false
+        shell: bash
+        env:
+          SNOWFLAKE_IS_PYTHON_RUNTIME_TEST: 1
+      - uses: actions/upload-artifact@v4
+        with:
+          include-hidden-files: true
+          name: coverage_${{ matrix.os.download_name }}-${{ matrix.python-version }}-${{ matrix.cloud-provider }}
+          path: |
+            .tox/.coverage
+            .tox/coverage.xml
+
+  # Data source tests run on dedicated runners with static IPs so the test
+  # databases can allowlist them (CASEC-11000). macOS has no static IPs, so it
+  # stays on macos-latest and skips the tests that need the Oracle test DB.
+  datasource-test:
+    name: Datasource py-${{ matrix.os.download_name }}-${{ matrix.python-version }}-${{ matrix.cloud-provider }}
+    needs: build
+    runs-on: ${{ matrix.os.image_name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # TODO: enable datasource tests for 3.14
+          # Ubuntu + rotating cloud providers
+          - { os: {image_name: snowpark-python-ubuntu-latest-16core, download_name: linux}, python-version: "3.10", cloud-provider: azure }
+          - { os: {image_name: snowpark-python-ubuntu-latest-16core, download_name: linux}, python-version: "3.11", cloud-provider: gcp }
+          - { os: {image_name: snowpark-python-ubuntu-latest-16core, download_name: linux}, python-version: "3.12", cloud-provider: aws }
+          - { os: {image_name: snowpark-python-ubuntu-latest-16core, download_name: linux}, python-version: "3.13", cloud-provider: azure }
+
+          # macOS + rotating cloud providers
+          - { os: {image_name: macos-latest, download_name: macos}, python-version: "3.10", cloud-provider: aws }
+          - { os: {image_name: macos-latest, download_name: macos}, python-version: "3.11", cloud-provider: azure }
+          - { os: {image_name: macos-latest, download_name: macos}, python-version: "3.12", cloud-provider: gcp }
+          - { os: {image_name: macos-latest, download_name: macos}, python-version: "3.13", cloud-provider: aws }
+
+          # Windows + rotating cloud providers
+          - { os: {image_name: snowpark-python-windows-latest-16core, download_name: windows}, python-version: "3.10", cloud-provider: gcp }
+          - { os: {image_name: snowpark-python-windows-latest-16core, download_name: windows}, python-version: "3.11", cloud-provider: aws }
+          - { os: {image_name: snowpark-python-windows-latest-16core, download_name: windows}, python-version: "3.12", cloud-provider: azure }
+          - { os: {image_name: snowpark-python-windows-latest-16core, download_name: windows}, python-version: "3.13", cloud-provider: gcp }
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          version: "latest"
+      - name: Display Python version
+        run: python -c "import sys; print(sys.version)"
+      - name: Decrypt parameters.py
+        shell: bash
+        run: .github/scripts/decrypt_parameters.sh
+        env:
+          PARAMETER_PASSWORD: ${{ secrets.PARAMETER_PASSWORD }}
+          CLOUD_PROVIDER: ${{ matrix.cloud-provider }}
+      - name: Install protoc
+        shell: bash
+        run: .github/scripts/install_protoc.sh
+      - name: Add protoc to Windows path
+        if: runner.os == 'Windows'
+        run: |
+          echo "$HOME/local/bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Download wheel(s)
+        uses: actions/download-artifact@v4
+        with:
+          name: wheel
+          path: dist
+      - name: Show wheels downloaded
+        run: ls -lh dist
+        shell: bash
+      - name: Upgrade setuptools, pip and wheel
+        run: uv pip install -U setuptools pip wheel --system
+      - name: Install tox
+        run: uv pip install tox --system
       - name: Install MS ODBC Driver (Ubuntu only)
         if: ${{ matrix.os.download_name == 'linux' }}
         run: |
@@ -210,8 +290,6 @@ jobs:
           sudo ACCEPT_EULA=Y apt-get install -y msodbcsql18 unixodbc-dev
         shell: bash
       - name: Run data source tests
-        # TODO: enable datasource tests for 3.14
-        if: ${{ !startsWith(matrix.python-version, '3.14') }}
         run: python -m tox -e datasource
         env:
           PYTHON_VERSION: ${{ matrix.python-version }}
@@ -227,7 +305,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           include-hidden-files: true
-          name: coverage_${{ matrix.os.download_name }}-${{ matrix.python-version }}-${{ matrix.cloud-provider }}
+          name: coverage_${{ matrix.os.download_name }}-${{ matrix.python-version }}-${{ matrix.cloud-provider }}-datasource
           path: |
             .tox/.coverage
             .tox/coverage.xml
@@ -736,7 +814,7 @@ jobs:
   combine-coverage:
     if: ${{ success() || failure() }}
     name: Combine coverage
-    needs: test
+    needs: [test, datasource-test]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
