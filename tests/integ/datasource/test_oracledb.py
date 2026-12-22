@@ -36,7 +36,7 @@ from tests.resources.test_data_source_dir.test_data_source_data import (
     oracledb_unicode_schema,
     oracledb_double_quoted_schema,
 )
-from tests.utils import Utils, IS_MACOS, RUNNING_ON_JENKINS
+from tests.utils import Utils, IS_GCP_TEST_ACCOUNT, IS_MACOS, RUNNING_ON_JENKINS
 
 DEPENDENCIES_PACKAGE_UNAVAILABLE = True
 try:
@@ -67,6 +67,13 @@ pytestmark = [
     ),
 ]
 
+
+# CASEC-11000: the Oracle test database only allowlists stable Snowflake egress
+# IPs, and GCP has none, so UDTF ingestion from the GCP test account is blocked.
+skip_oracle_udtf = pytest.mark.skipif(
+    IS_GCP_TEST_ACCOUNT,
+    reason="CASEC-11000: GCP has no stable egress IPs to allowlist on the Oracle test DB",
+)
 
 ORACLEDB_TABLE_NAME = "ALL_TYPE_TABLE"
 ORACLEDB_TABLE_NAME_SMALL = "ALL_TYPE_TABLE_SMALL"
@@ -158,6 +165,7 @@ def test_oracledb_driver_coverage(caplog):
 
 
 @pytest.mark.udf
+@skip_oracle_udtf
 def test_udtf_ingestion_oracledb(session):
     from tests.parameters import ORACLEDB_CONNECTION_PARAMETERS
 
@@ -317,6 +325,7 @@ def test_query_timeout_and_session_init(session):
     ) or "call timeout of 1000 ms exceeded" in str(error.value)
 
 
+@skip_oracle_udtf
 def test_query_timeout_and_session_init_udtf(session):
     udtf_configs = {
         "external_access_integration": ORACLEDB_TEST_EXTERNAL_ACCESS_INTEGRATION
@@ -419,6 +428,7 @@ def test_dbapi_no_hang_on_exit_when_worker_error(session):
         },
     ],
 )
+@skip_oracle_udtf
 def test_oracledb_with_connection_parameters(session, udtf_configs):
     """Test connection_parameters with local/default ingestion and UDTF ingestion."""
 
@@ -454,6 +464,7 @@ def test_oracledb_with_connection_parameters(session, udtf_configs):
 
 
 @pytest.mark.udf
+@skip_oracle_udtf
 def test_udtf_ingestion_oracledb_with_artifact_repository(session):
     """Verify artifact_repository in udtf_configs is forwarded to the UDTF creation DDL."""
     from tests.parameters import ORACLEDB_CONNECTION_PARAMETERS
