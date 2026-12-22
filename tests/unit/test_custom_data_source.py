@@ -27,6 +27,7 @@ from snowflake.snowpark._internal.data_source.custom.ingestion import (
     _build_udtf_handler,
     _dumps,
     _get_partitions,
+    _local_ingestion,
     _local_modules_of,
     _pickle_by_value,
     _resolve_udtf_packages,
@@ -2589,6 +2590,21 @@ def test_split_options_imports_accept_pairs():
 def test_split_options_external_access_integration_invalid(value, error):
     with pytest.raises(error, match="external_access_integration"):
         split_options({"snowpark.external_access_integration": value})
+
+
+def test_local_ingestion_requires_pyarrow():
+    with mock.patch.dict("sys.modules", {"pyarrow": None}):
+        with pytest.raises(ImportError, match="pyarrow is required"):
+            _local_ingestion(
+                session=mock.MagicMock(),
+                reader=mock.MagicMock(),
+                partitions=[None],
+                schema=StructType([]),
+                engine_options=mock.MagicMock(),
+                statement_params={},
+                telemetry_json_string={},
+                _emit_ast=False,
+            )
 
 
 @requires_pyarrow

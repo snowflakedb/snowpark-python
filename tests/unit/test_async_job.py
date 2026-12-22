@@ -14,6 +14,7 @@ import pytest
 
 from snowflake.connector.errors import DatabaseError, ProgrammingError
 from snowflake.snowpark import context as snowpark_context
+from snowflake.snowpark._internal.options import installed_pandas
 from snowflake.snowpark._internal.analyzer.snowflake_plan import (
     CteSegment,
     PlanQueryType,
@@ -913,6 +914,8 @@ def test_async_real_connector_error_path(
     from snowflake.connector.errors import Error
     from snowflake.snowpark._internal.utils import IS_V5_DRIVER
 
+    if deferred and pandas_result and not installed_pandas:
+        pytest.skip("fetching a deferred pandas result requires pandas")
     session = Session(mock_server_connection)
     connection = session.connection
     connection._reuse_results = False
