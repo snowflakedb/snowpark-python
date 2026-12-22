@@ -3704,6 +3704,9 @@ def test_arrow_timestamps_with_historic_offsets_with_seconds_are_rejected():
     column = pa.array(
         [datetime.datetime(1900, 1, 1)], pa.timestamp("us", tz="Asia/Shanghai")
     )
+    # some time zone databases give it +08:00
+    if column[0].as_py().utcoffset().seconds % 60 == 0:
+        pytest.skip("this time zone database has no offsets with seconds")
     with pytest.raises(
         SnowparkDataframeReaderException, match="column T.*offset with seconds"
     ):

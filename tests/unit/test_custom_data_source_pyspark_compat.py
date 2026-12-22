@@ -931,9 +931,10 @@ def test_deferred_ddl_errors_are_not_recorded_in_the_ast():
         "snowflake.snowpark.dataframe_reader.build_proto_from_struct_type"
     ) as build:
         reader._ast = mock.MagicMock()
-        reader.schema("a string collate UTF8_LCASE")
+        # pass _emit_ast, as it defaults to whether AST is enabled, which it's not on most CI jobs
+        reader.schema("a string collate UTF8_LCASE", _emit_ast=True)
         build.assert_not_called()
-        reader.schema("a int")
+        reader.schema("a int", _emit_ast=True)
         build.assert_called_once()
 
 

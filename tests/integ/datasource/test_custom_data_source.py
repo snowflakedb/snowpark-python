@@ -23,6 +23,7 @@ from snowflake.snowpark.types import (
     DecimalType,
     DoubleType,
     LongType,
+    MapType,
     StringType,
     StructField,
     StructType,
@@ -473,7 +474,8 @@ class StructuredReader(DataSourceReader):
 
 
 def _check_structured(df):
-    assert isinstance(df.schema.fields[1].datatype, StructType)
+    # accounts without structured types report the OBJECT column as a MapType
+    assert isinstance(df.schema.fields[1].datatype, (StructType, MapType))
     rows = df.sort("ID").collect()
     assert [json.loads(r["O"]) for r in rows] == [
         {"x": 1, "Ab": "a"},
