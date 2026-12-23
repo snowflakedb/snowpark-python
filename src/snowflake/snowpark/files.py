@@ -259,7 +259,7 @@ class SnowflakeFile(RawIOBase):
         stream reads the content supplied with the ``FILE`` value and ignores
         ``require_scoped_url``.
 
-        Staged files are accessed in the context of the UDF owner (with the exception of caller's rights stored procedures which use the caller's context).
+        Staged files are accessed in the context of the UDF owner, except for caller's rights stored procedures, which use the caller's context.
         UDF callers should use scoped URLs to allow the UDF to access their files. By accepting only scoped URLs the UDF owner can ensure
         the UDF caller had access to the provided file. Removing the requirement that the URL is a scoped URL (require_scoped_url=False) allows the caller
         to provide URLs that may be only accessible by the UDF owner.
