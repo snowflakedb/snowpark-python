@@ -3,6 +3,7 @@
 #
 
 import pytest
+import datetime
 import re
 import base64
 import shutil
@@ -20,7 +21,10 @@ from snowflake.snowpark.context import (
     _ANACONDA_SHARED_REPOSITORY,
     _PYPI_SHARED_REPOSITORY,
 )
-from snowflake.snowpark.exceptions import SnowparkClientException
+from snowflake.snowpark.exceptions import (
+    SnowparkClientException,
+    SnowparkDataframeReaderException,
+)
 from snowflake.snowpark.types import (
     DecimalType,
     DoubleType,
@@ -28,6 +32,8 @@ from snowflake.snowpark.types import (
     StringType,
     StructField,
     StructType,
+    TimestampTimeZone,
+    TimestampType,
 )
 
 
@@ -1253,6 +1259,133 @@ def test_local_ingestion_raises_when_upload_fails_while_fetch_threads_wait():
     assert full_events
 
 
+def test_local_ingestion_does_not_hang_when_partition_fails_with_full_queue():
+    import io
+    import queue
+    import threading
+    import time
+    import types
+
+    pd = pytest.importorskip("pandas")
+
+    from snowflake.snowpark._internal.data_source import utils
+    from snowflake.snowpark.exceptions import SnowparkDataframeReaderException
+
+    created_queues = []
+    failed = threading.Event()
+
+    def parquet_queue_is_full():
+        return any(q.maxsize and q.full() for q in created_queues)
+
+    class Reader:
+        def read(self, partition):
+            if partition == "q0":
+                # Keeps the parquet queue full until the stop event is set.
+                while True:
+                    yield [(1,)]
+            deadline = time.monotonic() + 30
+            while not parquet_queue_is_full() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            failed.set()
+            raise RuntimeError("partition failed")
+
+        def data_to_parquet_bytesio(self, data):
+            buffer = io.BytesIO()
+            pd.DataFrame(data, columns=["A"]).to_parquet(buffer)
+            buffer.seek(0)
+            return buffer
+
+    def failing_upload(**kwargs):
+        # Fail only once the failing partition is about to report its error into the full queue.
+        assert failed.wait(timeout=30)
+        raise RuntimeError("upload failed")
+
+    class RecordingQueue(queue.Queue):
+        def __init__(self, *args, **kwargs) -> None:
+            super().__init__(*args, **kwargs)
+            created_queues.append(self)
+
+    recording_queue_module = types.SimpleNamespace(
+        Queue=RecordingQueue, Empty=queue.Empty, Full=queue.Full
+    )
+
+    errors = []
+
+    def ingest():
+        try:
+            utils.local_ingestion(
+                Mock(), Reader, ["q0", "q1"], 2, "stage", "table", {}, {}
+            )
+        except SnowparkDataframeReaderException as e:
+            errors.append(e)
+
+    with patch.object(
+        utils, "process_parquet_queue_with_threads", failing_upload
+    ), patch.object(utils, "queue", recording_queue_module):
+        thread = threading.Thread(target=ingest, daemon=True)
+        thread.start()
+        thread.join(timeout=30)
+        hung = thread.is_alive()
+        # If the hang regresses, drain the queues so the blocked workers finish.
+        deadline = time.monotonic() + 30
+        while thread.is_alive() and time.monotonic() < deadline:
+            for q in created_queues:
+                while not q.empty():
+                    q.get_nowait()
+            thread.join(timeout=0.1)
+
+    assert not hung, "local_ingestion did not return after a partition failed"
+    assert len(errors) == 1 and "upload failed" in str(errors[0])
+
+
+def test_worker_process_reports_partition_error_when_queue_has_room():
+    import queue
+
+    from snowflake.snowpark._internal.data_source import utils
+
+    class Reader:
+        def read(self, partition):
+            raise RuntimeError("partition failed")
+
+    partition_queue = queue.Queue()
+    partition_queue.put((0, "q0"))
+    parquet_queue = queue.Queue(2)
+    utils.worker_process(partition_queue, parquet_queue, queue.Queue(), Reader())
+
+    signal, error = parquet_queue.get_nowait()
+    assert signal == utils.PARTITION_TASK_ERROR_SIGNAL
+    assert isinstance(error, SnowparkDataframeReaderException)
+    assert "partition failed" in str(error)
+
+
+@pytest.mark.parametrize(
+    "field_name, quoted",
+    [
+        ("select", '"SELECT"'),
+        ("order", '"ORDER"'),
+        ("from", '"FROM"'),
+        ("table", '"TABLE"'),
+        ("ordinary", '"ORDINARY"'),
+        ('"Mixed Case"', '"Mixed Case"'),
+        ("a b", '"a b"'),
+    ],
+)
+def test_create_data_source_table_quotes_column_names(field_name, quoted):
+    from snowflake.snowpark._internal.data_source import utils
+
+    session = Mock()
+    session._use_scoped_temp_objects = False
+    utils.create_data_source_table_and_stage(
+        session,
+        StructType([StructField(field_name, IntegerType(), nullable=False)]),
+        "tbl",
+        "stg",
+        {},
+    )
+    create_table_sql = session.sql.call_args_list[0].args[0]
+    assert re.search(rf"\({re.escape(quoted)} \w+ NOT NULL\)", create_table_sql)
+
+
 @pytest.mark.parametrize(
     "java_type, precision, scale, expected",
     [
@@ -1519,7 +1652,8 @@ def test_jdbc_partition_counts_match_dbapi(num_partitions):
     expected = DataSourcePartitioner.generate_partitions(
         "SELECT * FROM T", schema, ["ID < 5"], "ID", 0, 10, num_partitions
     )
-    assert partitions == expected
+    # JDBC quotes the partition column with the source database's syntax.
+    assert [p.replace('"ID"', "ID") for p in partitions] == expected
     if num_partitions <= 1:
         assert partitions == ["SELECT * FROM T"]
 
@@ -1757,3 +1891,186 @@ def test_jdbc_query_only_semicolons_raises(query):
             is_query=True,
             secret="cred",
         )
+
+
+@pytest.mark.parametrize(
+    "url, lower_literal",
+    [
+        ("jdbc:oracle:thin:@//host:1521/svc", "TIMESTAMP '2024-01-11 00:00:00'"),
+        ("jdbc:postgresql://host/db", "'2024-01-11 00:00:00'"),
+        ("jdbc:sqlserver://host", "CAST('2024-01-11 00:00:00' AS DATETIME2)"),
+    ],
+)
+def test_jdbc_partitions_on_timestamp_column(url, lower_literal):
+    """SNOW-4537771: TIMESTAMP partition columns (incl. Oracle DATE) were rejected."""
+    client = JDBC(
+        session=Mock(),
+        url=url,
+        table_or_query="T",
+        external_access_integration="EAI",
+        imports=[],
+        is_query=False,
+        secret="cred",
+        column="D",
+        lower_bound="2024-01-01",
+        upper_bound="2024-01-31",
+        num_partitions=3,
+    )
+    client.__dict__["schema"] = StructType(
+        [StructField("D", TimestampType(TimestampTimeZone.NTZ))]
+    )
+    client.raw_schema = []
+    partitions = client.partitions
+    assert len(partitions) == 3
+    # The SELECT list depends on raw_schema; only the bounds matter here.
+    assert partitions[1].endswith(
+        f" FROM T WHERE D >= {lower_literal} AND D < "
+        + lower_literal.replace("2024-01-11", "2024-01-21")
+    )
+
+
+@pytest.mark.parametrize(
+    "url, name, column, expected",
+    [
+        ("jdbc:postgresql://h/d", "MixedCase", "MixedCase", '"MixedCase"'),
+        ("jdbc:postgresql://h/d", "a", '"a"', '"a"'),
+        ("jdbc:mysql://h/d", "my col", '"my col"', "`my col`"),
+        ("jdbc:mysql://h/d", "a`b", '"a`b"', "`a``b`"),
+        ("jdbc:sqlserver://h", "a]b", '"a]b"', "[a]]b]"),
+        ("jdbc:oracle:thin:@h", 'a"b', '"a""b"', '"a""b"'),
+    ],
+)
+def test_jdbc_partition_source_identifiers(url, name, column, expected):
+    client = JDBC(
+        session=Mock(),
+        url=url,
+        table_or_query="T",
+        external_access_integration="EAI",
+        imports=[],
+        is_query=False,
+        secret="cred",
+        column=column,
+        lower_bound=0,
+        upper_bound=10,
+        num_partitions=2,
+    )
+    client.raw_schema = [(name, "INTEGER", "java.lang.Integer", 10, 0, True)]
+    client.__dict__["schema"] = client.to_snow_type()
+    assert f"WHERE {expected} < '5' OR {expected} is null" in client.partitions[0]
+
+
+@pytest.mark.parametrize(
+    "timezone", [TimestampTimeZone.NTZ, TimestampTimeZone.TZ, TimestampTimeZone.LTZ]
+)
+def test_jdbc_timestamp_partition_precision_and_offsets(timezone):
+    client = JDBC(
+        session=Mock(),
+        url="jdbc:postgresql://h/d",
+        table_or_query="T",
+        external_access_integration="EAI",
+        imports=[],
+        is_query=False,
+        secret="cred",
+        column="D",
+        lower_bound="2024-01-01 00:00:00.100000",
+        upper_bound="2024-01-01 00:00:00.900000",
+        num_partitions=2,
+    )
+    if timezone != TimestampTimeZone.NTZ:
+        client.lower_bound += "+05:30"
+        client.upper_bound += "+05:30"
+    client.raw_schema = [("D", "TIMESTAMP", "java.sql.Timestamp", 0, 0, True)]
+    client.__dict__["schema"] = StructType([StructField("D", TimestampType(timezone))])
+    partitions = client.partitions
+    assert len(partitions) == 2
+    expected = (
+        "2024-01-01 00:00:00.500000"
+        if timezone == TimestampTimeZone.NTZ
+        else "2023-12-31 18:30:00.500000+00:00"
+    )
+    assert expected in partitions[0]
+
+
+@pytest.mark.parametrize(
+    "timezone, bound",
+    [
+        (TimestampTimeZone.NTZ, "2024-01-01 00:00:00+00:00"),
+        (TimestampTimeZone.TZ, "2024-01-01"),
+        (TimestampTimeZone.LTZ, "2024-01-01"),
+    ],
+)
+def test_timestamp_partition_rejects_ambiguous_offsets(timezone, bound):
+    from snowflake.snowpark._internal.data_source.datasource_partitioner import (
+        to_internal_value,
+    )
+
+    with pytest.raises(ValueError, match="offset"):
+        to_internal_value(bound, TimestampType(timezone))
+
+
+def test_dbapi_partitioner_still_rejects_timestamp_column():
+    from snowflake.snowpark._internal.data_source import DataSourcePartitioner
+
+    with pytest.raises(ValueError, match="unsupported type"):
+        DataSourcePartitioner.generate_partitions(
+            "SELECT * FROM T",
+            StructType([StructField("D", TimestampType())]),
+            column="D",
+            lower_bound="2024-01-01",
+            upper_bound="2024-01-31",
+            num_partitions=3,
+        )
+
+
+@pytest.mark.parametrize(
+    "url, expected",
+    [
+        ("jdbc:oracle:thin:@//host:1521/svc", "TIMESTAMP '2024-01-01 00:00:00 +05:30'"),
+        ("jdbc:postgresql://host/db", "'2024-01-01 00:00:00+05:30'"),
+        (
+            "jdbc:sqlserver://host",
+            "CAST('2024-01-01 00:00:00+05:30' AS DATETIMEOFFSET)",
+        ),
+    ],
+)
+def test_jdbc_partition_bound_literal_with_offset(url, expected):
+    client = JDBC(
+        session=Mock(),
+        url=url,
+        table_or_query="T",
+        external_access_integration="EAI",
+        imports=[],
+        is_query=False,
+        secret="cred",
+    )
+    value = datetime.datetime(
+        2024, 1, 1, tzinfo=datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+    )
+    assert client._partition_bound_literal(value) == expected
+
+
+@pytest.mark.parametrize(
+    "datatype, lower_bound, upper_bound",
+    [
+        (IntegerType(), 0, 1),
+        (
+            TimestampType(TimestampTimeZone.NTZ),
+            "2024-01-01",
+            "2024-01-01 00:00:00.000001",
+        ),
+    ],
+)
+def test_partitioner_unit_range_returns_unfiltered_query(
+    datatype, lower_bound, upper_bound
+):
+    from snowflake.snowpark._internal.data_source import DataSourcePartitioner
+
+    assert DataSourcePartitioner.generate_partitions(
+        "SELECT * FROM T",
+        StructType([StructField("C", datatype)]),
+        column="C",
+        lower_bound=lower_bound,
+        upper_bound=upper_bound,
+        num_partitions=5,
+        allow_timestamp_column=True,
+    ) == ["SELECT * FROM T"]

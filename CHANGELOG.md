@@ -14,7 +14,7 @@
   - `search`
   - `strtok_split_to_table`
 - `to_file` now accepts an optional second argument `relative_path` for the `(stage_name, relative_path)` form, and a `dict` literal for the metadata-object form.
-- Added Python custom data sources (private preview), following PySpark's Python Data Source API. Implement `snowflake.snowpark.datasource.DataSource` and `DataSourceReader`, register the data source with `Session.datasource.register()`, and read it with `session.read.format(...).load()`. `read()` runs on the client, and the data is loaded into a temporary table. Reads inside Snowflake are not supported yet, and custom data sources are not supported in local testing.
+- Added Python custom data sources (private preview), following PySpark's Python Data Source API. Implement `snowflake.snowpark.datasource.DataSource` and `DataSourceReader`, register the data source with `Session.datasource.register()`, and read it with `session.read.format(...).load()`. `read()` runs on the client by default, or inside Snowflake in a UDTF when the `snowpark.external_access_integration` option is set. Custom data sources are not supported in local testing.
 
 #### Improvements
 
@@ -38,6 +38,9 @@
 - Fixed SQL error tracing, enabled with `context.configure_development_features(enable_trace_sql_errors_to_dataframe=True)` (Experimental), altering whitespace or comment-like text in submitted SQL, leaving internal comments in SQL after tracing was disabled, attributing errors in single-line subqueries to the enclosing operation, and omitting the source location for missing objects whose names contain an apostrophe.
 - Fixed SQL error tracing, enabled with `context.configure_development_features(enable_trace_sql_errors_to_dataframe=True)` (Experimental), reporting no Python source location, or the enclosing call instead of the failing DataFrame operation, for errors in the input of `limit` after `sort`, `rename`, `stat.sample_by`, set operations such as `union_all`, view creation, `Table.update`, `Table.delete`, `Table.merge` and `DataFrameWriter.copy_into_location`.
 - Fixed a bug in `DataFrameReader.jdbc` where a `query` ending with `;` (optionally followed by `--` or `/* */` comments) or with a `--` comment failed with a syntax error.
+- Fixed a bug in `DataFrameReader.jdbc` where partitioning on a timestamp column, including an Oracle `DATE` column, was rejected. An unquoted partition `column` now matches the source column case-insensitively and raises an error if it matches none or several; pass a double-quoted name for an exact match.
+- Fixed a bug where `DataFrameReader.dbapi` could hang in thread mode when a partition failed while uploads were failing.
+- Fixed a bug where `DataFrameReader.dbapi` failed to create its temporary table when a column name was a reserved word.
 
 ### Snowpark Local Testing Updates
 
