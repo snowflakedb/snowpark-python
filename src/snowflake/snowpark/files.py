@@ -254,7 +254,12 @@ class SnowflakeFile(RawIOBase):
 
         In UDFs and Stored Procedures, the object works like a read-only Python IOBase object and as a wrapper for an IO stream of remote files.
 
-        All files are accessed in the context of the UDF owner (with the exception of caller's rights stored procedures which use the caller's context).
+        In a Python UDF, use ``SnowflakeFile.open(f, mode)`` to read a ``FILE``
+        argument ``f`` whether it is staged or inline. For an inline file, the
+        stream reads the content supplied with the ``FILE`` value and ignores
+        ``require_scoped_url``.
+
+        Staged files are accessed in the context of the UDF owner, except for caller's rights stored procedures, which use the caller's context.
         UDF callers should use scoped URLs to allow the UDF to access their files. By accepting only scoped URLs the UDF owner can ensure
         the UDF caller had access to the provided file. Removing the requirement that the URL is a scoped URL (require_scoped_url=False) allows the caller
         to provide URLs that may be only accessible by the UDF owner.
