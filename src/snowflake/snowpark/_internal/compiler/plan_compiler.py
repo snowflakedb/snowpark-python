@@ -28,9 +28,9 @@ from snowflake.snowpark._internal.compiler.utils import (
     create_query_generator,
     plot_plan_if_enabled,
 )
+from snowflake.snowpark._internal.lazy_import import MockServerConnection
 from snowflake.snowpark._internal.telemetry import TelemetryField
 from snowflake.snowpark._internal.utils import measure_time, random_name_for_temp_object
-from snowflake.snowpark.mock._connection import MockServerConnection
 
 _logger = logging.getLogger(__name__)
 

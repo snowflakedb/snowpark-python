@@ -1,10 +1,30 @@
 #
 # Copyright (c) 2012-2025 Snowflake Computing Inc. All rights reserved.
 #
+import importlib
 from json import JSONEncoder
+from typing import TYPE_CHECKING, Any
 
-from ._functions import patch
-from ._snowflake_data_type import ColumnEmulator, ColumnType, TableEmulator
+if TYPE_CHECKING:
+    from ._functions import patch
+    from ._snowflake_data_type import ColumnEmulator, ColumnType, TableEmulator
+
+# Importing any submodule runs this file first, so these pandas-backed exports are resolved on
+# first access instead of whenever a submodule such as mock._connection is imported.
+_LAZY_EXPORTS = {
+    "patch": "._functions",
+    "ColumnEmulator": "._snowflake_data_type",
+    "ColumnType": "._snowflake_data_type",
+    "TableEmulator": "._snowflake_data_type",
+}
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_EXPORTS:
+        value = getattr(importlib.import_module(_LAZY_EXPORTS[name], __name__), name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 class NumpyEncoder(JSONEncoder):

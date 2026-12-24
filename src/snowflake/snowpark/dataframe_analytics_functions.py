@@ -10,6 +10,7 @@ from snowflake.snowpark._internal.ast.utils import (
     build_expr_from_snowpark_column_or_col_name,
     with_src_position,
 )
+from snowflake.snowpark._internal.lazy_import import MockServerConnection
 from snowflake.snowpark._internal.utils import experimental, publicapi, warning
 from snowflake.snowpark.column import Column, _to_col_if_str
 from snowflake.snowpark.functions import (
@@ -740,8 +741,6 @@ class DataFrameAnalyticsFunctions:
                             ast.formatted_col_names.append(agg_column_name)
 
         # TODO: Support time_series_agg in MockServerConnection.
-        from snowflake.snowpark.mock._connection import MockServerConnection
-
         if (
             isinstance(self._dataframe._session._conn, MockServerConnection)
             and self._dataframe._session._conn._suppress_not_implemented_error
