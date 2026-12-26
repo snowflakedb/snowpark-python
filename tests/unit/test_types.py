@@ -54,6 +54,11 @@ from snowflake.snowpark._internal.type_utils import (
     find_top_level_colon,
     _MAX_ICEBERG_STRING_SIZE,
 )
+from snowflake.snowpark._internal.udf_utils import (
+    get_opt_arg_defaults,
+    process_registration_inputs,
+)
+from snowflake.snowpark._internal.utils import TempObjectType
 from snowflake.snowpark.types import (
     ArrayType,
     BinaryType,
@@ -704,6 +709,138 @@ def {func_name}(x, y {datatype_str} = {annotated_value}) -> None:
         assert retrieve_func_defaults_from_source("", func_name, _source=source) == [
             extracted_value
         ]
+
+
+@pytest.mark.parametrize("test_from_class", [True, False])
+@pytest.mark.parametrize(
+    "annotated_value,extracted_value",
+    [("-5", "-5"), ("-1.5", "-1.5"), ("+5", "5"), ("[-5]", "['-5']")],
+)
+def test_retrieve_func_defaults_from_source_signed_numeric(
+    annotated_value, extracted_value, test_from_class
+):
+    # Negative numbers are parsed as ast.UnaryOp rather than ast.Constant.
+    if test_from_class:
+        source = f"class Foo:\n    def foo(self, x, y={annotated_value}):\n        return y\n"
+        kwargs = {"class_name": "Foo"}
+    else:
+        source = f"def foo(x, y={annotated_value}):\n    return y\n"
+        kwargs = {}
+    assert retrieve_func_defaults_from_source("", "foo", _source=source, **kwargs) == [
+        extracted_value
+    ]
+
+
+@pytest.mark.parametrize("test_from_class", [True, False])
+@pytest.mark.parametrize(
+    "defs,expected",
+    [
+        # the last definition wins, as it does at runtime
+        (["x, y=1", "x, y=2"], ["2"]),
+        # a final definition without defaults must not inherit earlier defaults
+        (["x, y=1", "x, y"], []),
+        (["x, y=1", "x, y=2", "x, y"], []),
+        # earlier definitions need not be parseable; only the last one counts
+        (["x, y=foo() + 1", "x, y=2"], ["2"]),
+        (["x, y=foo() + 1", "x, y"], []),
+    ],
+)
+def test_retrieve_func_defaults_from_source_redefined_function(
+    defs, expected, test_from_class
+):
+    if test_from_class:
+        body = "".join(f"    def foo(self, {d}):\n        return y\n\n" for d in defs)
+        source = f"class Foo:\n{body}"
+        kwargs = {"class_name": "Foo"}
+    else:
+        source = "".join(f"def foo({d}):\n    return y\n\n" for d in defs)
+        kwargs = {}
+    assert (
+        retrieve_func_defaults_from_source("", "foo", _source=source, **kwargs)
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    "object_type",
+    [
+        TempObjectType.FUNCTION,
+        TempObjectType.PROCEDURE,
+        TempObjectType.TABLE_FUNCTION,
+    ],
+)
+@pytest.mark.parametrize(
+    "defs,expected",
+    [
+        (["x, y=-5"], [None, "-5"]),
+        (["x, y=1", "x, y=2"], [None, "2"]),
+        (["x, y=1", "x, y"], [None, None]),
+        (["x, y=foo() + 1", "x, y=-5"], [None, "-5"]),
+    ],
+)
+def test_get_opt_arg_defaults_from_file(object_type, defs, expected, tmpdir):
+    # register_from_file for UDF / sproc / UDTF handlers goes through
+    # get_opt_arg_defaults with a (file, name) tuple.
+    if object_type == TempObjectType.TABLE_FUNCTION:
+        body = "".join(
+            f"    def process(self, {d}):\n        yield (y,)\n" for d in defs
+        )
+        source = f"class Handler:\n{body}"
+    else:
+        source = "".join(f"def Handler({d}):\n    return y\n\n" for d in defs)
+    file = tmpdir.join("handler.py")
+    file.write(source)
+
+    assert (
+        get_opt_arg_defaults(
+            (str(file), "Handler"), object_type, [IntegerType(), IntegerType()]
+        )
+        == expected
+    )
+
+
+@pytest.mark.parametrize("with_session", [False, True])
+def test_register_redefined_handler_infers_only_final_signature(tmp_path, with_session):
+    session_arg = "session: Session, " if with_session else ""
+    source = f"""
+def handler({session_arg}a: int, b: int = 1, removed: str = "old") -> str:
+    return removed
+
+def handler({session_arg}a: int, b: int = -5) -> int:
+    return a + b
+"""
+    path = tmp_path / "handler.py"
+    path.write_text(source)
+    _, _, _, return_type, input_types, defaults = process_registration_inputs(
+        None,
+        TempObjectType.PROCEDURE if with_session else TempObjectType.FUNCTION,
+        (str(path), "handler"),
+        None,
+        None,
+        "handler",
+    )
+    assert return_type == LongType()
+    assert input_types == [LongType(), LongType()]
+    assert defaults == [None, "-5"]
+
+
+@pytest.mark.parametrize("second_default", [1, 2])
+def test_retrieve_func_defaults_from_conditional_definitions(second_default):
+    source = f"""
+if condition:
+    def handler(a: int = 1):
+        return a
+else:
+    def handler(a: int = {second_default}):
+        return -a
+"""
+    if second_default == 1:
+        assert retrieve_func_defaults_from_source("", "handler", _source=source) == [
+            "1"
+        ]
+    else:
+        with pytest.raises(TypeError, match="multiple conditional definitions"):
+            retrieve_func_defaults_from_source("", "handler", _source=source)
 
 
 @pytest.mark.parametrize(
