@@ -430,6 +430,25 @@ def test_strict_udtf(session):
     )
 
 
+def test_udtf_output_columns_named_like_keywords(session):
+    @udtf(
+        output_schema=StructType(
+            [
+                StructField("order", IntegerType()),
+                StructField("select", StringType()),
+                StructField('"Name"', StringType()),
+            ]
+        )
+    )
+    class UDTFKeywords:
+        def process(self, num: int) -> Iterable[Tuple[int, str, str]]:
+            return [(num, "a", "b")]
+
+    df = session.table_function(UDTFKeywords(lit(1)))
+    assert [unquote_if_quoted(c) for c in df.columns] == ["ORDER", "SELECT", "Name"]
+    Utils.check_answer(df.select("order", "select"), [Row(1, "a")])
+
+
 def test_udtf_negative(session):
     with pytest.raises(TypeError, match="Invalid function: not a function or callable"):
         udtf(

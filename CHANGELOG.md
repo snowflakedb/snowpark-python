@@ -41,6 +41,7 @@
 - Fixed a bug in `DataFrameReader.jdbc` where partitioning on a timestamp column, including an Oracle `DATE` column, was rejected. An unquoted partition `column` now matches the source column case-insensitively and raises an error if it matches none or several; pass a double-quoted name for an exact match.
 - Fixed a bug where `DataFrameReader.dbapi` could hang in thread mode when a partition failed while uploads were failing.
 - Fixed a bug where `DataFrameReader.dbapi` failed to create its temporary table when a column name was a reserved word.
+- Fixed registering a UDTF or a table-returning stored procedure whose `StructType` output schema has a column named like a reserved keyword, such as `order`. The output column names are now quoted.
 
 ### Snowpark Local Testing Updates
 
