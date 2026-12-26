@@ -17,10 +17,90 @@ import sys
 from types import SimpleNamespace
 from typing import Dict, List, Optional, Tuple
 
+import pytest
+
+from snowflake.snowpark import context
+from snowflake.snowpark._internal.debug_utils import (
+    SNOWPARK_PYTHON_DATAFRAME_TRANSFORM_TRACE_LENGTH,
+)
+from snowflake.snowpark._internal.utils import (
+    AstFlagSource,
+    is_ast_enabled,
+    set_ast_state,
+)
+
 HAS_COLUMNS = sys.version_info >= (3, 11)
 
 # The column the dataframes of the tests fail on.
 BAD = "DOES_NOT_EXIST"
+
+
+# ------------------------------------------------------------------ compiler settings and fixture
+DF_TRACE_SETTINGS = [
+    pytest.param(
+        dict(simplifier=True, cte=False, multiline=True),
+        id="simplifier-nocte-multiline",
+    ),
+    pytest.param(
+        dict(simplifier=True, cte=True, multiline=True), id="simplifier-cte-multiline"
+    ),
+    pytest.param(
+        dict(simplifier=False, cte=False, multiline=True),
+        id="nosimplifier-nocte-multiline",
+    ),
+    pytest.param(
+        dict(simplifier=False, cte=True, multiline=True),
+        id="nosimplifier-cte-multiline",
+    ),
+    pytest.param(
+        dict(simplifier=True, cte=False, multiline=False),
+        id="simplifier-nocte-singleline",
+    ),
+]
+
+
+@pytest.fixture(params=DF_TRACE_SETTINGS)
+def trace_settings(request, session, monkeypatch):
+    """Runs the test with the tracing features enabled under each setting of the plan
+    compiler. The AST collection is turned off: the features must not depend on it."""
+    settings = SimpleNamespace(**request.param)
+    old = (
+        session.sql_simplifier_enabled,
+        session.cte_optimization_enabled,
+        session._generate_multiline_queries,
+        is_ast_enabled(),
+    )
+    for flag in (
+        "_debug_eager_schema_validation",
+        "_enable_dataframe_trace_on_error",
+        "_enable_trace_sql_errors_to_dataframe",
+    ):
+        monkeypatch.setattr(context, flag, False)
+    monkeypatch.setenv(SNOWPARK_PYTHON_DATAFRAME_TRANSFORM_TRACE_LENGTH, "1000")
+    try:
+        session.sql_simplifier_enabled = settings.simplifier
+        session.cte_optimization_enabled = settings.cte
+        (
+            session._enable_multiline_queries
+            if settings.multiline
+            else session._disable_multiline_queries
+        )()
+        set_ast_state(AstFlagSource.TEST, False)
+        context.configure_development_features(
+            enable_dataframe_trace_on_error=True,
+            enable_trace_sql_errors_to_dataframe=True,
+        )
+        yield settings
+        assert not is_ast_enabled(), "the debug features must not turn the AST on"
+    finally:
+        session.sql_simplifier_enabled = old[0]
+        session.cte_optimization_enabled = old[1]
+        (
+            session._enable_multiline_queries
+            if old[2]
+            else session._disable_multiline_queries
+        )()
+        set_ast_state(AstFlagSource.TEST, old[3])
 
 
 # ------------------------------------------------------------------ dataframes of the tests

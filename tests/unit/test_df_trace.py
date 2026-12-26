@@ -5,9 +5,11 @@
 import ast
 import copy
 import inspect
+import os
 import threading
+from types import SimpleNamespace
 from pathlib import Path
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from unittest import mock
 
 import pytest
@@ -32,6 +34,8 @@ from snowflake.snowpark._internal.df_trace import (
     collect_input_nodes,
     traces_inputs,
 )
+
+from tests.integ.df_trace_utils import DF_TRACE_SETTINGS, trace_settings
 
 SRC_DIR = Path(snowflake.snowpark.__file__).parent
 
@@ -660,6 +664,103 @@ def test_tracing_session_restores_global_flags_on_exception(
     assert context._enable_dataframe_trace_on_error == trace
     assert context._enable_trace_sql_errors_to_dataframe == sql_trace
     assert is_ast_enabled() == flatten_ast_state
+
+
+def test_trace_settings_cover_optimizer_matrix_and_separate_sql_layout():
+    settings = [param.values[0] for param in DF_TRACE_SETTINGS]
+    optimizer_settings = [
+        (setting["simplifier"], setting["cte"])
+        for setting in settings
+        if setting["multiline"]
+    ]
+    assert sorted(optimizer_settings) == [
+        (False, False),
+        (False, True),
+        (True, False),
+        (True, True),
+    ]
+    assert [setting for setting in settings if not setting["multiline"]] == [
+        dict(simplifier=True, cte=False, multiline=False)
+    ]
+    assert len({param.id for param in DF_TRACE_SETTINGS}) == len(DF_TRACE_SETTINGS)
+
+
+@pytest.mark.parametrize("settings", DF_TRACE_SETTINGS)
+@pytest.mark.parametrize("incoming", [False, True])
+@pytest.mark.parametrize("body_raises", [False, True])
+@pytest.mark.parametrize("body_enables_ast", [False, True])
+def test_trace_settings_restore_incoming_state(
+    session,
+    monkeypatch,
+    settings,
+    incoming,
+    body_raises,
+    body_enables_ast,
+    flatten_ast_state,
+):
+    from snowflake.snowpark._internal.debug_utils import (
+        SNOWPARK_PYTHON_DATAFRAME_TRANSFORM_TRACE_LENGTH,
+    )
+
+    session.sql_simplifier_enabled = incoming
+    session.cte_optimization_enabled = incoming
+    (
+        session._enable_multiline_queries
+        if incoming
+        else session._disable_multiline_queries
+    )()
+    flags = (
+        "_debug_eager_schema_validation",
+        "_enable_dataframe_trace_on_error",
+        "_enable_trace_sql_errors_to_dataframe",
+    )
+    for flag in flags:
+        monkeypatch.setattr(context, flag, incoming)
+    monkeypatch.setenv(SNOWPARK_PYTHON_DATAFRAME_TRANSFORM_TRACE_LENGTH, "17")
+    with monkeypatch.context() as fixture_patch:
+        fixture = trace_settings.__wrapped__(
+            SimpleNamespace(param=settings), session, fixture_patch
+        )
+        try:
+            assert vars(next(fixture)) == settings
+            assert session.sql_simplifier_enabled == settings["simplifier"]
+            assert session.cte_optimization_enabled == settings["cte"]
+            assert session._generate_multiline_queries == settings["multiline"]
+            assert not is_ast_enabled()
+            assert [getattr(context, flag) for flag in flags] == [False, True, True]
+            assert (
+                os.environ[SNOWPARK_PYTHON_DATAFRAME_TRANSFORM_TRACE_LENGTH] == "1000"
+            )
+            with (
+                pytest.raises(RuntimeError, match="injected test body failure")
+                if body_raises
+                else nullcontext()
+            ):
+                try:
+                    if body_enables_ast:
+                        set_ast_state(AstFlagSource.TEST, True)
+                    if body_raises:
+                        raise RuntimeError("injected test body failure")
+                finally:
+                    # Pytest resumes yield fixtures with next(), even after a body failure.
+                    expected = (
+                        pytest.raises(
+                            AssertionError,
+                            match="the debug features must not turn the AST on",
+                        )
+                        if body_enables_ast
+                        else pytest.raises(StopIteration)
+                    )
+                    with expected:
+                        next(fixture)
+        finally:
+            fixture.close()
+    assert session.sql_simplifier_enabled == incoming
+    assert session.cte_optimization_enabled == incoming
+    assert session._generate_multiline_queries == incoming
+    assert is_ast_enabled() == flatten_ast_state
+    assert [getattr(context, flag) for flag in flags] == [incoming] * len(flags)
+    assert os.environ[SNOWPARK_PYTHON_DATAFRAME_TRANSFORM_TRACE_LENGTH] == "17"
 
 
 @pytest.mark.parametrize("simplifier", [False, True])

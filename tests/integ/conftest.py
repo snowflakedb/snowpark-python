@@ -4,7 +4,6 @@
 #
 import os
 from logging import getLogger
-from types import SimpleNamespace
 from typing import Dict
 
 import pytest
@@ -12,14 +11,9 @@ import pytest
 import snowflake.connector
 from snowflake.snowpark import Session
 from snowflake.snowpark.context import _DEFAULT_ARTIFACT_REPOSITORY
-import snowflake.snowpark.context as context
-from snowflake.snowpark._internal.debug_utils import (
-    SNOWPARK_PYTHON_DATAFRAME_TRANSFORM_TRACE_LENGTH,
-)
 from snowflake.snowpark._internal.utils import (
     AstFlagSource,
     TempObjectType,
-    is_ast_enabled,
     set_ast_state,
 )
 from snowflake.snowpark.exceptions import SnowparkSQLException
@@ -28,6 +22,7 @@ from tests.ast.ast_test_utils import (
     close_full_ast_validation_mode,
     setup_full_ast_validation_mode,
 )
+from tests.integ.df_trace_utils import trace_settings  # noqa: F401
 from tests.integ.session_parameters import set_up_test_session_parameters
 from tests.connection_params import CONNECTION_PARAMETERS
 from tests.utils import (
@@ -524,70 +519,6 @@ def clear_session_ast_batch_on_validate_ast(session, validate_ast):
     yield
     if validate_ast:
         session._ast_batch.flush()
-
-
-# ------------------------------------------------------------------ DataFrame trace tests
-DF_TRACE_SETTINGS = [
-    pytest.param(
-        dict(simplifier=True, cte=False, multiline=True),
-        id="simplifier-nocte-multiline",
-    ),
-    pytest.param(
-        dict(simplifier=True, cte=True, multiline=True), id="simplifier-cte-multiline"
-    ),
-    pytest.param(
-        dict(simplifier=False, cte=False, multiline=True),
-        id="nosimplifier-nocte-multiline",
-    ),
-    pytest.param(
-        dict(simplifier=True, cte=False, multiline=False),
-        id="simplifier-nocte-singleline",
-    ),
-]
-
-
-@pytest.fixture(params=DF_TRACE_SETTINGS)
-def trace_settings(request, session, monkeypatch):
-    """Runs the test with the tracing features enabled under each setting of the plan
-    compiler. The AST collection is turned off: the features must not depend on it."""
-    settings = SimpleNamespace(**request.param)
-    old = (
-        session.sql_simplifier_enabled,
-        session.cte_optimization_enabled,
-        session._generate_multiline_queries,
-        is_ast_enabled(),
-    )
-    for flag in (
-        "_debug_eager_schema_validation",
-        "_enable_dataframe_trace_on_error",
-        "_enable_trace_sql_errors_to_dataframe",
-    ):
-        monkeypatch.setattr(context, flag, False)
-    monkeypatch.setenv(SNOWPARK_PYTHON_DATAFRAME_TRANSFORM_TRACE_LENGTH, "1000")
-    try:
-        session.sql_simplifier_enabled = settings.simplifier
-        session.cte_optimization_enabled = settings.cte
-        (
-            session._enable_multiline_queries
-            if settings.multiline
-            else session._disable_multiline_queries
-        )()
-        set_ast_state(AstFlagSource.TEST, False)
-        context.configure_development_features(
-            enable_dataframe_trace_on_error=True,
-            enable_trace_sql_errors_to_dataframe=True,
-        )
-        yield settings
-        assert not is_ast_enabled(), "the debug features must not turn the AST on"
-    finally:
-        session.sql_simplifier_enabled = old[0]
-        session.cte_optimization_enabled = old[1]
-        (
-            session._enable_multiline_queries
-            if old[2]
-            else session._disable_multiline_queries
-        )()
-        set_ast_state(AstFlagSource.TEST, old[3])
 
 
 @pytest.fixture(scope="module")
