@@ -55,6 +55,12 @@
 - Fixed a bug where `DecimalType` values lost precision because they were converted through `float`.
 - Fixed a bug where negating a NULL boolean value with `~` returned `True` instead of NULL.
 
+### Snowpark Local Testing Updates
+
+#### Bug Fixes
+
+- Fixed a bug where `min`, `max`, and `median` rounded numeric results to five decimal places.
+
 ## 1.60.0 (2026-12-09)
 
 ### Snowpark Python API Updates
