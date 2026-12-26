@@ -42,10 +42,10 @@ from snowflake.snowpark._internal.data_source.custom.conversion import (
     FieldMatcher,
     arrow_table_to_parquet_bytesio,
     arrow_to_staged_table,
+    cast_staged_columns,
     cast_udtf_output_columns,
     is_arrow_data,
     iterate_read_result,
-    parse_semi_structured_columns,
     rows_to_arrow_table,
     staging_schema,
     to_row_tuple,
@@ -58,6 +58,19 @@ from snowflake.snowpark._internal.data_source.custom.options import (
     EngineOptions,
     ignored_server_side_options,
     split_options,
+)
+from snowflake.snowpark._internal.data_source.custom.pyspark_compat import (
+    PYSPARK_PACKAGE,
+    defines_reader_in_pyspark,
+    defines_streaming_reader,
+    is_pyspark_class,
+    is_pyspark_input_partition,
+    is_pyspark_struct_type,
+    pyspark_struct_type_to_snowpark,
+    spark_ddl_to_snowflake_ddl,
+    to_pyspark_struct_type,
+    uses_pyspark,
+    with_spark_timestamp_semantics,
 )
 from snowflake.snowpark._internal.data_source.drivers.base_driver import BaseDriver
 from snowflake.snowpark._internal.data_source.utils import (
@@ -72,7 +85,12 @@ from snowflake.snowpark._internal.utils import (
 )
 from snowflake.snowpark.datasource import DataSourceLike, InputPartition
 from snowflake.snowpark.exceptions import SnowparkDataframeReaderException
-from snowflake.snowpark.types import LongType, StructField, StructType
+from snowflake.snowpark.types import (
+    LongType,
+    StructField,
+    StructType,
+    TimestampTimeZone,
+)
 
 if TYPE_CHECKING:
     import pyarrow
@@ -285,6 +303,15 @@ def _local_modules_of(
             add(value)
         elif isinstance(value, (types.FunctionType, type)):
             add(sys.modules.get(value.__module__))
+        elif isinstance(value, (functools.partial, functools.partialmethod)):
+            visit(value.func, depth + 1)
+            visit(value.args, depth + 1)
+            visit(value.keywords, depth + 1)
+        elif isinstance(value, types.MethodType):
+            visit(value.__func__, depth + 1)
+            visit(value.__self__, depth + 1)
+        elif isinstance(value, (staticmethod, classmethod)):
+            visit(value.__func__, depth + 1)
         elif isinstance(value, (list, tuple, set, frozenset)):
             # an instance of a subclass, like a NamedTuple, is defined in another module
             add(sys.modules.get(type(value).__module__))
@@ -516,18 +543,59 @@ def read_custom_data_source(
             "the client. Set 'snowpark.external_access_integration' to read inside Snowflake.",
             ignored_options,
         )
+    is_pyspark_source = is_pyspark_class(data_source_cls)
     data_source = data_source_cls(user_options)
 
     schema = user_schema if user_schema is not None else data_source.schema()
-    if isinstance(schema, str):
-        schema = DataSourcePartitioner.formatting_custom_schema(schema)
+    # the schema passed to reader(), a pyspark.sql.types.StructType for PySpark data sources
+    reader_schema = None
+    if is_pyspark_struct_type(schema):
+        if is_pyspark_source:
+            reader_schema = schema
+        schema = pyspark_struct_type_to_snowpark(schema)
+    elif isinstance(schema, str):
+        if is_pyspark_source:
+            ddl = schema
+            try:
+                schema = DataSourcePartitioner.formatting_custom_schema(
+                    spark_ddl_to_snowflake_ddl(ddl)
+                )
+            except ValueError as exc:
+                raise ValueError(
+                    f"The DDL schema {ddl!r} of {data_source_cls.__name__} is not valid: {exc}"
+                ) from exc
+        else:
+            schema = DataSourcePartitioner.formatting_custom_schema(schema)
+        if is_pyspark_source:
+            # only the DDL strings of PySpark data sources follow Spark: a Snowpark StructType is
+            # used as given, and the types of a PySpark StructType are converted by their names
+            schema = with_spark_timestamp_semantics(schema)
     elif not isinstance(schema, StructType):
         raise TypeError(
             f"{data_source_cls.__name__}.schema() must return a StructType or a DDL string, got {schema!r}."
         )
+    if is_pyspark_source:
+        # a TIMESTAMP of a Snowpark schema follows the TIMESTAMP_TYPE_MAPPING of the session, which
+        # the reader's schema can't know without a query, so it is TIMESTAMP_NTZ, the default of
+        # the parameter, for the column and the reader's schema
+        schema = with_spark_timestamp_semantics(schema, TimestampTimeZone.NTZ)
     validate_schema(schema)
+    if reader_schema is None:
+        reader_schema = to_pyspark_struct_type(schema) if is_pyspark_source else schema
 
-    reader = data_source.reader(schema)
+    try:
+        reader = data_source.reader(reader_schema)
+    except NotImplementedError as exc:
+        # only the base class of PySpark raises it, user code may raise it for other reasons
+        if not (is_pyspark_source and defines_reader_in_pyspark(data_source_cls)):
+            raise
+        message = (
+            f"{data_source_cls.__name__}.reader() is not implemented. Snowpark only supports "
+            "batch reads of PySpark data sources"
+        )
+        if defines_streaming_reader(data_source_cls):
+            message += ", and this data source only has streaming readers"
+        raise NotImplementedError(message + ".") from exc
     if not callable(getattr(reader, "read", None)):
         raise TypeError(
             f"{data_source_cls.__name__}.reader() must return a DataSourceReader, got {reader!r}."
@@ -550,6 +618,7 @@ def read_custom_data_source(
             schema,
             engine_options,
             statement_params,
+            requires_pyspark=is_pyspark_source,
             _emit_ast=_emit_ast,
         )
     else:
@@ -594,7 +663,10 @@ def _get_partitions(reader: Any) -> List[Any]:
     except NotImplementedError:
         return [None]
     for partition in result:
-        if not isinstance(partition, InputPartition):
+        if not (
+            isinstance(partition, InputPartition)
+            or is_pyspark_input_partition(partition)
+        ):
             raise TypeError(
                 "DataSourceReader.partitions() must return a list of InputPartition objects, "
                 f"got an element {partition!r}."
@@ -653,7 +725,7 @@ def _local_ingestion(
         _emit_ast=_emit_ast,
     )
     df = session.table(snowflake_table_name, _emit_ast=_emit_ast)
-    return parse_semi_structured_columns(df, schema, _emit_ast)
+    return cast_staged_columns(df, schema, _emit_ast)
 
 
 def _build_udtf_handler(
@@ -710,12 +782,14 @@ def _build_udtf_handler(
     return CustomDataSourceIngestion
 
 
-def _resolve_udtf_packages(packages: Optional[List[str]]) -> List[str]:
+def _resolve_udtf_packages(
+    packages: Optional[List[str]], requires_pyspark: bool = False
+) -> List[str]:
     packages = list(packages or [])
     names = {
         re.split(r"[\s<>=!~\[;]", p.strip(), maxsplit=1)[0].lower() for p in packages
     }
-    required = [_SNOWPARK_PACKAGE]
+    required = [_SNOWPARK_PACKAGE] + ([PYSPARK_PACKAGE] if requires_pyspark else [])
     packages.extend(p for p in required if p not in names)
     return packages
 
@@ -754,8 +828,11 @@ def _udtf_ingestion(
     schema: StructType,
     engine_options: EngineOptions,
     statement_params: Dict[str, str],
+    requires_pyspark: bool = False,
     _emit_ast: bool = False,
 ) -> "snowflake.snowpark.DataFrame":
+    # readers and partitions of PySpark data sources are unpickled with PySpark in the UDTF
+    requires_pyspark = requires_pyspark or uses_pyspark([reader] + list(partitions))
     local_modules = _local_modules_of(
         [reader] + list(partitions), engine_options.imports
     )
@@ -810,10 +887,11 @@ def _udtf_ingestion(
             input_types=[LongType()],
             name=udtf_name,
             is_permanent=False,
-            packages=_resolve_udtf_packages(engine_options.packages),
+            packages=_resolve_udtf_packages(engine_options.packages, requires_pyspark),
             # the local version of Snowpark, which is added here, may not be available in Snowflake
             # yet. Don't warn about it, unless the user lists packages that are checked too.
-            _suppress_local_package_warnings=not engine_options.packages,
+            _suppress_local_package_warnings=not engine_options.packages
+            and not requires_pyspark,
             imports=engine_options.imports,
             artifact_repository=engine_options.artifact_repository,
             external_access_integrations=[engine_options.external_access_integration],
