@@ -369,6 +369,8 @@ def _missing_object_context(plan, name="T"):
         ("T", "DB.S.T"),
         ("DB.S.T", "T"),
         ("DB..T", "DB..T"),
+        ('"A\'B"', '"A\'B"'),
+        ('"error line 1 at position 0"', '"error line 1 at position 0"'),
     ],
 )
 def test_missing_object_uses_matching_reference_without_mutation(name, target):
@@ -3196,6 +3198,145 @@ def test_sql_error_coordinates_reject_non_diagnostics(line_less_session, message
     assert exc.value.conn_error is original
     assert exc.value.message == original.msg
     line_less_session._conn._cursor._describe_internal.assert_not_called()
+
+
+@pytest.mark.parametrize("separator", ["\n", "\r\n"])
+@pytest.mark.parametrize("tracing", [False, True])
+@pytest.mark.parametrize(
+    "sql,detail,expected_line",
+    [
+        pytest.param(
+            "SELECT 1 + ,\n2 + ,\n3",
+            "syntax error line 1 at position 11 unexpected ','.\n"
+            "syntax error line 2 at position 4 unexpected ','.",
+            42,
+            id="recorded-two-syntax-entries",
+        ),
+        pytest.param(
+            'SELECT "unterminated',
+            "parse error line 1 at position 20 near '<EOF>'.\n"
+            "syntax error line 1 at position 20 unexpected '<EOF>'.",
+            42,
+            id="recorded-two-eof-entries",
+        ),
+        pytest.param(
+            "SELECT 1 + ,\n2 + ,\n3",
+            "syntax error line 1 at position 11 unexpected ','.\n"
+            "syntax error line 1 at position 11 unexpected ','.",
+            42,
+            id="synthetic-duplicate-entry",
+        ),
+        *[
+            pytest.param(
+                "SELECT 1 + ,\n2 + ,\n3",
+                f"syntax error line {line} at position {position} unexpected ','.\n"
+                "syntax error line 2 at position 4 unexpected ','.",
+                None,
+                id=f"synthetic-invalid-first-{line}-{position}",
+            )
+            for line, position in [(0, 0), (-1, 0), (1, -1), (99, 0), (1, 99)]
+        ],
+    ],
+)
+def test_diagnostic_entry_selection_preserves_exception(
+    line_less_session, separator, tracing, sql, detail, expected_line, monkeypatch
+):
+    # The two recorded cases were returned by the snowpark connection on
+    # 2026-12-16. CRLF and all other variants are synthetic, not server evidence.
+    # Later in-bounds coordinates alone do not establish their statement/body
+    # origin (SNOW-4672708 / SNOW-4672568); do not silently select a later error.
+    from snowflake.connector.errors import ProgrammingError
+    from snowflake.snowpark.exceptions import SnowparkSQLException
+
+    monkeypatch.setattr(context, "_enable_trace_sql_errors_to_dataframe", tracing)
+    plan = SnowflakePlan([Query(sql)], sql, session=line_less_session)
+    child = SnowflakePlan([Query("2 + ,")], "2 + ,", session=line_less_session)
+    plan.df_trace_nodes = [_trace_node(42)]
+    child.df_trace_nodes = [_trace_node(84)]
+    plan.queries[0].query_line_intervals = [
+        QueryLineInterval(0, 0, plan.uuid),
+        QueryLineInterval(1, 1, child.uuid),
+    ]
+    original = ProgrammingError(
+        msg=("SQL compilation error:\n" + detail).replace("\n", separator),
+        errno=1003,
+        sqlstate="42000",
+        sfqid="synthetic-query-id",
+    )
+    original.query = sql
+    before = original.__dict__.copy()
+    traces = plan.df_trace_nodes, child.df_trace_nodes
+
+    @SnowflakePlan.Decorator.wrap_exception
+    def fail(plan):
+        raise original
+
+    with mock.patch.object(
+        SnowflakePlan,
+        "children_plan_nodes",
+        new_callable=mock.PropertyMock,
+        return_value=[child],
+    ), pytest.raises(SnowparkSQLException) as exc:
+        fail(plan)
+    diagnostic = exc.value.debug_context or ""
+    assert ('File "f.py", line 42' in diagnostic) == (tracing and expected_line == 42)
+    assert 'File "f.py", line 84' not in diagnostic
+    assert exc.value.conn_error is original
+    assert exc.value.message == original.msg
+    assert exc.value.raw_message == original.raw_msg
+    assert exc.value.sfqid == original.sfqid
+    assert exc.value.sql_error_code == original.errno
+    assert exc.value.query == sql
+    assert original.__dict__ == before
+    assert plan.queries[0].sql == sql
+    assert plan.df_trace_nodes is traces[0]
+    assert child.df_trace_nodes is traces[1]
+    line_less_session._conn._cursor._describe_internal.assert_not_called()
+
+
+@pytest.mark.parametrize("separator", ["\n", "\r\n"])
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "Statement failed",
+        "Statement 2 failed",
+        "SQL UDF body failed",
+        "Example SQL:",
+        'SELECT "',
+        "SELECT '",
+        "SELECT $$",
+        "invalid identifier '\"A'B",
+    ],
+)
+def test_diagnostic_prefix_does_not_establish_coordinate_origin(separator, prefix):
+    # Synthetic ambiguous wrappers/code excerpts: searching for a header after
+    # arbitrary text would also accept diagnostic-looking quoted SQL. Supporting
+    # a real wrapper requires evidence of its grammar and coordinate ownership.
+    sql = "SELECT 1"
+    plan = _plan([_trace_node(42)], sql=sql)
+    message = prefix + separator + "SQL compilation error:" + separator
+    message += "error line 1 at position 0"
+    with mock.patch.object(debug_utils, "_resolve_error_line") as resolve:
+        assert get_python_source_from_sql_error(plan, message, sql) == ""
+    resolve.assert_not_called()
+
+
+@pytest.mark.parametrize("separator", ["\n", "\r\n"])
+@pytest.mark.parametrize(
+    "first",
+    [
+        "SQL compilation error: error line 99 at position 0",
+        "SQL compilation error: error line 0 at position -1",
+        "SQL compilation error: error line 1 at position",
+        "SQL compilation error: invalid identifier '\"A'B\"'",
+    ],
+)
+def test_diagnostic_blocks_do_not_borrow_later_coordinates(separator, first):
+    # Synthetic independent blocks carry no per-entry query/coordinate origin.
+    sql = "SELECT 1"
+    plan = _plan([_trace_node(42)], sql=sql)
+    message = first + separator + "SQL compilation error: error line 1 at position 0"
+    assert get_python_source_from_sql_error(plan, message, sql) == ""
 
 
 @pytest.mark.parametrize("child_nodes", [None, []])
