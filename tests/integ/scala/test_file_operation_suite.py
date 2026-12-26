@@ -11,6 +11,7 @@ import pytest
 
 from snowflake.snowpark._internal.utils import is_in_stored_procedure, TempObjectType
 from snowflake.snowpark.exceptions import (
+    SnowparkClientException,
     SnowparkSQLException,
     SnowparkUploadFileException,
 )
@@ -1054,3 +1055,69 @@ def test_list(session, path1, path2, path3):
 
     finally:
         session.sql(f"drop stage if exists {source_stage}").collect()
+
+
+@pytest.mark.skipif(IS_IN_STORED_PROC, reason="Not supported in stored procedure")
+def test_refresh_directory(session, path1, path2, local_testing_mode):
+    if local_testing_mode:
+        pytest.skip("Directory tables are not supported in local testing")
+    stage = Utils.random_stage_name()
+    try:
+        session.sql(f"create temp stage {stage} directory = (enable = true)").collect()
+        session.file.put(path1, f"@{stage}/a", auto_compress=False)
+        session.file.put(path2, f"@{stage}/b", auto_compress=False)
+        assert session.directory(stage).count() == 0
+
+        # Refresh only one subpath
+        result = session.file.refresh_directory(stage, subpath="a")
+        assert len(result) == 1
+        assert "/a/" in result[0]["file"]
+        assert session.directory(stage).count() == 1
+
+        # Refresh everything; a leading "@" is accepted
+        session.file.refresh_directory(f"@{stage}")
+        assert session.directory(stage).count() == 2
+
+        # Removed files disappear after a refresh
+        session.file.remove(f"@{stage}/a")
+        session.file.refresh_directory(stage)
+        paths = [r[0] for r in session.directory(stage).collect()]
+        assert len(paths) == 1 and paths[0].startswith("b/")
+
+        # Subpath with a quote is escaped rather than breaking the statement
+        assert session.file.refresh_directory(stage, subpath="it's") == []
+
+        # statement_params reach the query
+        tag = f"refresh_directory_{Utils.random_alphanumeric_str(8)}"
+        session.file.refresh_directory(stage, statement_params={"QUERY_TAG": tag})
+        Utils.assert_executed_with_query_tag(session, tag)
+    finally:
+        Utils.drop_stage(session, stage)
+
+
+def test_refresh_directory_invalid_stage_name(session, local_testing_mode):
+    if local_testing_mode:
+        pytest.skip("Directory tables are not supported in local testing")
+    with pytest.raises(SnowparkClientException):
+        session.file.refresh_directory("mystage; drop table t")
+
+
+@pytest.mark.skipif(IS_IN_STORED_PROC, reason="Not supported in stored procedure")
+def test_put_stream_statement_params(session, local_testing_mode):
+    if local_testing_mode:
+        pytest.skip("Query history is not supported in local testing")
+    import io
+
+    stage = Utils.random_stage_name()
+    tag = f"put_stream_{Utils.random_alphanumeric_str(8)}"
+    try:
+        Utils.create_stage(session, stage, is_temporary=True)
+        session.file.put_stream(
+            io.BytesIO(b"abc"),
+            f"@{stage}/f.txt",
+            auto_compress=False,
+            statement_params={"QUERY_TAG": tag},
+        )
+        Utils.assert_executed_with_query_tag(session, tag)
+    finally:
+        Utils.drop_stage(session, stage)
