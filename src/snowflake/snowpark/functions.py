@@ -13700,8 +13700,8 @@ def ai_extract(
 
         scores: Optional boolean. When ``True``, the returned JSON includes a ``scoring`` object
             alongside ``response``. Each extracted field gets a ``score`` between 0 and 1 indicating
-            the model's confidence in the extracted value. Requires the named-argument SQL syntax;
-            providing this parameter automatically switches to named-argument form.
+            the model's confidence in the extracted value. Emitted as a trailing named SQL argument
+            (``scores => ...``) while ``input`` and ``response_format`` remain positional.
             Default is ``None`` (no scores).
 
         config: Optional dict of configuration settings for file inputs. Supported keys:
@@ -13709,8 +13709,8 @@ def ai_extract(
             - ``scale_factor``: A numeric value from 1.0 through 4.0 that scales pages before
               processing, which can enhance OCR quality for dense layouts or small text.
 
-            Only valid when ``input`` is a FILE column. Requires the named-argument SQL syntax;
-            providing this parameter automatically switches to named-argument form.
+            Only valid when ``input`` is a FILE column. Emitted as a trailing named SQL argument
+            (``config => ...``) while ``input`` and ``response_format`` remain positional.
 
     Returns:
         A Column containing a JSON object with the extracted information. When ``scores=True``,
@@ -13719,12 +13719,14 @@ def ai_extract(
     Note:
         - You can either ask questions in natural language or describe information to be extracted
           (e.g., 'City, street, ZIP' instead of 'What is the address?')
-        - To extract a list, add 'List:' at the beginning of each question
+        - To extract a list, use the JSON Schema format with ``'type': 'array'``
         - Maximum of 100 features can be extracted
-        - Documents must be no more than 125 pages long
-        - Maximum output length is 512 tokens per question
+        - Documents up to 1,000 pages with cross-region inference (125 pages without)
+        - Output token limits depend on cross-region inference availability (512 tokens per entity
+          question and 4,096 per table question without cross-region inference; higher limits with
+          cross-region inference — see the Snowflake ``AI_EXTRACT`` SQL reference)
 
-        Supported file formats: PDF, PNG, PPTX, EML, DOC, DOCX, JPEG, JPG, HTM, HTML, TEXT, TXT, TIF, TIFF, BMP, GIF, WEBP, MD
+        Supported file formats: PDF, PNG, PPT, PPTX, EML, DOC, DOCX, JPEG, JPG, HTM, HTML, TEXT, TXT, TIF, TIFF, BMP, GIF, WEBP, MD
         Files must be less than 100 MB in size.
 
     Examples::
@@ -13733,7 +13735,7 @@ def ai_extract(
         >>> df = session.range(1).select(
         ...     ai_extract(
         ...         'John Smith lives in San Francisco and works for Snowflake',
-        ...         {'name': 'What is the first name of the employee?', 'city': 'What is the address of the employee?'}
+        ...         {'name': 'What is the first name of the employee?', 'city': 'What city does the employee live in?'}
         ...     ).alias("extracted")
         ... )
         >>> df.show()
