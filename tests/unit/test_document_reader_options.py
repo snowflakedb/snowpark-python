@@ -582,6 +582,29 @@ class TestHeicConversionSwitch:
         assert _build(read).heic_conversion is True
 
 
+class TestBatchedCallsSwitch:
+    def test_on_by_default(self):
+        assert _build({"SCHEMA": FLAT_SCHEMA}).batched_calls is True
+
+    @pytest.mark.parametrize("value", [False, "false", "FALSE", " False "])
+    def test_the_switch_off(self, value):
+        options = DocumentReaderOptions.from_reader_options(
+            {"SCHEMA": FLAT_SCHEMA}, batched_calls=value
+        )
+        assert options.batched_calls is False
+
+    @pytest.mark.parametrize("value", [True, "true", None, 1])
+    def test_anything_else_leaves_it_on(self, value):
+        options = DocumentReaderOptions.from_reader_options(
+            {"SCHEMA": FLAT_SCHEMA}, batched_calls=value
+        )
+        assert options.batched_calls is True
+
+    def test_a_batched_calls_reader_option_is_ignored(self):
+        read = {"SCHEMA": FLAT_SCHEMA, "BATCHED_CALLS": False}
+        assert _build(read).batched_calls is True
+
+
 # ---------------------------------------------------------------------------
 # ExtractionSpec.ai_complete_format -- AI_COMPLETE only accepts a JSON Schema.
 # A bare JSON-Schema dict (has a "properties" dict) is wrapped as given;
