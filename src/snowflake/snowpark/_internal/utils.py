@@ -198,6 +198,9 @@ COPY_INTO_TABLE_COPY_OPTIONS = {
     "FORCE",
     "LOAD_UNCERTAIN_FILES",
     "INCLUDE_METADATA",
+    "LOAD_MODE",
+    "INFER_NESTED_TYPES",
+    "CLUSTER_AT_INGEST_TIME",
 }
 
 COPY_INTO_LOCATION_COPY_OPTIONS = {
@@ -1539,6 +1542,28 @@ def _get_options(
         elif k not in NON_FORMAT_TYPE_OPTIONS:
             file_format_type_options[k] = v
     return file_format_type_options, copy_options
+
+
+def get_option_case_insensitive(
+    options: Optional[Dict[str, Any]], key: str, default: Any = None
+) -> Any:
+    """Returns the value of ``key`` in ``options``, ignoring the case of the option keys."""
+    for k, v in (options or {}).items():
+        if k.upper() == key.upper():
+            return v
+    return default
+
+
+def merge_options_case_insensitive(
+    base: Optional[Dict[str, Any]], overrides: Optional[Dict[str, Any]]
+) -> Dict[str, Any]:
+    """Merges two option dicts key by key, ignoring the case of the keys.
+    Values in ``overrides`` take precedence over those in ``base``.
+    """
+    overridden = {k.upper() for k in (overrides or {})}
+    merged = {k: v for k, v in (base or {}).items() if k.upper() not in overridden}
+    merged.update(overrides or {})
+    return merged
 
 
 def get_copy_into_table_options(

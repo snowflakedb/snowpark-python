@@ -172,6 +172,8 @@ from snowflake.snowpark._internal.utils import (
     experimental,
     generate_random_alphanumeric,
     get_copy_into_table_options,
+    get_option_case_insensitive,
+    merge_options_case_insensitive,
     is_in_stored_procedure,
     is_snowflake_quoted_id_case_insensitive,
     is_snowflake_unquoted_suffix_case_insensitive,
@@ -5204,7 +5206,9 @@ class DataFrame:
         reader_format_type_options, reader_copy_options = get_copy_into_table_options(
             self._reader._cur_options
         )
-        format_type_options = format_type_options or reader_format_type_options
+        format_type_options = merge_options_case_insensitive(
+            reader_format_type_options, format_type_options
+        )
         target_columns = target_columns or self._reader._cur_options.get(
             "TARGET_COLUMNS"
         )
@@ -5224,15 +5228,16 @@ class DataFrame:
             if transformations
             else None
         )
-        copy_options = copy_options or reader_copy_options
+        copy_options = merge_options_case_insensitive(reader_copy_options, copy_options)
 
-        if copy_options.get("INCLUDE_METADATA", None) is not None:
-            for metadata_col in copy_options["INCLUDE_METADATA"].values():
+        include_metadata = get_option_case_insensitive(copy_options, "INCLUDE_METADATA")
+        if include_metadata is not None:
+            for metadata_col in include_metadata.values():
                 if quote_name(metadata_col.upper()) not in METADATA_COLUMN_TYPES:
                     raise ValueError(
                         f"Metadata column {metadata_col} is not supported. Supported columns: {list(METADATA_COLUMN_TYPES.keys())}"
                     )
-            if "MATCH_BY_COLUMN_NAME" not in copy_options:
+            if not any(k.upper() == "MATCH_BY_COLUMN_NAME" for k in copy_options):
                 raise ValueError(
                     "INCLUDE_METADATA can only be used with the MATCH_BY_COLUMN_NAME copy option."
                 )
@@ -5240,10 +5245,17 @@ class DataFrame:
                 format_type_options = (
                     format_type_options.copy() if format_type_options else {}
                 )
-                if format_type_options.get("ERROR_ON_COLUMN_COUNT_MISMATCH", False):
+                if get_option_case_insensitive(
+                    format_type_options, "ERROR_ON_COLUMN_COUNT_MISMATCH", False
+                ):
                     raise ValueError(
                         "ERROR_ON_COLUMN_COUNT_MISMATCH must be False when INCLUDE_METADATA is used with CSV files."
                     )
+                format_type_options = {
+                    k: v
+                    for k, v in format_type_options.items()
+                    if k.upper() != "ERROR_ON_COLUMN_COUNT_MISMATCH"
+                }
                 format_type_options["ERROR_ON_COLUMN_COUNT_MISMATCH"] = False
 
         validation_mode = validation_mode or self._reader._cur_options.get(
