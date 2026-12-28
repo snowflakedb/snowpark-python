@@ -59,6 +59,7 @@ from snowflake.snowpark._internal.data_source.utils import (
     get_jdbc_dbms,
 )
 from snowflake.snowpark._internal.error_message import SnowparkClientExceptionMessages
+from snowflake.snowpark._internal.lazy_import import MockServerConnection
 from snowflake.snowpark._internal.telemetry import TelemetryField, set_api_call_source
 from snowflake.snowpark._internal.type_utils import (
     ColumnOrName,
@@ -100,7 +101,6 @@ from snowflake.snowpark.exceptions import (
     SnowparkDataframeReaderException,
 )
 from snowflake.snowpark.functions import sql_expr, col, concat, lit, to_file
-from snowflake.snowpark.mock._connection import MockServerConnection
 from snowflake.snowpark.table import Table
 from snowflake.snowpark.types import (
     ArrayType,
@@ -1809,7 +1809,7 @@ class DataFrameReader:
             self._user_schema,
             # Like for session.read.dbapi, the AST is a session.table call on the temporary table
             # that the data was ingested into, because the custom data source is not known to the
-            # server.
+            # server. UDTF ingestion emits a session.sql call on the UDTF instead.
             _emit_ast=_emit_ast,
         )
 
@@ -2557,9 +2557,13 @@ class DataFrameReader:
                 ``OFFSET`` (for example, ``OFFSET 0 ROWS``), or ``FOR XML``.
                 Source ordering does not guarantee the returned DataFrame's order.
             column: The column name used for partitioning the table. Partitions will be retrieved in parallel.
-                The column must be of a numeric type (e.g., int or float) or a date type.
+                The column must be numeric, date, or timestamp. Use a double-quoted
+                exact source name for case-sensitive or special-character identifiers;
+                the name is escaped using the source database's identifier syntax.
                 When specifying `column`, `lower_bound`, `upper_bound`, and `num_partitions` must also be provided.
             lower_bound: lower bound of partition, decide the stride of partition along with `upper_bound`.
+                Timestamp bounds retain microseconds. Include an explicit UTC offset for
+                TZ/LTZ columns; omit offsets for NTZ columns (including Oracle DATE).
                 This parameter does not filter out data. It must be provided when `column` is specified.
             upper_bound: upper bound of partition, decide the stride of partition along with `lower_bound`.
                 This parameter does not filter out data. It must be provided when `column` is specified.

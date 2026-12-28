@@ -4458,7 +4458,9 @@ def test_dropna(session, local_testing_mode):
     assert _SUBSET_CHECK_ERROR_MESSAGE in str(ex_info)
 
 
-@multithreaded_run()
+# Running 5 concurrent 1000-column dropna queries inside a stored proc can exhaust
+# GS on local test SUTs (SNOW-4690371), so use a single thread there.
+@multithreaded_run(num_threads=1 if IS_IN_STORED_PROC else 5)
 def test_dropna_large_num_of_columns(session):
     n = 1000
     data = [str(i) for i in range(n)]

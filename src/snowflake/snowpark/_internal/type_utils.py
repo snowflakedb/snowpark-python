@@ -87,9 +87,7 @@ from collections.abc import Iterable  # noqa: F401
 
 if installed_pandas:
     from snowflake.snowpark.types import (
-        PandasDataFrame,
         PandasDataFrameType,
-        PandasSeries,
         PandasSeriesType,
     )
 
@@ -424,20 +422,48 @@ PYTHON_TO_SNOW_TYPE_MAPPINGS = {
     datetime.time: TimeType,
     bytes: BinaryType,
 }
-if installed_pandas:
-    import numpy
 
-    PYTHON_TO_SNOW_TYPE_MAPPINGS.update(
-        {
-            type(pandas.NaT): TimestampType,
-            numpy.float64: DecimalType,
-        }
-    )
+
+_numpy_type_mappings_added = False
+_pandas_type_mappings_added = False
+
+
+def _add_lazy_type_mappings() -> bool:
+    """Adds the numpy and pandas entries to ``PYTHON_TO_SNOW_TYPE_MAPPINGS`` once those
+    modules are imported, so that importing this module does not import pandas.
+
+    A value whose type is one of these can only exist once the module has been imported, so
+    callers only need to call this after a lookup misses, and retry if it returns True.
+    """
+    global _numpy_type_mappings_added, _pandas_type_mappings_added
+    if not installed_pandas or (
+        _numpy_type_mappings_added and _pandas_type_mappings_added
+    ):
+        return False
+    added = False
+    if not _numpy_type_mappings_added and "numpy" in sys.modules:
+        PYTHON_TO_SNOW_TYPE_MAPPINGS[sys.modules["numpy"].float64] = DecimalType
+        _numpy_type_mappings_added = added = True
+    if not _pandas_type_mappings_added and "pandas" in sys.modules:
+        PYTHON_TO_SNOW_TYPE_MAPPINGS[type(sys.modules["pandas"].NaT)] = TimestampType
+        _pandas_type_mappings_added = added = True
+    return added
+
+
+class _PandasNaTMeta(type):
+    def __instancecheck__(cls, obj) -> bool:
+        pd = sys.modules.get("pandas")
+        return pd is not None and isinstance(obj, type(pd.NaT))
+
+
+class _PandasNaT(metaclass=_PandasNaTMeta):
+    """Stands in for ``type(pandas.NaT)`` in ``isinstance`` checks without importing pandas."""
 
 
 # TODO: these tuples of types can be used with isinstance, but not as a type-hints
 VALID_PYTHON_TYPES_FOR_LITERAL_VALUE = (
     *PYTHON_TO_SNOW_TYPE_MAPPINGS.keys(),
+    *((_PandasNaT,) if installed_pandas else ()),
     list,
     tuple,
     dict,
@@ -521,6 +547,8 @@ def infer_type(obj: Any) -> DataType:
         return NullType()
 
     datatype = PYTHON_TO_SNOW_TYPE_MAPPINGS.get(type(obj))
+    if datatype is None and _add_lazy_type_mappings():
+        datatype = PYTHON_TO_SNOW_TYPE_MAPPINGS.get(type(obj))
     if datatype is DecimalType:
         # the precision and scale of `obj` may be different from row to row.
         return DecimalType(38, 18)
@@ -838,7 +866,13 @@ def python_type_str_to_object(
     elif tp_str in ["DataFrame", "pd.DataFrame"] and installed_pandas:
         return pandas.DataFrame
     else:
-        return eval(tp_str)
+        # PandasSeries and PandasDataFrame are only defined on access, so they are not module globals.
+        lazy_names = {}
+        if installed_pandas:
+            for name in ("PandasSeries", "PandasDataFrame"):
+                if name in tp_str:
+                    lazy_names[name] = getattr(snowflake.snowpark.types, name)
+        return eval(tp_str, globals(), lazy_names)
 
 
 def python_type_to_snow_type(
@@ -857,7 +891,9 @@ def python_type_to_snow_type(
         return DecimalType(38, 18), False
     elif tp is datetime.timedelta:
         return DayTimeIntervalType(), False
-    elif tp in PYTHON_TO_SNOW_TYPE_MAPPINGS:
+    elif tp in PYTHON_TO_SNOW_TYPE_MAPPINGS or (
+        _add_lazy_type_mappings() and tp in PYTHON_TO_SNOW_TYPE_MAPPINGS
+    ):
         return PYTHON_TO_SNOW_TYPE_MAPPINGS[tp](), False
 
     tp_origin = get_origin(tp)
@@ -902,8 +938,9 @@ def python_type_to_snow_type(
             return StructType(), False
         return MapType(key_type, value_type), False
 
-    if installed_pandas:
-        pandas_series_tps = [PandasSeries, pandas.Series]
+    if installed_pandas and "pandas" in sys.modules:
+        # A pandas type hint implies pandas is already imported.
+        pandas_series_tps = [snowflake.snowpark.types.PandasSeries, pandas.Series]
         if tp in pandas_series_tps or (tp_origin and tp_origin in pandas_series_tps):
             return (
                 PandasSeriesType(
@@ -914,7 +951,10 @@ def python_type_to_snow_type(
                 False,
             )
 
-        pandas_dataframe_tps = [PandasDataFrame, pandas.DataFrame]
+        pandas_dataframe_tps = [
+            snowflake.snowpark.types.PandasDataFrame,
+            pandas.DataFrame,
+        ]
         if tp in pandas_dataframe_tps or (
             tp_origin and tp_origin in pandas_dataframe_tps
         ):

@@ -14,20 +14,16 @@ if IS_V5_DRIVER:
     from snowflake.connector._common.extras import (
         MissingOptionalDependency,
         pyarrow,
-        installed_pyarrow,
     )
 else:
     from snowflake.connector.options import pandas  # noqa: F401
     from snowflake.connector.options import ModuleLikeObject  # noqa: F401
     from snowflake.connector.options import installed_pandas  # noqa: F401
-    from snowflake.connector.options import (
+    from snowflake.connector.options import (  # noqa: F401
         MissingOptionalDependency,
         MissingPandas,
         pyarrow,
     )
-
-    # connector.options (v4) never exported installed_pyarrow as its own name.
-    installed_pyarrow: bool = not isinstance(pyarrow, MissingOptionalDependency)
 
 
 def _missing_pandas() -> MissingOptionalDependency:

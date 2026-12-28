@@ -218,7 +218,11 @@ def test_fetch_pandas_missing_dependency_error_names_missing_packages(
     cursor.connection.cursor.return_value.fetch_pandas_batches.side_effect = error
     with mock.patch(
         "importlib.util.find_spec",
-        side_effect=lambda name: None if name in missing_packages else find_spec(name),
+        side_effect=lambda name: (
+            (None if name in missing_packages else mock.sentinel.spec)
+            if name in ("pandas", "pyarrow")
+            else find_spec(name)
+        ),
     ):
         with pytest.raises(SnowparkFetchDataException, match=expected_message):
             mock_server_connection._to_data_or_iter(
