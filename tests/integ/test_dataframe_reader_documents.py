@@ -9,12 +9,19 @@ import uuid
 
 import pytest
 
+from snowflake.snowpark import Session
+from snowflake.snowpark._internal.document_extract_proc import (
+    batch_sql,
+    is_unknown_model_error,
+    read_answer,
+    split_details,
+)
 from snowflake.snowpark._internal.document_reader import (
+    _EXTRACTION_MODELS,
     cast_extracted_field,
     merge_extract_error,
 )
 from snowflake.snowpark._internal.document_reader_options import ExtractionSpec
-from snowflake.snowpark import Session
 from snowflake.snowpark.exceptions import SnowparkSQLException
 from snowflake.snowpark.functions import col, try_parse_json
 from snowflake.snowpark.types import (
@@ -865,3 +872,50 @@ def test_private_documents_alias_still_works(session, invoice_path):
         "CONTENT",
         "_document_error",
     ]
+
+
+def test_batch_sql_executes_multi_row_ai_complete_statement(session, doc_stage):
+    """Execute batch_sql directly against Snowflake (without going through the
+    procedure's single-query fallback) to verify UNION ALL bind typing,
+    PARSE_JSON(model_params), TRY_TO_FILE(file_path) NULL isolation for missing
+    files, and predicate => predicate."""
+    sql = batch_sql(show_details=True, rows=3)
+    prompt = (
+        'Respond with ONLY a JSON object {"subject": "<one or two words>"} '
+        "describing this document."
+    )
+    model_params = json.dumps({"max_tokens": 256})
+    row_binds = [
+        0,
+        prompt,
+        f"@{doc_stage}/doc.pdf",
+        model_params,
+        1,
+        prompt,
+        f"@{doc_stage}/does_not_exist.pdf",
+        model_params,
+        2,
+        prompt,
+        f"@{doc_stage}/invoice.pdf",
+        model_params,
+    ]
+    rows = None
+    for model in _EXTRACTION_MODELS:
+        try:
+            rows = session.sql(sql, params=[model, *row_binds]).collect()
+            break
+        except SnowparkSQLException as exc:
+            if not is_unknown_model_error(str(exc)):
+                raise
+    assert rows is not None, f"No extraction model available from {_EXTRACTION_MODELS}"
+    answers = {row[0]: row[1] for row in rows}
+    assert set(answers.keys()) == {0, 1, 2}
+    assert answers[1] is None
+    for idx in (0, 2):
+        answer_raw, usage = split_details(answers[idx])
+        parsed, error, _ = read_answer(answer_raw)
+        assert error is None
+        assert isinstance(parsed, dict) and parsed.get("subject")
+        assert isinstance(usage, dict)
+        assert usage.get("prompt_tokens", 0) > 0
+        assert usage.get("completion_tokens", 0) > 0

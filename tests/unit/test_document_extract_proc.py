@@ -6,14 +6,15 @@ import copy
 import hashlib
 import io
 import json
+import logging
 import os
 import sys
 import types
 
 import pytest
 
-from snowflake.snowpark._internal.analyzer.datatype_mapper import str_to_sql
 import snowflake.snowpark._internal.document_extract_proc as proc
+from snowflake.snowpark._internal.analyzer.datatype_mapper import str_to_sql
 from snowflake.snowpark._internal.document_extract_proc import (
     BOUNDED_FIRST_CALL_MIN_BYTES,
     BOUNDED_FIRST_CALL_MIN_PAGES,
@@ -33,12 +34,12 @@ from snowflake.snowpark._internal.document_extract_proc import (
     FileState,
     NoModelAvailable,
     Submitted,
-    ai_complete_sql,
     _brackets_close,
     _cover,
     _to_document_page,
     abort_message,
     add_usage,
+    ai_complete_sql,
     build_plan_predicate,
     build_predicate,
     call_cap,
@@ -3977,7 +3978,9 @@ class _BatchSession:
 
     def answer(self, model, predicate, staged):
         raw = self.behave(model, predicate, staged)
-        return raw if isinstance(raw, str) else json.dumps(raw)
+        if raw is None or isinstance(raw, str):
+            return raw
+        return json.dumps(raw)
 
     def sql(self, query, params):
         session = self
@@ -4052,6 +4055,9 @@ class TestBatchSql:
         assert sql.count(" UNION ALL ") == 2
         # The model's bind comes before the rows' in the statement text.
         assert sql.index("model => ?") < sql.index("SELECT ? AS idx")
+        assert "TRY_TO_FILE(file_path) AS f" in sql
+        assert "CASE WHEN f IS NULL THEN NULL ELSE AI_COMPLETE(" in sql
+        assert "file => f," in sql
         assert "show_details => TRUE" in sql and "return_error_details => TRUE" in sql
 
     def test_without_show_details_the_option_is_left_out(self):
@@ -4116,6 +4122,22 @@ class TestBatchedCalls:
             submitter.submit("m1", "x" * 5, f"@s/f{i}.pdf", 100)
         submitter.flush()
         assert [(len(b) - 1) // 4 for _, b in session.statements] == [2, 1]
+
+    def test_model_change_flushes_the_open_batch_and_starts_a_new_one(self):
+        session = _BatchSession(_echo)
+        submitter = proc.CallSubmitter(session, show_details=True, batched=True)
+        jobs = [
+            submitter.submit("m1", "p", "@s/f0.pdf", 100),
+            submitter.submit("m1", "p", "@s/f1.pdf", 100),
+            submitter.submit("m2", "p", "@s/f2.pdf", 100),
+        ]
+        submitter.flush()
+        assert [b[0] for _, b in session.statements] == ["m1", "m2"]
+        assert [(len(b) - 1) // 4 for _, b in session.statements] == [2, 1]
+        assert session.singles == []
+        assert [
+            json.loads(json.loads(j.job.result()[0][0])["value"])["a"] for j in jobs
+        ] == ["@s/f0.pdf", "@s/f1.pdf", "@s/f2.pdf"]
 
     def test_without_the_switch_every_call_is_its_own_query(self):
         session = _BatchSession(lambda *_: _GOOD)
@@ -4195,7 +4217,9 @@ class TestBatchedCallFailures:
         assert extraction.model == "m2" and session.singles == []
         assert all(f.calls == 1 and f.errors == [] and len(f.parts) == 1 for f in files)
 
-    def test_a_throttled_statement_is_sent_again_after_the_wait(self, monkeypatch):
+    def test_a_throttled_statement_halves_the_batch_size_after_the_wait(
+        self, monkeypatch
+    ):
         sleeps = []
         monkeypatch.setattr(proc, "_sleep", sleeps.append)
         state = {"thrown": False}
@@ -4204,24 +4228,222 @@ class TestBatchedCallFailures:
             if not state["thrown"]:
                 state["thrown"] = True
                 raise RuntimeError("429 too many requests")
-            return _GOOD
+            return _echo(model, predicate, staged)
 
         session = _BatchSession(behave)
-        files = _five_files()[:3]
+        files = _five_files()[:4]
         _run_calls(_batched_extraction(session), files)
-        assert len(session.statements) == 2 and session.singles == []
+        # First round sent all 4 in one statement; after throttling, the retry halves
+        # the batch to two 2-row statements instead of resending 4 unchanged.
+        assert [(len(b) - 1) // 4 for _, b in session.statements] == [4, 2, 2]
+        assert session.singles == []
         assert sleeps == [proc.THROTTLE_BACKOFF_SECONDS[0]]
         assert all(f.errors == [] and len(f.parts) == 1 for f in files)
+        assert [f.parts[0][1]["a"] for f in files] == [f.path for f in files]
 
-    def test_any_other_statement_failure_sends_the_calls_one_query_each(self):
-        error = RuntimeError("Remote file '@s/f1.pdf' was not found.")
+    def test_repeated_throttling_halves_again_and_keeps_finished_rows(
+        self, monkeypatch
+    ):
+        sleeps = []
+        monkeypatch.setattr(proc, "_sleep", sleeps.append)
+        statement_idx = {"n": 0}
+
+        class _SelectiveThrottleSession(_BatchSession):
+            def sql(self, query, params):
+                if query.startswith("SELECT idx"):
+                    idx = statement_idx["n"]
+                    statement_idx["n"] += 1
+                    # Statement 0 (4 rows) throttles; statement 1 (first 2 rows) succeeds;
+                    # statement 2 (last 2 rows) throttles; statements 3 & 4 (1 row each) succeed.
+                    self.batch_error = (
+                        RuntimeError("429 too many requests") if idx in (0, 2) else None
+                    )
+                return super().sql(query, params)
+
+        session = _SelectiveThrottleSession(_echo)
+        files = _five_files()[:4]
+        _run_calls(_batched_extraction(session), files)
+        assert [(len(b) - 1) // 4 for _, b in session.statements] == [4, 2, 2, 1, 1]
+        assert session.singles == []
+        assert sleeps == [
+            proc.THROTTLE_BACKOFF_SECONDS[0],
+            proc.THROTTLE_BACKOFF_SECONDS[1],
+        ]
+        # The last two 1-row retries only re-sent the two files from the throttled half.
+        assert [b[3] for _, b in session.statements[3:]] == ["@s/f2.pdf", "@s/f3.pdf"]
+        assert all(f.calls == 1 and f.errors == [] and len(f.parts) == 1 for f in files)
+        assert [f.parts[0][1]["a"] for f in files] == [f.path for f in files]
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            pytest.param(
+                RuntimeError(
+                    "000630 (57014): Statement reached its statement or warehouse timeout"
+                ),
+                id="statement_timeout",
+            ),
+            pytest.param(
+                RuntimeError("000604 (57014): SQL execution canceled"),
+                id="query_canceled",
+            ),
+            pytest.param(
+                ConnectionError("connection reset by peer"),
+                id="connection_error",
+            ),
+            pytest.param(
+                TimeoutError("read timed out"),
+                id="timeout_error",
+            ),
+            pytest.param(
+                RuntimeError("090001 (08003): Session no longer exists"),
+                id="session_expired",
+            ),
+            pytest.param(
+                RuntimeError(
+                    "000606 (57P03): No active warehouse selected in the current session."
+                ),
+                id="no_active_warehouse",
+            ),
+            pytest.param(
+                RuntimeError("Account credit limit reached"),
+                id="credit_limit",
+            ),
+            pytest.param(
+                RuntimeError(
+                    "SQL access control error: Insufficient privileges to operate on stage"
+                ),
+                id="insufficient_privileges",
+            ),
+        ],
+    )
+    def test_non_isolatable_statement_errors_do_not_fall_back_to_singles(self, error):
         session = _BatchSession(_echo, batch_error=error)
         files = _five_files()[:3]
         _run_calls(_batched_extraction(session), files)
+        assert len(session.statements) == 1 and session.singles == []
+        assert all(f.errors == [str(error)] and f.parts == [] for f in files)
+
+    def test_single_call_batch_does_not_fall_back_to_single_query(self):
+        error = RuntimeError("Remote file '@s/f0.pdf' was not found.")
+        session = _BatchSession(_echo, batch_error=error)
+        files = _five_files()[:1]
+        _run_calls(_batched_extraction(session), files)
+        assert len(session.statements) == 1 and session.singles == []
+        assert files[0].errors == [str(error)] and files[0].parts == []
+
+    def test_unresolved_file_rows_retry_only_those_rows_without_rerunning_good_rows(
+        self, caplog
+    ):
+        # Simulate TRY_TO_FILE returning NULL for two missing files in a 5-file batch:
+        # the batch succeeds for the 3 valid files, and only the 2 NULL rows are retried
+        # individually with TO_FILE so they surface their native Snowflake errors.
+        missing = {"@s/f1.pdf", "@s/f3.pdf"}
+
+        class _TryToFileSession(_BatchSession):
+            def sql(self, query, params):
+                if query.startswith("SELECT idx"):
+                    self.statements.append((query, params))
+                    rows = [
+                        params[1 + 4 * i : 5 + 4 * i]
+                        for i in range((len(params) - 1) // 4)
+                    ]
+
+                    class _Job:
+                        @staticmethod
+                        def result():
+                            return [
+                                [
+                                    idx,
+                                    None
+                                    if staged in missing
+                                    else json.dumps(
+                                        _echo(params[0], predicate, staged)
+                                    ),
+                                ]
+                                for idx, predicate, staged, _ in rows
+                            ]
+
+                    class _Query:
+                        @staticmethod
+                        def collect_nowait():
+                            return _Job()
+
+                    return _Query()
+                return super().sql(query, params)
+
+        def single_behave(model, predicate, staged):
+            if staged in missing:
+                raise RuntimeError(f"Remote file '{staged}' was not found.")
+            return _echo(model, predicate, staged)
+
+        session = _TryToFileSession(single_behave)
+        files = _five_files()
+        with caplog.at_level(logging.WARNING, logger=proc.__name__):
+            _run_calls(_batched_extraction(session), files)
+        assert len(session.statements) == 1
+        assert sorted(session.singles) == sorted(missing)
+        for f in files:
+            if f.path in missing:
+                assert f.parts == []
+                assert f.errors == [f"Remote file '{f.path}' was not found."]
+            else:
+                assert f.errors == [] and f.calls == 1
+                assert f.parts[0][1]["a"] == f.path
+        assert any(
+            "5 calls" in r.message
+            and "2 row(s)" in r.message
+            and "unresolved file" in r.message
+            for r in caplog.records
+        )
+
+    def test_single_call_batch_with_unresolved_file_retries_with_to_file(self):
+        class _SingleNullSession(_BatchSession):
+            def sql(self, query, params):
+                if query.startswith("SELECT idx"):
+                    self.statements.append((query, params))
+
+                    class _Job:
+                        @staticmethod
+                        def result():
+                            return [[0, None]]
+
+                    class _Query:
+                        @staticmethod
+                        def collect_nowait():
+                            return _Job()
+
+                    return _Query()
+                return super().sql(query, params)
+
+        def single_behave(model, predicate, staged):
+            raise RuntimeError(f"Remote file '{staged}' was not found.")
+
+        session = _SingleNullSession(single_behave)
+        files = _five_files()[:1]
+        _run_calls(_batched_extraction(session), files)
+        assert len(session.statements) == 1
+        assert session.singles == ["@s/f0.pdf"]
+        assert files[0].errors == ["Remote file '@s/f0.pdf' was not found."]
+        assert files[0].parts == []
+
+    def test_any_other_statement_failure_sends_the_calls_one_query_each(self, caplog):
+        error = RuntimeError("Remote file '@s/f1.pdf' was not found.")
+        session = _BatchSession(_echo, batch_error=error)
+        files = _five_files()[:3]
+        with caplog.at_level(logging.WARNING, logger=proc.__name__):
+            _run_calls(_batched_extraction(session), files)
         assert len(session.statements) == 1
         assert sorted(session.singles) == [f.path for f in files]
         assert [f.parts[0][1]["a"] for f in files] == [f.path for f in files]
         assert all(f.errors == [] and f.calls == 1 for f in files)
+        assert any(
+            "3 calls" in r.message
+            and "m1" in r.message
+            and "falling back to single queries" in r.message
+            and "not found" in r.message
+            for r in caplog.records
+        )
 
     def test_a_call_that_still_fails_alone_is_only_its_own_files_error(self):
         def behave(model, predicate, staged):
