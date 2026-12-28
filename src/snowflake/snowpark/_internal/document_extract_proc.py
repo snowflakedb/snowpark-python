@@ -45,7 +45,7 @@ import re
 import time
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from snowflake.snowpark import DataFrame, Session
 
@@ -1084,29 +1084,36 @@ def qualify_listed_name(
 # claude-sonnet-5-5 rejects response_format, so the schema travels in the predicate and
 # the answer comes back as text. show_details adds the call's token usage beside it
 # (see split_details); with the session's token switch off the call goes without it.
+def _ai_complete_expr(
+    show_details: bool, predicate: str, file_path: str, model_params: str
+) -> str:
+    """One AI_COMPLETE(...) call expression, shared by single-call and batched SQL."""
+    details = "show_details => TRUE, " if show_details else ""
+    return (
+        f"AI_COMPLETE(model => ?, predicate => {predicate}, "
+        f"file => TO_FILE({file_path}), "
+        f"model_parameters => PARSE_JSON({model_params}), "
+        f"{details}return_error_details => TRUE)"
+    )
+
+
 def ai_complete_sql(show_details: bool) -> str:
     """The AI_COMPLETE statement each call runs, with or without show_details."""
-    return (
-        "SELECT AI_COMPLETE(model => ?, predicate => ?, file => TO_FILE(?), "
-        "model_parameters => PARSE_JSON(?), "
-        + ("show_details => TRUE, " if show_details else "")
-        + "return_error_details => TRUE)"
-    )
+    return f"SELECT {_ai_complete_expr(show_details, '?', '?', '?')}"
 
 
 def batch_sql(show_details: bool, rows: int) -> str:
     """One statement for ``rows`` AI_COMPLETE calls (see ``CallBatch``). The model is the
     first bind; each row binds ``(idx, predicate, staged path, model_parameters JSON)``
     and comes back as ``(idx, answer)``, the answer ``ai_complete_sql`` would give."""
+    if rows < 1:
+        raise ValueError(f"batch_sql requires at least one row, got {rows}")
     source = " UNION ALL ".join(
-        "SELECT ? AS idx, ? AS p, ? AS f, ? AS mp" for _ in range(rows)
+        "SELECT ? AS idx, ? AS predicate, ? AS file_path, ? AS model_params"
+        for _ in range(rows)
     )
-    return (
-        "SELECT idx, AI_COMPLETE(model => ?, predicate => p, file => TO_FILE(f), "
-        "model_parameters => PARSE_JSON(mp), "
-        + ("show_details => TRUE, " if show_details else "")
-        + f"return_error_details => TRUE) FROM ({source})"
-    )
+    expr = _ai_complete_expr(show_details, "predicate", "file_path", "model_params")
+    return f"SELECT idx, {expr} FROM ({source})"
 
 
 # The token counts of a show_details ``usage`` object, summed per file over every call
@@ -1446,95 +1453,125 @@ class Submitted:
 MAX_STATEMENT_BIND_CHARS = 8_000_000
 
 
+@dataclass(frozen=True)
+class QueuedCall:
+    """One AI_COMPLETE call queued for submission."""
+
+    predicate: str
+    staged: str
+    max_tokens: int
+
+    @property
+    def model_parameters_json(self) -> str:
+        return json.dumps({"max_tokens": self.max_tokens})
+
+
 class CallBatch:
     """The AI_COMPLETE calls of one chunk, sent as the rows of ONE statement instead of
     one query each. One query per call competes for the warehouse's
     MAX_CONCURRENCY_LEVEL (8 by default, 32 at most), so most of a chunk waits in the
     queue; the rows of one statement do not.
 
-    A call is added with ``add`` and the statement is sent by ``start`` (the extraction
-    does this after it has queued a whole chunk). ``result`` gives a row's answer in the
-    shape of a single call's job result. A file the model cannot read fails only its own
-    row, in the answer. A failure of the whole statement is raised from every row's
-    ``result``, so the extraction handles it per call like a single call's failure, with
-    two exceptions: an unknown model and throttling are left to it as they are, and any
+    A call is added with ``add`` and the statement is sent by ``start`` (the submitter
+    does this after a chunk is queued). ``result`` gives a row's answer in the shape of
+    a single call's job result. A file the model cannot read fails only its own row, in
+    the answer. A failure of the whole statement is raised from every row's ``result``,
+    so the extraction handles it per call like a single call's failure, with two
+    exceptions: an unknown model and throttling are left to it as they are, and any
     other failure (a staged part that is missing, say) sends the calls again one query
     each, so one bad call cannot fail the others."""
 
-    def __init__(self, extraction: "DocumentExtraction", model: str) -> None:
-        self.extraction = extraction
+    def __init__(
+        self,
+        session: Session,
+        model: str,
+        show_details: bool,
+        submit_single: Callable[[str, QueuedCall], Any],
+    ) -> None:
+        self.session = session
         self.model = model
-        self.calls: List[Tuple[str, str, int]] = []
-        self.chars = 0
-        self.job: Any = None
-        self.answers: Optional[Dict[Any, Any]] = None
-        self.error: Optional[Exception] = None
-        self.singles: Optional[List[Any]] = None
+        self.show_details = show_details
+        self._submit_single = submit_single
+        self.calls: List[QueuedCall] = []
+        self.predicate_chars = 0
+        self._started = False
+        self._resolved = False
+        self._job: Any = None
+        self._answers: Dict[Any, Any] = {}
+        self._batch_error: Optional[Exception] = None
+        self._fallback_jobs: Optional[List[Any]] = None
 
-    def add(self, predicate: str, staged: str, max_tokens: int) -> "RowJob":
-        self.calls.append((predicate, staged, max_tokens))
-        self.chars += len(predicate)
-        return RowJob(self, len(self.calls) - 1)
-
-    def full(self) -> bool:
-        """Whether the next call belongs in a new statement."""
+    def can_fit(self, predicate: str) -> bool:
+        """Whether a call with ``predicate`` fits in this batch without exceeding the
+        call-count or bind-character limit. An empty batch always accepts its first
+        call so a single oversized predicate still gets sent."""
+        if len(self.calls) >= MAX_CALLS_IN_FLIGHT:
+            return False
         return (
-            len(self.calls) >= MAX_CALLS_IN_FLIGHT
-            or self.chars >= MAX_STATEMENT_BIND_CHARS
+            not self.calls
+            or self.predicate_chars + len(predicate) <= MAX_STATEMENT_BIND_CHARS
         )
+
+    def add(self, call: QueuedCall) -> "RowJob":
+        self.calls.append(call)
+        self.predicate_chars += len(call.predicate)
+        return RowJob(self, len(self.calls) - 1)
 
     def start(self) -> None:
         """Send the statement, once."""
-        if self.job is not None or self.error is not None or not self.calls:
+        if self._started or not self.calls:
             return
+        self._started = True
         params: List[Any] = [self.model]
-        for idx, (predicate, staged, max_tokens) in enumerate(self.calls):
-            params += [idx, predicate, staged, json.dumps({"max_tokens": max_tokens})]
+        for idx, call in enumerate(self.calls):
+            params.extend(
+                [idx, call.predicate, call.staged, call.model_parameters_json]
+            )
         try:
-            self.job = self.extraction.session.sql(
-                batch_sql(self.extraction.show_details, len(self.calls)), params=params
+            self._job = self.session.sql(
+                batch_sql(self.show_details, len(self.calls)), params=params
             ).collect_nowait()
         except Exception as exc:
-            self.error = exc
+            self._batch_error = exc
 
-    def send_singly(self) -> None:
+    def _fallback_to_singles(self) -> List[Any]:
         """Send every call as its own query, as an extraction without batching does."""
-        self.singles = []
-        for predicate, staged, max_tokens in self.calls:
+        jobs: List[Any] = []
+        for call in self.calls:
             try:
-                self.singles.append(
-                    self.extraction.session.sql(
-                        self.extraction.call_sql,
-                        params=[
-                            self.model,
-                            predicate,
-                            staged,
-                            json.dumps({"max_tokens": max_tokens}),
-                        ],
-                    ).collect_nowait()
-                )
+                jobs.append(self._submit_single(self.model, call))
             except Exception as exc:
-                self.singles.append(FailedJob(exc))
+                jobs.append(FailedJob(exc))
+        return jobs
+
+    def _resolve(self) -> None:
+        """Collect the batch statement once, falling back to single queries on any
+        statement failure other than an unknown model or throttling."""
+        if self._resolved:
+            return
+        self.start()
+        if self._batch_error is None:
+            try:
+                self._answers = {row[0]: row[1] for row in self._job.result()}
+            except Exception as exc:
+                self._batch_error = exc
+        if self._batch_error is not None:
+            text = str(self._batch_error)
+            if not (is_unknown_model_error(text) or is_throttle_error(text)):
+                self._batch_error = None
+                self._fallback_jobs = self._fallback_to_singles()
+        self._resolved = True
 
     def result(self, idx: int) -> Any:
         """Call ``idx``'s answer as ``[[answer]]``, like one query's job result."""
-        self.start()
-        if self.singles is None and self.answers is None:
-            if self.error is None:
-                try:
-                    self.answers = {row[0]: row[1] for row in self.job.result()}
-                except Exception as exc:
-                    self.error = exc
-            if self.answers is None:
-                text = str(self.error)
-                if is_unknown_model_error(text) or is_throttle_error(text):
-                    raise self.error
-                self.send_singly()
-        if self.singles is not None:
-            return self.singles[idx].result()
-        if idx not in self.answers:
-            raise RuntimeError("the statement returned no answer for this call")
-        return [[self.answers[idx]]]
+        self._resolve()
+        if self._batch_error is not None:
+            raise self._batch_error
+        if self._fallback_jobs is not None:
+            return self._fallback_jobs[idx].result()
+        if idx not in self._answers:
+            raise RuntimeError(f"the statement returned no answer for call {idx}")
+        return [[self._answers[idx]]]
 
 
 @dataclass
@@ -1556,6 +1593,45 @@ class FailedJob:
 
     def result(self) -> Any:
         raise self.error
+
+
+class CallSubmitter:
+    """Submits AI_COMPLETE calls either as single queries or grouped into
+    ``CallBatch`` statements, keeping batching state out of ``DocumentExtraction`` and
+    sharing the single-query path between unbatched reads and batch fallback."""
+
+    def __init__(self, session: Session, show_details: bool, batched: bool) -> None:
+        self.session = session
+        self.show_details = show_details
+        self.batched = batched
+        self.call_sql = ai_complete_sql(show_details)
+        self._open_batch: Optional[CallBatch] = None
+
+    def submit_single(self, model: str, call: QueuedCall) -> Any:
+        return self.session.sql(
+            self.call_sql,
+            params=[model, call.predicate, call.staged, call.model_parameters_json],
+        ).collect_nowait()
+
+    def submit(
+        self, model: str, predicate: str, staged: str, max_tokens: int
+    ) -> Submitted:
+        call = QueuedCall(predicate, staged, max_tokens)
+        if not self.batched:
+            return Submitted(self.submit_single(model, call), model)
+        batch = self._open_batch
+        if batch is None or batch.model != model or not batch.can_fit(predicate):
+            self.flush()
+            batch = self._open_batch = CallBatch(
+                self.session, model, self.show_details, self.submit_single
+            )
+        return Submitted(batch.add(call), model)
+
+    def flush(self) -> None:
+        """Send the open batch, if any. Called once a chunk's calls are all queued."""
+        if self._open_batch is not None:
+            self._open_batch.start()
+            self._open_batch = None
 
 
 def result_row(file: FileState, fields: Optional[List[str]] = None) -> List[Any]:
@@ -1612,7 +1688,7 @@ class DocumentExtraction:
         show_details: bool = True,
         external_stages: bool = True,
         heic_conversion: bool = True,
-        batched_calls: bool = False,
+        batched_calls: bool = True,
     ) -> None:
         """Precompute the schema sent to the model (with the status field added and
         every scalar made nullable) and its instruction text. ``models`` are the
@@ -1631,11 +1707,7 @@ class DocumentExtraction:
             if heic_conversion
             else SUPPORTED_FILE_EXTENSIONS - HEIC_EXTENSIONS
         )
-        self.show_details = show_details
-        self.call_sql = ai_complete_sql(show_details)
-        self.batched_calls = batched_calls
-        # The calls queued for the statement ``flush`` sends next (``batched_calls``).
-        self.open_batch: Optional[CallBatch] = None
+        self.submitter = CallSubmitter(session, show_details, batched_calls)
         self.schema = response_format["schema"]
         self.sent_schema = with_status(response_format)["schema"]
         self.instruction = "\n\n" + schema_instruction(self.sent_schema)
@@ -1900,31 +1972,7 @@ class DocumentExtraction:
         """Submit one AI_COMPLETE call for ``staged`` to the model in use and return it
         in flight; counts against ``file``'s call budget."""
         file.calls += 1
-        model = self.model
-        if self.batched_calls:
-            return Submitted(
-                self.batch_for(model).add(predicate, staged, max_tokens), model
-            )
-        job = self.session.sql(
-            self.call_sql,
-            params=[model, predicate, staged, json.dumps({"max_tokens": max_tokens})],
-        ).collect_nowait()
-        return Submitted(job, model)
-
-    def batch_for(self, model: str) -> CallBatch:
-        """The batch the next call for ``model`` joins: the open one, or a new one when
-        there is none, it is for another model, or it is full."""
-        batch = self.open_batch
-        if batch is None or batch.model != model or batch.full():
-            self.flush()
-            batch = self.open_batch = CallBatch(self, model)
-        return batch
-
-    def flush(self) -> None:
-        """Send the open batch, if any. Called once a chunk's calls are all queued."""
-        if self.open_batch is not None:
-            self.open_batch.start()
-            self.open_batch = None
+        return self.submitter.submit(self.model, predicate, staged, max_tokens)
 
     @staticmethod
     def collect(
@@ -2032,7 +2080,7 @@ class DocumentExtraction:
                 tasks.append((file, a, b, "first"))
                 continue
             jobs.append((file, a, b, job))
-        self.flush()
+        self.submitter.flush()
         return jobs
 
     def collect_plans(
@@ -2145,7 +2193,7 @@ class DocumentExtraction:
                 )
                 continue
             jobs.append((file, start, end, budget_name, job))
-        self.flush()
+        self.submitter.flush()
         return jobs, oversized
 
     def collect_calls(
@@ -2233,7 +2281,7 @@ def run(
     show_details: bool = True,
     external_stages: bool = True,
     heic_conversion: bool = True,
-    batched_calls: bool = False,
+    batched_calls: bool = True,
 ) -> DataFrame:
     """Extract the schema's fields from every file under ``path``; one output row per
     file, however many AI_COMPLETE calls it took.
@@ -2260,8 +2308,8 @@ def run(
             without registering the converter UDF.
         batched_calls: whether the calls of a chunk are sent as the rows of one
             statement (``CallBatch``) instead of one query each, so they do not queue
-            behind the warehouse's MAX_CONCURRENCY_LEVEL. ``documents()`` passes the
-            session's switch (on by default); False here keeps the calls as they were.
+            behind the warehouse's MAX_CONCURRENCY_LEVEL; False (the session's
+            batching switch off) sends one query per call instead.
 
     Raises:
         NoModelAvailable (a RuntimeError): AI_COMPLETE knows none of ``models`` (not

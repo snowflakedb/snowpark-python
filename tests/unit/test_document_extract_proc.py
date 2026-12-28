@@ -1478,8 +1478,8 @@ class TestExternalStageUrl:
                 False,
                 True,
             )
-        # external_stages, then heic_conversion, then batched_calls (off by default here).
-        assert seen["args"][-3:] == (False, True, False)
+        # external_stages, then heic_conversion, then batched_calls (on by default).
+        assert seen["args"][-3:] == (False, True, True)
 
     def test_the_reader_uses_this_function(self):
         from snowflake.snowpark._internal import document_reader
@@ -2123,7 +2123,9 @@ class _ModelSession:
 
 def _extraction(session, models):
     schema = {"schema": {"type": "object", "properties": {"a": {"type": "string"}}}}
-    return DocumentExtraction(session, schema, "p", models, _BUDGETS, "@stage")
+    return DocumentExtraction(
+        session, schema, "p", models, _BUDGETS, "@stage", batched_calls=False
+    )
 
 
 def _plain_file(name="@s/f.pdf"):
@@ -2668,7 +2670,9 @@ _BUDGETS = {
 
 def _doc_extraction(session):
     schema = {"schema": {"type": "object", "properties": {"a": {"type": "string"}}}}
-    return DocumentExtraction(session, schema, "p", ["m1"], _BUDGETS, "@stage")
+    return DocumentExtraction(
+        session, schema, "p", ["m1"], _BUDGETS, "@stage", batched_calls=False
+    )
 
 
 def _pdf_state(path, pages=4, cap=30):
@@ -2863,8 +2867,8 @@ class TestPerFileFailures:
                 True,
                 False,
             )
-        # external_stages, then heic_conversion, then batched_calls (off by default here).
-        assert seen["args"][-3:] == (True, False, False)
+        # external_stages, then heic_conversion, then batched_calls (on by default).
+        assert seen["args"][-3:] == (True, False, True)
 
     def test_a_heic_image_over_the_limit_is_not_converted(self, monkeypatch):
         session = _HeicSession()
@@ -3399,6 +3403,7 @@ def _run(monkeypatch, files, answer, show_details=True):
         30,
         "@stage",
         show_details,
+        batched_calls=False,
     )
     return session, rows, schema
 
@@ -3535,6 +3540,7 @@ def _run_in_batches(monkeypatch, files, answer, batch_bytes):
         json.dumps(_BUDGETS),
         30,
         "@stage",
+        batched_calls=False,
     )
     return session, rows, loaded_batches
 
@@ -4011,7 +4017,7 @@ class _BatchSession:
         return _Query()
 
 
-def _batched_extraction(session, models=("m1",), show_details=True):
+def _batched_extraction(session, models=("m1",), show_details=True, batched_calls=True):
     schema = {"schema": {"type": "object", "properties": {"a": {"type": "string"}}}}
     return DocumentExtraction(
         session,
@@ -4021,7 +4027,7 @@ def _batched_extraction(session, models=("m1",), show_details=True):
         _BUDGETS,
         "@stage",
         show_details,
-        batched_calls=True,
+        batched_calls=batched_calls,
     )
 
 
@@ -4037,7 +4043,12 @@ def _five_files():
 class TestBatchSql:
     def test_one_row_per_call_and_the_model_first(self):
         sql = proc.batch_sql(True, 3)
-        assert sql.count("SELECT ? AS idx, ? AS p, ? AS f, ? AS mp") == 3
+        assert (
+            sql.count(
+                "SELECT ? AS idx, ? AS predicate, ? AS file_path, ? AS model_params"
+            )
+            == 3
+        )
         assert sql.count(" UNION ALL ") == 2
         # The model's bind comes before the rows' in the statement text.
         assert sql.index("model => ?") < sql.index("SELECT ? AS idx")
@@ -4045,6 +4056,11 @@ class TestBatchSql:
 
     def test_without_show_details_the_option_is_left_out(self):
         assert "show_details" not in proc.batch_sql(False, 2)
+
+    @pytest.mark.parametrize("rows", [0, -1])
+    def test_non_positive_row_count_is_rejected(self, rows):
+        with pytest.raises(ValueError, match="at least one row"):
+            proc.batch_sql(True, rows)
 
 
 class TestBatchedCalls:
@@ -4090,10 +4106,20 @@ class TestBatchedCalls:
         _run_calls(_batched_extraction(session), files)
         assert [(len(b) - 1) // 4 for _, b in session.statements] == [1, 1, 1]
 
+    def test_bind_limit_closes_batch_before_exceeding_cap(self, monkeypatch):
+        # Two predicates fit in the cap (10 chars); adding a third (15 > 10) closes the
+        # batch first instead of overshooting.
+        monkeypatch.setattr(proc, "MAX_STATEMENT_BIND_CHARS", 10)
+        session = _BatchSession(_echo)
+        submitter = proc.CallSubmitter(session, show_details=True, batched=True)
+        for i in range(3):
+            submitter.submit("m1", "x" * 5, f"@s/f{i}.pdf", 100)
+        submitter.flush()
+        assert [(len(b) - 1) // 4 for _, b in session.statements] == [2, 1]
+
     def test_without_the_switch_every_call_is_its_own_query(self):
         session = _BatchSession(lambda *_: _GOOD)
-        extraction = _batched_extraction(session)
-        extraction.batched_calls = False
+        extraction = _batched_extraction(session, batched_calls=False)
         files = _five_files()
         _run_calls(extraction, files)
         assert session.statements == []
@@ -4113,18 +4139,45 @@ class TestBatchedCalls:
         assert len(session.statements) == 1 and session.singles == []
 
     def test_token_usage_is_summed_per_row(self):
+        files = _five_files()[:3]
+        tokens_by_path = {f.path: i + 1 for i, f in enumerate(files)}
+
         def behave(model, predicate, staged):
-            n = int(staged[4:-4].lstrip("f")) + 1
+            n = tokens_by_path[staged]
             return _answer({"a": "x"}, prompt_tokens=10 * n, completion_tokens=n)
 
         session = _BatchSession(behave)
-        files = _five_files()[:3]
         _run_calls(_batched_extraction(session), files)
         assert [f.usage for f in files] == [
             {"prompt_tokens": 10, "completion_tokens": 1},
             {"prompt_tokens": 20, "completion_tokens": 2},
             {"prompt_tokens": 30, "completion_tokens": 3},
         ]
+
+    def test_run_passes_the_switch_to_the_extraction(self, monkeypatch):
+        seen = {}
+
+        def fake_init(self, *args):
+            seen["args"] = args
+            raise RuntimeError("stop")
+
+        monkeypatch.setattr(proc.DocumentExtraction, "__init__", fake_init)
+        with pytest.raises(RuntimeError, match="stop"):
+            proc.run(
+                _DescSession(),
+                "@s/",
+                json.dumps({"schema": {"type": "object", "properties": {}}}),
+                "p",
+                json.dumps(["m1"]),
+                json.dumps(_BUDGETS),
+                3,
+                "@stage",
+                True,
+                True,
+                True,
+                False,
+            )
+        assert seen["args"][-1] is False
 
 
 class TestBatchedCallFailures:
@@ -4199,27 +4252,26 @@ class TestBatchedCallFailures:
         assert sorted(session.singles) == [f.path for f in files]
         assert all(f.errors == [] and len(f.parts) == 1 for f in files)
 
-    def test_run_passes_the_switch_to_the_extraction(self, monkeypatch):
-        seen = {}
+    def test_missing_row_in_statement_result_raises_runtime_error(self):
+        class _DropRowSession:
+            def sql(self, query, params):
+                class _Job:
+                    @staticmethod
+                    def result():
+                        return [[0, json.dumps(_GOOD)]]
 
-        def fake_init(self, *args):
-            seen["args"] = args
-            raise RuntimeError("stop")
+                class _Query:
+                    @staticmethod
+                    def collect_nowait():
+                        return _Job()
 
-        monkeypatch.setattr(proc.DocumentExtraction, "__init__", fake_init)
-        with pytest.raises(RuntimeError, match="stop"):
-            proc.run(
-                _DescSession(),
-                "@s/",
-                json.dumps({"schema": {"type": "object", "properties": {}}}),
-                "p",
-                json.dumps(["m1"]),
-                json.dumps(_BUDGETS),
-                3,
-                "@stage",
-                True,
-                True,
-                True,
-                True,
-            )
-        assert seen["args"][-1] is True
+                return _Query()
+
+        batch = proc.CallBatch(
+            _DropRowSession(), "m1", show_details=True, submit_single=pytest.fail
+        )
+        first = batch.add(proc.QueuedCall("p", "@s/f0.pdf", 100))
+        second = batch.add(proc.QueuedCall("p", "@s/f1.pdf", 100))
+        assert first.result() == [[json.dumps(_GOOD)]]
+        with pytest.raises(RuntimeError, match="no answer for call 1"):
+            second.result()
