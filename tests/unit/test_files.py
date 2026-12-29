@@ -2,6 +2,7 @@
 # Copyright (c) 2012-2025 Snowflake Computing Inc. All rights reserved.
 #
 
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from functools import partial
 import gc
 import pytest
@@ -10,6 +11,7 @@ import os
 import io
 import sys
 from io import UnsupportedOperation
+from threading import Event
 
 try:
     import pandas  # noqa: F401
@@ -72,6 +74,99 @@ def test_create_snowflakefile(
 
     sf_open_new_result(write_mode)
     sf_open(temp_file, read_mode)
+
+
+@pytest.mark.parametrize(
+    "mode, data, expected, invalid_data",
+    [
+        ("w", "é\n", b"\xc3\xa9\n", b"bytes"),
+        ("wb", memoryview(b"\xff\n"), b"\xff\n", "text"),
+    ],
+)
+def test_open_new_inline_snowflakefile(mode, data, expected, invalid_data):
+    with SnowflakeFile.open_new_inline("application/octet-stream", mode) as f:
+        assert f.writable()
+        assert not f.readable()
+        assert not f.seekable()
+        assert f.write(data) == len(data)
+        f.writelines([data])
+        assert f._file_stream.getvalue() == expected * 2
+        with pytest.raises(TypeError):
+            f.write(invalid_data)
+        with pytest.raises(UnsupportedOperation):
+            f.read()
+
+    assert f.closed
+    assert f._file_stream.closed
+    with pytest.raises(ValueError, match="I/O operation on closed file"):
+        f.write(data)
+
+
+def test_open_new_inline_rejects_invalid_mode():
+    with pytest.raises(
+        ValueError, match="Invalid mode 'r' for SnowflakeFile.open_new_inline"
+    ):
+        SnowflakeFile.open_new_inline("text/plain", "r")
+
+
+def test_open_new_inline_size_limit_counts_encoded_bytes(monkeypatch):
+    monkeypatch.setattr("snowflake.snowpark.files._MAX_INLINE_FILE_SIZE", 4)
+    with SnowflakeFile.open_new_inline("text/plain", "w") as f:
+        assert f.write("é") == 1
+        assert f.write("a") == 1
+        with pytest.raises(ValueError, match="Inline files cannot exceed 4 bytes"):
+            f.write("é")
+        assert f.write("b") == 1
+        assert f._file_stream.getvalue() == b"\xc3\xa9ab"
+
+
+def test_open_new_inline_rejects_oversized_text_before_encoding(monkeypatch):
+    class OversizedText(str):
+        def encode(self, *args, **kwargs):
+            pytest.fail("Oversized text should be rejected before encoding")
+
+    monkeypatch.setattr("snowflake.snowpark.files._MAX_INLINE_FILE_SIZE", 4)
+    with SnowflakeFile.open_new_inline("text/plain", "w") as f:
+        with pytest.raises(ValueError, match="Inline files cannot exceed 4 bytes"):
+            f.write(OversizedText("abcde"))
+        assert f._file_stream.getvalue() == b""
+
+
+def test_open_new_inline_concurrent_writes_share_size_limit(monkeypatch):
+    first_at_write = Event()
+    release_first = Event()
+    second_started = Event()
+
+    class PausedBuffer(io.BytesIO):
+        def write(self, data):
+            if data == b"abc":
+                first_at_write.set()
+                assert release_first.wait(timeout=5)
+            return super().write(data)
+
+    monkeypatch.setattr("snowflake.snowpark.files._MAX_INLINE_FILE_SIZE", 4)
+    with SnowflakeFile.open_new_inline("application/octet-stream", "wb") as f:
+        f._file_stream = PausedBuffer()
+
+        def write_second():
+            second_started.set()
+            return f.write(b"def")
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(f.write, b"abc")
+            try:
+                assert first_at_write.wait(timeout=5)
+                second = pool.submit(write_second)
+                assert second_started.wait(timeout=5)
+                with pytest.raises(TimeoutError):
+                    second.result(timeout=0.1)
+            finally:
+                release_first.set()
+            assert first.result(timeout=5) == 3
+            with pytest.raises(ValueError, match="Inline files cannot exceed 4 bytes"):
+                second.result(timeout=5)
+
+        assert f._file_stream.getvalue() == b"abc"
 
 
 @pytest.mark.parametrize("use_stage", [True, False])

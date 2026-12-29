@@ -11,10 +11,12 @@ from io import (
     RawIOBase,
     UnsupportedOperation,
     BufferedReader,
+    BytesIO,
     SEEK_SET,
     SEEK_END,
     SEEK_CUR,
 )
+from threading import RLock
 from snowflake.snowpark._internal.utils import (
     SNOWFLAKE_PATH_PREFIXES,
 )
@@ -31,6 +33,8 @@ _WRITE_MODE_ERR_MSG = (
 _DEFER_IMPLEMENTATION_ERR_MSG = "Not yet supported in UDF and Stored Procedures."
 _READ_MODES = ["r", "rb"]
 _WRITE_MODES = ["w", "wb"]
+# Local testing uses the default of FILEV2_DATATYPE_MAX_INLINE_SIZE.
+_MAX_INLINE_FILE_SIZE = 16 * 1024 * 1024
 _logger = logging.getLogger(__name__)
 
 
@@ -93,6 +97,7 @@ class SnowflakeFile(RawIOBase):
         *,
         require_scoped_url: bool = True,
         from_result_api: bool = False,
+        _inline_content_type: str | None = None,
     ) -> None:
         super().__init__()
         # The underlying IO stream. Set it before anything can raise, because IOBase
@@ -110,6 +115,7 @@ class SnowflakeFile(RawIOBase):
         self._is_owner_file = is_owner_file
         # Whether a non-scoped URL can be accessed
         self._require_scoped_url = require_scoped_url
+        self._inline_content_type = _inline_content_type
 
         # The attributes supported as part of IOBase
         self.buffer = None
@@ -130,7 +136,11 @@ class SnowflakeFile(RawIOBase):
         self._is_local_file = not self._is_stage_file
         self._file_size = 0
 
-        if self._is_local_file and mode in _READ_MODES:
+        if self._inline_content_type is not None:
+            self._inline_lock = RLock()
+            self._file_stream = BytesIO()
+            self.encoding = "utf-8" if mode == "w" else None
+        elif self._is_local_file and mode in _READ_MODES:
             # Buffered Reader used to support BufferedIOBase methods such as read1 and readinto1
             encoding = "utf-8" if mode == "r" else None
             self._file_stream = BufferedReader(
@@ -301,6 +311,43 @@ class SnowflakeFile(RawIOBase):
             from_result_api=True,
         )
 
+    @classmethod
+    def open_new_inline(cls, content_type: str, mode: str) -> SnowflakeFile:
+        """Open a write-only in-memory stream to return as a SQL ``FILE``.
+
+        In a Snowflake environment that supports inline ``FILE`` writes, return
+        the stream from a Python handler declared with ``RETURNS FILE``. Snowflake
+        raises an error if the stream is returned as another SQL type or if a
+        write would exceed the inline file size limit.
+
+        Local testing buffers writes in memory using the default inline file size
+        limit. SQL ``FILE`` return conversion runs in Snowflake.
+
+        For example, a handler can write and return a text file::
+
+            from snowflake.snowpark.files import SnowflakeFile
+
+            def run():
+                out = SnowflakeFile.open_new_inline("text/plain", "w")
+                out.write("hello world")
+                return out
+
+        Args:
+            content_type: The content type of the inline file, such as ``text/plain``.
+            mode: ``"w"`` for text or ``"wb"`` for binary data.
+
+        Raises:
+            ValueError: If ``mode`` is invalid.
+            TypeError: If ``content_type`` is not a string.
+        """
+        if mode not in _WRITE_MODES:
+            raise ValueError(
+                f"Invalid mode '{mode}' for SnowflakeFile.open_new_inline. Supported modes are 'w' and 'wb'."
+            )
+        if not isinstance(content_type, str):
+            raise TypeError("content_type must be a string")
+        return cls("", mode, _inline_content_type=content_type)
+
     def _raise_if_not_read(self) -> None:
         """
         Internal function to validate read mode of the file object before performing an IO operation.
@@ -342,7 +389,13 @@ class SnowflakeFile(RawIOBase):
 
         Closes the underlying IO Stream of the SnowflakeFile.
         """
-        if self._file_stream is not None:
+        if self._file_stream is None:
+            return
+        if self._inline_content_type is None:
+            self._file_stream.close()
+            return
+        with self._inline_lock:
+            super().close()
             self._file_stream.close()
 
     def detach(self) -> None:
@@ -423,7 +476,7 @@ class SnowflakeFile(RawIOBase):
         Returns whether or not the stream is readable.
         """
         self._raise_if_closed()
-        return self._file_stream.readable()
+        return self._inline_content_type is None and self._file_stream.readable()
 
     def readall(self) -> Sequence:
         """
@@ -562,15 +615,36 @@ class SnowflakeFile(RawIOBase):
         self._raise_if_not_write()
         raise NotImplementedError(_DEFER_IMPLEMENTATION_ERR_MSG)
 
-    def write(self, b: bytes | bytearray | array.array) -> int:
+    def write(self, b: str | bytes | bytearray | memoryview | array.array) -> int:
         """
         See https://docs.python.org/3/library/io.html#io.RawIOBase.write
 
-        Write the given bytes-like object, b, to the underlying raw stream, and return the number of bytes-like objects
-        written (e.g. unicode characters provided to a text input count as 1). The number of bytes should equal the input
-        bytes, since all bytes are written directly to the stream. Local testing support is not implemented yet.
+        Write text or bytes to the stream. Return the number of characters
+        written in text mode or the number of bytes written in binary mode.
+        Local testing supports writes to inline files.
         """
-        raise NotImplementedError(_WRITE_MODE_ERR_MSG)
+        if self._inline_content_type is None:
+            raise NotImplementedError(_WRITE_MODE_ERR_MSG)
+        with self._inline_lock:
+            self._raise_if_closed()
+            self._raise_if_not_write()
+            is_text = isinstance(b, str)
+            if self._mode == "w" and not is_text:
+                raise TypeError(f"write() argument must be str, not {type(b).__name__}")
+            if self._mode == "wb" and is_text:
+                raise TypeError("write() argument must be bytes-like, not str")
+
+            remaining = _MAX_INLINE_FILE_SIZE - self._file_stream.tell()
+            limit_error = f"Inline files cannot exceed {_MAX_INLINE_FILE_SIZE} bytes."
+            if is_text and len(b) > remaining:
+                raise ValueError(limit_error)
+
+            data = b.encode("utf-8") if is_text else b
+            with memoryview(data) as view:
+                if view.nbytes > remaining:
+                    raise ValueError(limit_error)
+                written = self._file_stream.write(view)
+            return len(b) if is_text else written
 
     def writable(self) -> bool:
         """
@@ -581,11 +655,15 @@ class SnowflakeFile(RawIOBase):
         self._raise_if_closed()
         return self._file_stream.writable()
 
-    def writelines(self, lines: Iterable[str] | list[str]) -> None:
+    def writelines(
+        self, lines: Iterable[str | bytes | bytearray | memoryview | array.array]
+    ) -> None:
         """
         From https://docs.python.org/3/library/io.html#io.IOBase.writelines
 
-        Write a list of lines to the stream. Line separators are not added, so it is usual for each of the lines provided to
-        have a line separator at the end. Local testing support is not implemented yet.
+        Write lines to the stream without adding line separators.
+        Local testing supports writes to inline files.
         """
-        raise NotImplementedError(_WRITE_MODE_ERR_MSG)
+        if self._inline_content_type is None:
+            raise NotImplementedError(_WRITE_MODE_ERR_MSG)
+        super().writelines(lines)

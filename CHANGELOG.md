@@ -6,6 +6,7 @@
 
 #### New Features
 
+- Added `SnowflakeFile.open_new_inline()` with support for in-memory writes in local testing.
 - Added `Column.ilike`, `Column.like_any`, `Column.like_all` and `Column.ilike_any`.
 - Added support for the following functions in `functions.py`:
   - `try_to_file`
