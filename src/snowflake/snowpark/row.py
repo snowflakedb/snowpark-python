@@ -72,13 +72,11 @@ class Row(tuple):
             self._values = None
             self._named_values = None
 
-        @classmethod
-        def build(cls, *values: Any, **named_values: Any) -> "Row._RowBuilder":
-            builder = cls()
-            builder._values = values
-            builder._named_values = named_values
-            builder._case_sensitive = True
-            return builder
+        def build(self, *values: Any, **named_values: Any) -> "Row._RowBuilder":
+            self._values = values
+            self._named_values = named_values
+            self._case_sensitive = True
+            return self
 
         def set_case_sensitive(self, case_sensitive: bool) -> "Row._RowBuilder":
             self._case_sensitive = case_sensitive
@@ -104,8 +102,6 @@ class Row(tuple):
             row = Row(*self._values, **self._named_values)
             row.__dict__["_case_sensitive"] = self._case_sensitive
             return row
-
-    _builder = _RowBuilder
 
     def __new__(cls, *values: Any, **named_values: Any):
         if values and named_values:
