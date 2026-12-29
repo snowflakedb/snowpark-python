@@ -72,9 +72,9 @@ class Row(tuple):
             self._values = None
             self._named_values = None
 
-        def build(self, *values: Any, **named_values: Any) -> "Row._RowBuilder":
-            # Row._builder is shared by all threads, so it must not store the values
-            builder = Row._RowBuilder()
+        @classmethod
+        def build(cls, *values: Any, **named_values: Any) -> "Row._RowBuilder":
+            builder = cls()
             builder._values = values
             builder._named_values = named_values
             builder._case_sensitive = True
@@ -105,7 +105,7 @@ class Row(tuple):
             row.__dict__["_case_sensitive"] = self._case_sensitive
             return row
 
-    _builder = _RowBuilder()
+    _builder = _RowBuilder
 
     def __new__(cls, *values: Any, **named_values: Any):
         if values and named_values:
