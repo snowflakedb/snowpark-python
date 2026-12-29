@@ -3104,7 +3104,9 @@ def calculate_expression(
 def execute_file_operation(source_plan: MockFileOperation, analyzer: "MockAnalyzer"):
     if source_plan.operator == MockFileOperation.Operator.PUT:
         return analyzer.session._conn.stage_registry.put(
-            source_plan.local_file_name, source_plan.stage_location
+            source_plan.local_file_name,
+            source_plan.stage_location,
+            overwrite=source_plan.options.get("overwrite", False),
         )
     elif source_plan.operator == MockFileOperation.Operator.GET:
         return analyzer.session._conn.stage_registry.get(
