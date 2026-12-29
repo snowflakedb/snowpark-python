@@ -188,7 +188,8 @@ def copy_files_and_dirs(src, dst):
     if os.path.isdir(src):
         shutil.copytree(src, dst)
     else:
-        shutil.copy(src, dst)
+        # Not the permissions: a read-only copy could not be overwritten.
+        shutil.copyfile(src, dst)
 
 
 class StageEntity:
