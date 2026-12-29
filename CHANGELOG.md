@@ -54,6 +54,7 @@
 - Fixed a bug where expressions on `ByteType` and `ShortType` columns raised `OverflowError` for values outside -128 to 127.
 - Fixed a bug where `DecimalType` values lost precision because they were converted through `float`.
 - Fixed a bug where negating a NULL boolean value with `~` returned `True` instead of NULL.
+- Fixed a bug where `Session.file.put` ignored `overwrite=True` and kept the existing file in the stage.
 
 ## 1.60.0 (2026-12-09)
 

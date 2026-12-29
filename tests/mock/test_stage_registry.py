@@ -3,6 +3,7 @@
 #
 import io
 import os
+import stat
 import tempfile
 import re
 import pytest
@@ -125,6 +126,18 @@ def test_stage_put_file():
                 "test_file_1",
             )
         )
+
+
+def test_stage_put_read_only_file(tmp_path):
+    file = tmp_path / "file"
+    file.write_text("content")
+    file.chmod(stat.S_IREAD)
+    stage_registry = StageEntityRegistry(MockServerConnection())
+    stage_registry.put(normalize_local_file(str(file)), "@test_stage")
+
+    # The file in the stage can be overwritten later, so it must not be read-only
+    stage_file = os.path.join(stage_registry["test_stage"]._working_directory, "file")
+    assert os.stat(stage_file).st_mode & stat.S_IWRITE
 
 
 def test_stage_put_stream():

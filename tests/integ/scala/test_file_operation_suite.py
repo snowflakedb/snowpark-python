@@ -207,6 +207,20 @@ def test_put_with_one_file_twice(session, temp_stage, path1, local_testing_mode)
     # assert "File with same destination name and checksum already exists" in second_result.message
 
 
+def test_put_overwrite(session, temp_stage, tmp_path):
+    file = tmp_path / f"{random_alphanumeric_name()}.csv"
+    stage = f"@{temp_stage}/prefix_{random_alphanumeric_name()}"
+
+    for content in (b"first", b"second"):
+        file.write_bytes(content)
+        result = session.file.put(
+            str(file), stage, overwrite=True, auto_compress=False
+        )[0]
+        assert result.status == "UPLOADED"
+        with session.file.get_stream(f"{stage}/{file.name}") as stream:
+            assert stream.read() == content
+
+
 @pytest.mark.skipif(
     IS_IN_STORED_PROC, reason="cannot write file to root directory in sandbox"
 )
