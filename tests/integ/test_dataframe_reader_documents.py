@@ -648,10 +648,11 @@ LONG_INVOICE_SCHEMA = {
 
 def _ai_complete_calls_in_session(session):
     """AI_COMPLETE statements run so far in this session, including the ones the
-    extraction procedure issued."""
+    extraction procedure issued (single-call or batched)."""
     return session.sql(
         "select count(*) from table(information_schema.query_history_by_session("
-        "result_limit => 10000)) where query_text ilike 'SELECT AI_COMPLETE(%'"
+        "result_limit => 10000)) where query_text ilike 'SELECT AI_COMPLETE(%' "
+        "or query_text ilike 'SELECT idx,%AI_COMPLETE(%'"
     ).collect()[0][0]
 
 
