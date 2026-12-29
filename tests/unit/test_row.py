@@ -310,3 +310,14 @@ def test_case_sensitive():
         Employee = (
             Row._builder.build("'name'", "salary").set_case_sensitive(False).to_row()
         )
+
+
+def test_row_builders_are_independent():
+    # collect() in several threads builds rows at the same time
+    first = Row._builder.build("a", "b").set_case_sensitive(False)
+    second = Row._builder.build(name="John", salary=1000)
+
+    assert first.to_row()(1, 2) == Row(A=1, B=2)
+    assert first.to_row()._case_sensitive is False
+    assert second.to_row() == Row(name="John", salary=1000)
+    assert second.to_row()._case_sensitive is True
