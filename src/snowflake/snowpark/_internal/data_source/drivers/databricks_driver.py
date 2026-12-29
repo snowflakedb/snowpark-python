@@ -97,44 +97,55 @@ class DatabricksDriver(BaseDriver):
                     if connection_parameters
                     else create_connection()
                 )
-                cursor = conn.cursor()
-                if session_init_statement is not None:
-                    for statement in session_init_statement:
-                        cursor.execute(statement)
+                try:
+                    cursor = conn.cursor()
+                    if session_init_statement is not None:
+                        for statement in session_init_statement:
+                            cursor.execute(statement)
 
-                # First get schema information
-                describe_query = f"DESCRIBE QUERY SELECT * FROM ({query})"
-                cursor.execute(describe_query)
-                schema_info = cursor.fetchall()
+                    # First get schema information
+                    describe_query = f"DESCRIBE QUERY SELECT * FROM ({query})"
+                    cursor.execute(describe_query)
+                    schema_info = cursor.fetchall()
 
-                # Find which columns are array types based on column type description
-                # databricks-sql-connector does not provide built-in output handler nor databricks provide simple
-                # built-in function to do the transformation meeting our snowflake table requirement
-                # from nd.array to list
-                array_column_indices = []
-                for idx, (_, column_type, _) in enumerate(schema_info):
-                    if column_type.startswith("array<"):
-                        array_column_indices.append(idx)
+                    # Find which columns are array types based on column type description
+                    # databricks-sql-connector does not provide built-in output handler nor databricks provide simple
+                    # built-in function to do the transformation meeting our snowflake table requirement
+                    # from nd.array to list
+                    array_column_indices = []
+                    for idx, (_, column_type, _) in enumerate(schema_info):
+                        if column_type.startswith("array<"):
+                            array_column_indices.append(idx)
 
-                # Execute the actual query
-                cursor.execute(query)
-                while True:
-                    rows = cursor.fetchmany(fetch_size)
-                    if not rows:
-                        break
-                    processed_rows = []
-                    for row in rows:
-                        processed_row = list(row)
-                        # Handle array columns - convert ndarray to list
-                        for idx in array_column_indices:
-                            if (
-                                idx < len(processed_row)
-                                and processed_row[idx] is not None
-                            ):
-                                processed_row[idx] = processed_row[idx].tolist()
+                    # Execute the actual query
+                    cursor.execute(query)
+                    while True:
+                        rows = cursor.fetchmany(fetch_size)
+                        if not rows:
+                            break
+                        processed_rows = []
+                        for row in rows:
+                            processed_row = list(row)
+                            # Handle array columns - convert ndarray to list
+                            for idx in array_column_indices:
+                                if (
+                                    idx < len(processed_row)
+                                    and processed_row[idx] is not None
+                                ):
+                                    processed_row[idx] = processed_row[idx].tolist()
 
-                        processed_rows.append(tuple(processed_row))
-                    yield from processed_rows
+                            processed_rows.append(tuple(processed_row))
+                        yield from processed_rows
+                finally:
+                    # The cursor and the connection refer to each other, so an open connection would wait for the
+                    # garbage collector. Its __del__ can submit telemetry to a thread pool, which deadlocks when the
+                    # collector runs while a task is being submitted to any other thread pool.
+                    try:
+                        conn.close()
+                    except Exception as exc:
+                        logger.debug(
+                            f"Failed to close connection after reading data due to error: {exc!r}"
+                        )
 
         return UDTFIngestion
 
