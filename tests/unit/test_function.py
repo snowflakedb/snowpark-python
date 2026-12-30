@@ -559,6 +559,27 @@ def test_search_ip_wildcard_and_empty_sql():
             search_ip(empty, "1.2.3.4")
 
 
+def test_ipaddress_functions_do_not_block_projection_merge():
+    from snowflake.snowpark._internal.select_projection_complexity_utils import (
+        has_invalid_projection_merge_functions,
+    )
+    from snowflake.snowpark.functions import (
+        ipaddress_trunc,
+        parse_ip,
+        search_ip,
+        to_ipaddress,
+    )
+
+    for c in (
+        to_ipaddress("a"),
+        ipaddress_trunc(to_ipaddress("a"), 24),
+        parse_ip("a", "inet", True),
+        search_ip("a", "1.2.3.4"),
+        search_ip(["a", "b"], "1.2.3.4"),
+    ):
+        assert not has_invalid_projection_merge_functions([c._expression])
+
+
 def test_vector_truncate_negative():
     with pytest.raises(TypeError, match="'VECTOR_TRUNCATE' expected Column or str"):
         vector_truncate(1, 2)

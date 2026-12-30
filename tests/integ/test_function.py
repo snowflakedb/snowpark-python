@@ -3250,6 +3250,27 @@ def test_search_ip_wildcard_and_empty(session):
             search_ip(empty, "192.0.2.146")
 
 
+@_NO_LOCAL_TESTING_IP
+def test_search_ip_df_star_after_removing_columns(session):
+    from snowflake.snowpark.functions import search_ip
+
+    # df["*"] searches only the current columns. The removed column "c" has the address in
+    # the row where "a" doesn't, so searching it as well would change both results.
+    table_name = Utils.random_table_name()
+    session.create_dataframe(
+        [["192.0.2.1", "198.51.100.7"], ["198.51.100.7", "x"]], schema=["a", "c"]
+    ).write.save_as_table(table_name, table_type="temporary")
+    table = session.table(table_name)
+    for df in (table.select("a"), table.drop("c")):
+        found = search_ip(df["*"], "198.51.100.7")
+        assert df.filter(found).collect() == [Row("198.51.100.7")]
+        assert df.sort(found.desc()).collect() == [
+            Row("198.51.100.7"),
+            Row("192.0.2.1"),
+        ]
+        assert df.sort(found).collect() == [Row("192.0.2.1"), Row("198.51.100.7")]
+
+
 def test_try_to_timestamp(session, local_testing_mode):
     df = _str_df(session, [["2024-01-15 10:30:45"], ["garbage"], [None]], "a")
     ntz = datetime.datetime(2024, 1, 15, 10, 30, 45)

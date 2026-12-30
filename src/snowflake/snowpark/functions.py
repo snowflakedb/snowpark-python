@@ -7032,6 +7032,12 @@ def to_ipaddress(e: ColumnOrName, _emit_ast: bool = True) -> Column:
         The Snowflake Python connector reports IPADDRESS values as strings, so the result of this
         function is a ``str`` in :meth:`DataFrame.collect` and an ``object`` column in ``to_pandas``.
 
+        For the same reason, when :meth:`DataFrameWriter.save_as_table` creates or replaces a table, and in
+        :meth:`DataFrame.cache_result`, the result is stored in a string column. Strings are ordered and compared
+        as text, so ``192.0.2.100`` sorts before ``192.0.2.9``, and an IPv6 address no longer equals the same address
+        written in another form. To keep the IPADDRESS type, append to an existing table that has an IPADDRESS
+        column, or call ``to_ipaddress`` again on the stored column.
+
     Example::
 
         >>> df = session.create_dataframe(["192.0.2.1", "2001:0db8:0000:0000:0000:0000:0000:0001"], schema=["a"])
@@ -7146,11 +7152,20 @@ def search_ip(
     """
     Returns TRUE if the IP address in ``search_string`` (an IPv4 or IPv6 address, or a CIDR range) is found in
     any of the ``search_data`` columns (VARCHAR, VARIANT, ARRAY or OBJECT), FALSE otherwise, and NULL if either
-    argument is NULL. Raises an error if ``search_string`` is not a valid IP address.
+    argument is NULL. With several columns, the result is NULL if no column matches and at least one of them is
+    NULL. Raises an error if ``search_string`` is not a valid IP address.
+
+    Note:
+        IPADDRESS columns, such as the result of :func:`to_ipaddress`, are not searched: they are ignored if there
+        are other columns to search, and raise an error otherwise. Convert them with :func:`to_varchar` first, for
+        example ``search_ip(to_varchar("ip"), "192.0.2.0/24")``.
 
     Args:
         search_data: A column (or column name), a list / tuple of columns / column names to search,
-            or ``"*"`` to search all supported columns.
+            or ``"*"`` to search all supported columns. In :meth:`DataFrame.filter` and :meth:`DataFrame.sort`,
+            ``"*"`` can also search columns that were removed from the DataFrame, for example with
+            :meth:`DataFrame.select` or :meth:`DataFrame.drop`. Use ``df["*"]`` to search only the current
+            columns of ``df``.
         search_string: The IP address or CIDR range to search for. It has to be a string literal.
 
     Example::

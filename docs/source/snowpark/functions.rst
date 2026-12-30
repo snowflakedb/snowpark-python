@@ -535,7 +535,6 @@ Functions
     st_geometryfromwkb
     st_geometryfromwkt
     strtok
-    to_ipaddress
     try_base64_decode_binary
     try_base64_decode_string
     try_hex_decode_binary
@@ -566,6 +565,7 @@ Functions
     to_file
     to_geography
     to_geometry
+    to_ipaddress
     to_json
     to_object
     to_time
