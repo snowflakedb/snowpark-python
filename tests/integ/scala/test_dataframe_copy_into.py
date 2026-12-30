@@ -1762,3 +1762,37 @@ def test_copy_into_table_match_by_column_name_argument_with_transformations(
             )
     finally:
         Utils.drop_table(session, table_name)
+
+
+@pytest.mark.parametrize(
+    "reader_option, value, kwargs, truncated",
+    [
+        ("TRUNCATECOLUMNS", True, {"enforce_length": True}, False),
+        ("TRUNCATECOLUMNS", False, {"ENFORCE_LENGTH": False}, True),
+        ("ENFORCE_LENGTH", True, {"truncatecolumns": True}, True),
+        ("ENFORCE_LENGTH", False, {"TRUNCATECOLUMNS": False}, False),
+    ],
+)
+def test_copy_into_table_length_option_kwarg_overrides_reader_option(
+    session, tmp_stage_name1, reader_option, value, kwargs, truncated
+):
+    stage_file = f"@{tmp_stage_name1}/{test_file_csv}"
+    table_name = Utils.random_name_for_temp_object(TempObjectType.TABLE)
+    Utils.create_table(session, table_name, "a int, b string(2), c double")
+    try:
+        df = (
+            session.read.schema(user_schema)
+            .option(reader_option, value)
+            .csv(stage_file)
+        )
+        if truncated:
+            df.copy_into_table(table_name, **kwargs)
+            Utils.check_answer(
+                session.table(table_name), [Row(1, "on", 1.2), Row(2, "tw", 2.2)]
+            )
+        else:
+            with pytest.raises(SnowparkSQLException, match="exceeded by string"):
+                df.copy_into_table(table_name, **kwargs)
+            assert session.table(table_name).count() == 0
+    finally:
+        Utils.drop_table(session, table_name)
