@@ -3420,6 +3420,17 @@ def test_sys_context_functions(session):
     assert [(type(v), v) for v in uncast] == [(type(v), v) for v in expected]
     assert str(uncast[0]).upper() == "TRUE"
 
+    # a single role in SNOWFLAKE$CURRENT can be a column
+    roles = session.create_dataframe([["PUBLIC"], ["NO_SUCH_ROLE_X"]], schema=["r"])
+    activated = sys_context("SNOWFLAKE$CURRENT", "IS_ROLE_ACTIVATED", col("r")).cast(
+        "boolean"
+    )
+    Utils.check_answer(
+        roles.select("r", activated),
+        [Row("PUBLIC", True), Row("NO_SUCH_ROLE_X", False)],
+    )
+    Utils.check_answer(roles.filter(activated), [Row("PUBLIC")])
+
     # session variables return the previous value
     namespace = f"snowpark_ns_{Utils.random_alphanumeric_str(6)}"
     first = df.select(set_sys_context(namespace, "k", "v1")).collect()
@@ -3428,6 +3439,12 @@ def test_sys_context_functions(session):
     assert second[0][0] == "v1"
     assert df.select(sys_context(namespace, "k")).collect()[0][0] == "v2"
     assert df.select(getvariable(f"{namespace}.k")).collect()[0][0] == "v2"
+    assert df.select(sys_context(namespace, "K")).collect()[0][0] is None
+    third = df.select(set_sys_context(namespace, "k", None)).collect()
+    assert third[0][0] == "v2"
+    assert df.select(sys_context(namespace, "k")).collect()[0][0] is None
+    with pytest.raises(SnowparkSQLException, match="reserved"):
+        df.select(set_sys_context("SNOWFLAKE$NO_SUCH_NS", "k", "v")).collect()
 
     # without a namespace, the key is the whole name of the session variable
     variable = f"snowpark_var_{Utils.random_alphanumeric_str(6)}"
@@ -3452,10 +3469,9 @@ def test_sys_context_functions(session):
     with pytest.raises(SnowparkSQLException):
         df.select(set_sys_context("SNOWFLAKE$SESSION_ATTRIBUTES", attr, "y")).collect()
 
-    assert (
-        df.select(is_organization_user_group_in_session("PUBLIC")).collect()[0][0]
-        is False
-    )
+    for role in ("PUBLIC", lit("PUBLIC")):
+        group = df.select(is_organization_user_group_in_session(role)).collect()
+        assert group[0][0] is False
 
     # strings are literals, not column names, and are escaped. An instance that does not
     # exist is an error, which shows the call is generated correctly

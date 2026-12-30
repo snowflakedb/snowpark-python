@@ -501,17 +501,17 @@ def is_instance_role_in_session(
     _emit_ast: bool = True,
 ) -> Column:
     """
-    Returns True if the active primary or secondary roles of the current session inherit the specified
-    instance role; otherwise, returns False. It is an error, not False, if the instance does not exist or
-    its class does not define the instance role.
+    Returns True if the active primary or secondary roles of the session inherit the specified instance role,
+    otherwise False. It is an error, not False, if the instance does not exist, the roles have no privilege on
+    it, or its class does not define the instance role.
+
+    The arguments must be constants: Python strings (sent as string literals) or expressions such as
+    ``lit("user")``.
 
     Args:
         instance_name: The (qualified) name of the instance of a class.
-        instance_role_name: The name of the instance role. Each class defines its own instance roles, for
-            example ``user`` for ``SNOWFLAKE.ML.ANOMALY_DETECTION``.
-
-    Snowflake requires both arguments to be constants. A Python string is sent as a string literal (not as a
-    column name); a :class:`~snowflake.snowpark.Column` must be a constant expression such as ``lit(...)``.
+        instance_role_name: The name of an instance role that the class defines, for example ``user`` for
+            ``SNOWFLAKE.ML.ANOMALY_DETECTION``.
 
     Example::
 
@@ -524,14 +524,17 @@ def is_instance_role_in_session(
 
 
 @publicapi
-def is_organization_user_group_in_session(role: str, _emit_ast: bool = True) -> Column:
+def is_organization_user_group_in_session(
+    role: Union[str, Column], _emit_ast: bool = True
+) -> Column:
     """
-    Returns True if the active primary or secondary roles of the current session inherit the specified role
-    and the role is linked to an organization user group; otherwise, returns False.
+    Returns True if the active primary or secondary roles of the session inherit the specified role and the
+    role is linked to an organization user group, otherwise False. The result is NULL in a shared object, such
+    as a secure view, in a data sharing consumer account.
 
     Args:
-        role: The role name, matching the case in which Snowflake stores it. Snowflake requires a constant,
-            so a Python string is sent as a string literal and columns are not supported.
+        role: The role name, in the case in which Snowflake stores it. It must be a constant: a Python string
+            (sent as a string literal) or an expression such as ``lit("ANALYST")``.
 
     Example::
 
@@ -550,27 +553,22 @@ def sys_context(
     _emit_ast: bool = True,
 ) -> Column:
     """
-    Returns the value of a property, or the result of a function, in a ``SNOWFLAKE$...`` context namespace
-    (for example ``SNOWFLAKE$SESSION``, ``SNOWFLAKE$ENVIRONMENT`` or ``SNOWFLAKE$SESSION_ATTRIBUTES``).
-    Without ``args`` the property is retrieved; with ``args`` the function is called with them, for example
-    ``sys_context("SNOWFLAKE$SESSION", "IS_ROLE_ACTIVATED", "PUBLIC")``.
-    It also reads the session attributes and session variables that :func:`set_sys_context` sets.
+    Returns the value of a property, or with ``args`` the result of a function, in a ``SNOWFLAKE$...``
+    namespace such as ``SNOWFLAKE$SESSION`` or ``SNOWFLAKE$ENVIRONMENT``. It also reads the session attributes
+    and session variables that :func:`set_sys_context` sets.
 
-    The type of the result depends on the property or function. Most return a VARCHAR. Some, such as
-    ``IS_ROLE_ACTIVATED`` and ``ID`` of ``SNOWFLAKE$SESSION``, return a BOOLEAN or NUMBER, or a VARCHAR in
-    accounts that don't have the 2026_06 behavior change bundle. A cast, for example ``.cast("boolean")``,
-    works in both cases, unless the result is NULL: Snowflake can then fail with "NULL result in a
-    non-nullable column" if the result already has the type it is cast to.
+    The arguments must be constants: Python strings (sent as string literals) or expressions such as
+    ``lit("ROLE")``. Only some functions accept a column in ``args``, for example ``IS_ROLE_ACTIVATED`` of
+    ``SNOWFLAKE$CURRENT`` with a single role.
+
+    Most results are VARCHAR. Some, such as ``IS_ROLE_ACTIVATED`` and ``ID`` of ``SNOWFLAKE$SESSION``, are
+    BOOLEAN or NUMBER in accounts with the 2026_06 behavior change bundle. A cast such as ``.cast("boolean")``
+    works for both, but a NULL that already has that type can fail with "NULL result in a non-nullable column".
 
     Args:
-        namespace: The name of the context namespace. A Python string is sent as a string literal. ``None``
-            (NULL) reads the session variable named by ``property_or_function``, without a namespace prefix.
+        namespace: The namespace, or ``None`` to read a session variable that has no namespace prefix.
         property_or_function: The name of the property, function, session attribute or session variable.
-            A Python string is sent as a string literal.
-        args: Arguments of the function. Python strings are sent as string literals.
-
-    Snowflake requires all arguments to be constants, so a :class:`~snowflake.snowpark.Column` must be a
-    constant expression such as ``lit(...)``; referencing a column is an error.
+        args: The arguments of the function.
 
     Example::
 
@@ -589,39 +587,36 @@ def sys_context(
 def set_sys_context(
     namespace: Optional[Union[str, Column]],
     key: Union[str, Column],
-    value: Union[str, Column],
+    value: Optional[Union[str, Column]],
     _emit_ast: bool = True,
 ) -> Column:
     """
-    Sets a context value. With the ``SNOWFLAKE$SESSION_ATTRIBUTES`` namespace the value is an immutable session
-    attribute (setting an existing attribute fails) that can be read with :func:`sys_context`, and the result
-    is always NULL. With any other namespace the value is stored as a session variable and the previous value
-    (or NULL) is returned. Namespaces and keys are case-sensitive.
+    Sets a session attribute or a session variable, which :func:`sys_context` can read:
+
+    - In the ``SNOWFLAKE$SESSION_ATTRIBUTES`` namespace, it sets a session attribute and returns NULL. Setting
+      an existing attribute again is an error.
+    - In any other namespace, it sets the session variable ``<namespace>.<key>`` and returns the previous value
+      or NULL. Other namespaces that start with ``SNOWFLAKE$`` are reserved.
+
+    The arguments must be constant strings: Python strings (sent as string literals) or expressions such as
+    ``lit("v1")``. Columns, numbers and casts such as ``lit("v1").cast("string")`` are errors.
 
     Args:
-        namespace: The namespace. A Python string is sent as a string literal. Except for
-            ``SNOWFLAKE$SESSION_ATTRIBUTES``, it is the prefix of the session variable name: namespace
-            ``"myns"`` and key ``"mykey"`` set the variable ``myns.mykey``. With ``None`` (NULL) there is no
-            prefix, so ``key`` is the whole name of the session variable.
-        key: The attribute or variable name. A Python string is sent as a string literal.
-        value: The value, a Python string (sent as a string literal) or a constant string expression such as
-            ``lit("v1")``.
-
-    Snowflake requires all arguments to be constant strings. Referencing a column is an error, and so are
-    numbers and casts, for example ``lit(5)`` or ``lit("v1").cast("string")``.
+        namespace: The namespace, or ``None`` for a session variable without a prefix. The prefix of a session
+            variable is case-sensitive.
+        key: The case-sensitive name of the attribute or variable.
+        value: The value, or ``None`` to set it to NULL.
 
     Note:
-        This function has a side effect, so set the value with a dedicated query, for example
-        ``session.create_dataframe([1]).select(set_sys_context(...)).collect()``, or with
-        ``session.sql("CALL SET_SYS_CONTEXT(...)").collect()``, and do not build further on that DataFrame:
+        This function has a side effect. Run it in its own query, for example
+        ``session.create_dataframe([1]).select(set_sys_context(...)).collect()``, and do not build further on
+        that DataFrame:
 
-        - Like any unused column, the call can be removed from the generated SQL, in which case nothing is
-          set. For example, ``df.select(set_sys_context(...).alias("x"), "a").select("a")`` does not set it.
-        - Snowflake sets the value when it compiles a statement that contains the call, even if no row
-          evaluates it (for example with ``limit(0)``). Reading the schema of the DataFrame also compiles it.
-          As a result, operations that read the schema before running the query, such as
-          :meth:`DataFrame.cache_result`, fail for ``SNOWFLAKE$SESSION_ATTRIBUTES`` because the attribute
-          is already set, and for other namespaces the returned "previous" value can be the new one.
+        - If a later ``select`` drops the column, the call can be removed from the SQL and nothing is set.
+        - Snowflake sets the value when it compiles the query, even if no row evaluates it or only the schema is
+          read. Operations that read the schema first, such as
+          :meth:`~snowflake.snowpark.DataFrame.cache_result`, therefore fail for a session attribute, and can
+          return the new value as the previous one for a session variable.
 
     Example::
 
