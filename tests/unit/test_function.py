@@ -13,10 +13,16 @@ from snowflake.snowpark._internal.analyzer.table_function import (
     NamedArgumentsTableFunction,
     PosArgumentsTableFunction,
 )
+from snowflake.snowpark._internal.select_projection_complexity_utils import (
+    has_invalid_projection_merge_functions,
+)
 from snowflake.snowpark.functions import (
     bitmap_absolute_position,
     bitmap_and,
     bitmap_and_agg,
+    bitmap_bit_position,
+    bitmap_bucket_number,
+    bitmap_construct_agg,
     bitmap_count,
     bitmap_or,
     bitmap_or_agg,
@@ -608,11 +614,13 @@ def test_bitmap_functions_expression(func, args):
 def test_bitmap_to_array_bucket_number_sql():
     assert _analyze_sql(bitmap_to_array("a")) == """bitmap_to_array("A")"""
     assert _analyze_sql(bitmap_to_array("a", 2)) == """bitmap_to_array("A", 2)"""
+    # 0 is a valid bucket, not a missing argument
+    assert _analyze_sql(bitmap_to_array("a", 0)) == """bitmap_to_array("A", 0)"""
     assert _analyze_sql(bitmap_to_array("a", "b")) == """bitmap_to_array("A", "B")"""
     assert (
         _analyze_sql(bitmap_to_array("a", col("b"))) == """bitmap_to_array("A", "B")"""
     )
-    with pytest.raises(TypeError):
+    with pytest.raises(TypeError, match="expected Column, int or str"):
         bitmap_to_array("a", 1.5)
 
 
@@ -630,8 +638,24 @@ def test_bitmap_absolute_position_sql():
         == """bitmap_absolute_position(2, 0)"""
     )
     for args in [(1.5, "b"), ("a", 1.5), (None, "b"), ("a", None)]:
-        with pytest.raises(TypeError):
+        with pytest.raises(TypeError, match="expected Column, int or str"):
             bitmap_absolute_position(*args)
+
+
+def test_bitmap_functions_projection_merge():
+    # Scalar bitmap functions don't block merging nested projections; aggregates do
+    for column in [
+        bitmap_absolute_position("a", "b"),
+        bitmap_and("a", "b"),
+        bitmap_bit_position("a"),
+        bitmap_bucket_number("a"),
+        bitmap_count("a"),
+        bitmap_or("a", "b"),
+        bitmap_to_array("a", 2),
+    ]:
+        assert not has_invalid_projection_merge_functions([column._expression])
+    for func in (bitmap_construct_agg, bitmap_and_agg, bitmap_or_agg):
+        assert has_invalid_projection_merge_functions([func("a")._expression])
 
 
 def test_bitmap_functions_ast_records_arguments_as_passed():

@@ -3354,24 +3354,19 @@ def test_bitmap_distinct_count_rollup(session):
     bitmaps = df.group_by("g", bitmap_bucket_number("v").alias("bucket")).agg(
         bitmap_construct_agg(bitmap_bit_position("v")).alias("bm")
     )
-    per_group = bitmaps.group_by("g", "bucket").agg(bitmap_or_agg("bm").alias("bm"))
-    # distinct count per bucket across groups, summed
-    result = (
-        per_group.group_by("bucket")
-        .agg(bitmap_or_agg("bm").alias("bm"))
-        .select(bitmap_count("bm").alias("cnt"))
-        .order_by("cnt")
+    counts = (
+        bitmaps.group_by("bucket")
+        .agg(
+            bitmap_count(bitmap_or_agg("bm")).alias("or_count"),
+            bitmap_count(bitmap_and_agg("bm")).alias("and_count"),
+        )
+        .order_by("bucket")
         .collect()
     )
-    assert [r["CNT"] for r in result] == [1, 3]
-    and_result = (
-        per_group.group_by("bucket")
-        .agg(bitmap_and_agg("bm").alias("bm"))
-        .select(bitmap_count("bm").alias("cnt"))
-        .order_by("cnt")
-        .collect()
-    )
-    assert [r["CNT"] for r in and_result] == [1, 1]
+    # bucket 1: "x" has 1, 2, 3 and "y" has 3; bucket 2: only "y" has a bitmap (32769)
+    assert counts == [Row(1, 3, 1), Row(2, 1, 1)]
+    # the OR counts of all buckets add up to the number of distinct values
+    assert sum(r["OR_COUNT"] for r in counts) == 4
 
 
 @_NO_LOCAL_TESTING_FILE

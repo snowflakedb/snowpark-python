@@ -12071,14 +12071,10 @@ def bitmap_absolute_position(
         if _emit_ast
         else None
     )
-    args = [
-        lit(arg, _emit_ast=False)
-        if isinstance(arg, int)
-        else _to_col_if_str(arg, "bitmap_absolute_position")
-        for arg in (bucket_number, relative_position)
-    ]
+    bucket = _to_col_if_str_or_int(bucket_number, "bitmap_absolute_position")
+    position = _to_col_if_str_or_int(relative_position, "bitmap_absolute_position")
     return _call_function(
-        "bitmap_absolute_position", *args, _ast=ast, _emit_ast=_emit_ast
+        "bitmap_absolute_position", bucket, position, _ast=ast, _emit_ast=_emit_ast
     )
 
 
@@ -12210,11 +12206,7 @@ def bitmap_to_array(
     )
     args = [_to_col_if_str(bitmap, "bitmap_to_array")]
     if bucket_number is not None:
-        args.append(
-            lit(bucket_number, _emit_ast=False)
-            if isinstance(bucket_number, int)
-            else _to_col_if_str(bucket_number, "bitmap_to_array")
-        )
+        args.append(_to_col_if_str_or_int(bucket_number, "bitmap_to_array"))
     return _call_function("bitmap_to_array", *args, _ast=ast, _emit_ast=_emit_ast)
 
 
