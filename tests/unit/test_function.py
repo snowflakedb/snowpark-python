@@ -559,6 +559,20 @@ def test_search_ip_wildcard_and_empty_sql():
             search_ip(empty, "1.2.3.4")
 
 
+def test_ipaddress_functions_ast_records_arguments_as_passed():
+    from snowflake.snowpark.functions import parse_ip, search_ip
+
+    # Other unit tests disable AST globally; force emission for this test.
+    column = parse_ip("a", "inet", True, _emit_ast=True)
+    assert _ast_pos_and_named(column) == (["string_val", "string_val", "bool_val"], [])
+    assert column._ast.apply_expr.pos_args[2].bool_val.v is True
+
+    column = search_ip(["a", "b"], "1.2.3.4", _emit_ast=True)
+    assert _ast_pos_and_named(column) == (["list_val", "string_val"], [])
+    searched = column._ast.apply_expr.pos_args[0].list_val.vs
+    assert [v.string_val.v for v in searched] == ["a", "b"]
+
+
 def test_ipaddress_functions_do_not_block_projection_merge():
     from snowflake.snowpark._internal.select_projection_complexity_utils import (
         has_invalid_projection_merge_functions,
