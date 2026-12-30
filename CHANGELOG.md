@@ -13,10 +13,16 @@
   - `try_to_uuid`
   - `fl_filter_pages`
   - `format_string_template`
+  - `build_scoped_file_url`
+  - `get_presigned_url`
+  - `get_relative_path`
+  - `get_absolute_path`
+  - `get_stage_location`
   - `search`
   - `strtok_split_to_table`
   - `ai_summarize`
 - `to_file` now accepts an optional second argument `relative_path` for the `(stage_name, relative_path)` form, and a `dict` literal for the metadata-object form.
+- `build_stage_file_url` now accepts a `Column` for `relative_file_path`, for example the `RELATIVE_PATH` column of `Session.directory()`.
 - Added Python custom data sources (private preview), following PySpark's Python Data Source API. Implement `snowflake.snowpark.datasource.DataSource` and `DataSourceReader`, register the data source with `Session.datasource.register()`, and read it with `session.read.format(...).load()`. `read()` runs on the client by default, or inside Snowflake in a UDTF when the `snowpark.external_access_integration` option is set. Custom data sources are not supported in local testing.
 
 #### Improvements
