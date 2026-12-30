@@ -12125,18 +12125,51 @@ def bitmap_or_agg(bitmap: ColumnOrName, _emit_ast: bool = True) -> Column:
 
 
 @publicapi
-def bitmap_to_array(bitmap: ColumnOrName, _emit_ast: bool = True) -> Column:
+def bitmap_to_array(
+    bitmap: ColumnOrName,
+    bucket_number: Optional[Union[ColumnOrName, int]] = None,
+    _emit_ast: bool = True,
+) -> Column:
     """
-    Returns an array of the bit positions set in the input bitmap.
+    Returns an array of the values represented by the bits set in the input bitmap. The value
+    for bit position ``p`` in bucket ``b`` is ``(b - 1) * 32768 + p + 1`` if ``b`` is positive,
+    and ``b * 32768 - p`` otherwise, which reverses :func:`bitmap_bucket_number` and
+    :func:`bitmap_bit_position`.
+
+    Args:
+        bitmap: The bitmap, for example as produced by :func:`bitmap_construct_agg`.
+        bucket_number: The bucket that the bitmap belongs to, typically computed by
+            :func:`bitmap_bucket_number`. It can be an integer, a column, or a column name.
+            If omitted, Snowflake uses bucket 1.
 
     Example::
 
-        >>> df = session.create_dataframe([1, 2, 3], schema=["a"])
-        >>> df.select(bitmap_construct_agg(bitmap_bit_position(col("a"))).alias("bitmap")).select(bitmap_to_array("bitmap").alias("arr")).collect()
-        [Row(ARR='[\\n  1,\\n  2,\\n  3\\n]')]
+        >>> df = session.create_dataframe([32769, 32770], schema=["a"])
+        >>> df = df.group_by(bitmap_bucket_number(col("a")).alias("bucket")).agg(bitmap_construct_agg(bitmap_bit_position(col("a"))).alias("bitmap"))
+        >>> df.select(bitmap_to_array("bitmap").alias("arr")).collect()
+        [Row(ARR='[\\n  1,\\n  2\\n]')]
+        >>> df.select(bitmap_to_array("bitmap", "bucket").alias("arr")).collect()
+        [Row(ARR='[\\n  32769,\\n  32770\\n]')]
+        >>> df.select(bitmap_to_array("bitmap", 3).alias("arr")).collect()
+        [Row(ARR='[\\n  65537,\\n  65538\\n]')]
     """
-    c = _to_col_if_str(bitmap, "bitmap_to_array")
-    return _call_function("bitmap_to_array", c, _emit_ast=_emit_ast)
+    # Build AST here to record `bucket_number` as passed (int, str, Column or omitted).
+    ast = (
+        build_function_expr(
+            "bitmap_to_array",
+            [bitmap] if bucket_number is None else [bitmap, bucket_number],
+        )
+        if _emit_ast
+        else None
+    )
+    args = [_to_col_if_str(bitmap, "bitmap_to_array")]
+    if bucket_number is not None:
+        args.append(
+            lit(bucket_number, _emit_ast=False)
+            if isinstance(bucket_number, int)
+            else _to_col_if_str(bucket_number, "bitmap_to_array")
+        )
+    return _call_function("bitmap_to_array", *args, _ast=ast, _emit_ast=_emit_ast)
 
 
 @publicapi

@@ -3345,6 +3345,79 @@ def file_stage(session, resources_path):
 
 
 @_NO_LOCAL_TESTING_FILE
+def test_bitmap_distinct_count_rollup(session):
+    # values span two buckets (bucket size is 32768); 3 is duplicated
+    df = session.create_dataframe(
+        [[1, "x"], [2, "x"], [3, "x"], [3, "y"], [32769, "y"]], schema=["v", "g"]
+    )
+    bitmaps = df.group_by("g", bitmap_bucket_number("v").alias("bucket")).agg(
+        bitmap_construct_agg(bitmap_bit_position("v")).alias("bm")
+    )
+    per_group = bitmaps.group_by("g", "bucket").agg(bitmap_or_agg("bm").alias("bm"))
+    # distinct count per bucket across groups, summed
+    result = (
+        per_group.group_by("bucket")
+        .agg(bitmap_or_agg("bm").alias("bm"))
+        .select(bitmap_count("bm").alias("cnt"))
+        .order_by("cnt")
+        .collect()
+    )
+    assert [r["CNT"] for r in result] == [1, 3]
+    and_result = (
+        per_group.group_by("bucket")
+        .agg(bitmap_and_agg("bm").alias("bm"))
+        .select(bitmap_count("bm").alias("cnt"))
+        .order_by("cnt")
+        .collect()
+    )
+    assert [r["CNT"] for r in and_result] == [1, 1]
+
+
+@_NO_LOCAL_TESTING_FILE
+def test_bitmap_and_or_to_array(session):
+    df = session.create_dataframe([[1, 2], [2, 3]], schema=["a", "b"])
+    df = df.select(
+        bitmap_construct_agg(bitmap_bit_position("a")).alias("b1"),
+        bitmap_construct_agg(bitmap_bit_position("b")).alias("b2"),
+    )
+    row = df.select(
+        bitmap_to_array(bitmap_and("b1", "b2")).alias("and_arr"),
+        bitmap_to_array(bitmap_or(col("b1"), col("b2"))).alias("or_arr"),
+        bitmap_count("b1").alias("cnt"),
+    ).collect()[0]
+    assert json.loads(row["AND_ARR"]) == [2]
+    assert json.loads(row["OR_ARR"]) == [1, 2, 3]
+    assert row["CNT"] == 2
+
+
+@_NO_LOCAL_TESTING_FILE
+def test_bitmap_to_array_bucket_number(session):
+    values = [-32769, -1, 0, 1, 32768, 32769, 100000]
+    df = session.create_dataframe(values, schema=["v"])
+    bitmaps = df.group_by(bitmap_bucket_number("v").alias("bucket")).agg(
+        bitmap_construct_agg(bitmap_bit_position("v")).alias("bm")
+    )
+    # passing the bucket as a column name or Column restores the original values
+    for bucket in ("bucket", col("bucket")):
+        rows = bitmaps.select(bitmap_to_array("bm", bucket).alias("arr")).collect()
+        assert sorted(v for r in rows for v in json.loads(r["ARR"])) == values
+
+    # a constant bucket, and the default (bucket 1) when omitted
+    row = (
+        bitmaps.filter(col("bucket") == 2)
+        .select(
+            bitmap_to_array("bm").alias("default"),
+            bitmap_to_array("bm", 1).alias("one"),
+            bitmap_to_array("bm", 3).alias("three"),
+        )
+        .collect()[0]
+    )
+    assert json.loads(row["DEFAULT"]) == [1]
+    assert json.loads(row["ONE"]) == [1]
+    assert json.loads(row["THREE"]) == [65537]
+
+
+@_NO_LOCAL_TESTING_FILE
 @pytest.mark.parametrize("func", [to_file, try_to_file])
 def test_to_file_forms(session, file_stage, func):
 
@@ -3422,49 +3495,3 @@ def test_fl_filter_pages_columns(session, file_stage):
     f = fl_filter_pages(to_file(col("path")), col("pages"))
     result = df.select(ai_parse_document(f, mode="OCR").alias("r")).collect()
     assert json.loads(result[0][0])["metadata"]["processedPageCount"] == 1
-
-
-@_NO_LOCAL_TESTING_FILE
-def test_bitmap_distinct_count_rollup(session):
-    # values span two buckets (bucket size is 32768); 3 is duplicated
-    df = session.create_dataframe(
-        [[1, "x"], [2, "x"], [3, "x"], [3, "y"], [32769, "y"]], schema=["v", "g"]
-    )
-    bitmaps = df.group_by("g", bitmap_bucket_number("v").alias("bucket")).agg(
-        bitmap_construct_agg(bitmap_bit_position("v")).alias("bm")
-    )
-    per_group = bitmaps.group_by("g", "bucket").agg(bitmap_or_agg("bm").alias("bm"))
-    # distinct count per bucket across groups, summed
-    result = (
-        per_group.group_by("bucket")
-        .agg(bitmap_or_agg("bm").alias("bm"))
-        .select(bitmap_count("bm").alias("cnt"))
-        .order_by("cnt")
-        .collect()
-    )
-    assert [r["CNT"] for r in result] == [1, 3]
-    and_result = (
-        per_group.group_by("bucket")
-        .agg(bitmap_and_agg("bm").alias("bm"))
-        .select(bitmap_count("bm").alias("cnt"))
-        .order_by("cnt")
-        .collect()
-    )
-    assert [r["CNT"] for r in and_result] == [1, 1]
-
-
-@_NO_LOCAL_TESTING_FILE
-def test_bitmap_and_or_to_array(session):
-    df = session.create_dataframe([[1, 2], [2, 3]], schema=["a", "b"])
-    df = df.select(
-        bitmap_construct_agg(bitmap_bit_position("a")).alias("b1"),
-        bitmap_construct_agg(bitmap_bit_position("b")).alias("b2"),
-    )
-    row = df.select(
-        bitmap_to_array(bitmap_and("b1", "b2")).alias("and_arr"),
-        bitmap_to_array(bitmap_or(col("b1"), col("b2"))).alias("or_arr"),
-        bitmap_count("b1").alias("cnt"),
-    ).collect()[0]
-    assert json.loads(row["AND_ARR"]) == [2]
-    assert json.loads(row["OR_ARR"]) == [1, 2, 3]
-    assert row["CNT"] == 2

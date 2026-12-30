@@ -587,6 +587,34 @@ def test_ilike_sql():
     )
 
 
+@pytest.mark.parametrize(
+    "func, args",
+    [
+        (bitmap_count, ("a",)),
+        (bitmap_and, ("a", "b")),
+        (bitmap_or, ("a", "b")),
+        (bitmap_and_agg, ("a",)),
+        (bitmap_or_agg, ("a",)),
+        (bitmap_to_array, ("a",)),
+    ],
+)
+def test_bitmap_functions_expression(func, args):
+    expr = func(*args)._expression
+    assert expr.name == func.__name__
+    assert len(expr.children) == len(args)
+
+
+def test_bitmap_to_array_bucket_number_sql():
+    assert _analyze_sql(bitmap_to_array("a")) == """bitmap_to_array("A")"""
+    assert _analyze_sql(bitmap_to_array("a", 2)) == """bitmap_to_array("A", 2)"""
+    assert _analyze_sql(bitmap_to_array("a", "b")) == """bitmap_to_array("A", "B")"""
+    assert (
+        _analyze_sql(bitmap_to_array("a", col("b"))) == """bitmap_to_array("A", "B")"""
+    )
+    with pytest.raises(TypeError):
+        bitmap_to_array("a", 1.5)
+
+
 def test_like_any_all_sql():
     assert (
         _analyze_sql(col("a").like_any("x%", "%y")) == """"A" LIKE ANY ('x%', '%y')"""
@@ -636,20 +664,3 @@ def test_strtok_split_to_table_call():
     assert tf.name == "strtok_split_to_table"
     assert len(tf.arguments) == 2
     assert len(strtok_split_to_table("a").arguments) == 1
-
-
-@pytest.mark.parametrize(
-    "func, args",
-    [
-        (bitmap_count, ("a",)),
-        (bitmap_and, ("a", "b")),
-        (bitmap_or, ("a", "b")),
-        (bitmap_and_agg, ("a",)),
-        (bitmap_or_agg, ("a",)),
-        (bitmap_to_array, ("a",)),
-    ],
-)
-def test_bitmap_functions_expression(func, args):
-    expr = func(*args)._expression
-    assert expr.name == func.__name__
-    assert len(expr.children) == len(args)

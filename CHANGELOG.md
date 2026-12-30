@@ -12,16 +12,16 @@
   - `to_uuid`
   - `try_to_uuid`
   - `fl_filter_pages`
-  - `format_string_template`
-  - `search`
-  - `strtok_split_to_table`
-  - `ai_summarize`
   - `bitmap_and`
   - `bitmap_and_agg`
   - `bitmap_count`
   - `bitmap_or`
   - `bitmap_or_agg`
   - `bitmap_to_array`
+  - `format_string_template`
+  - `search`
+  - `strtok_split_to_table`
+  - `ai_summarize`
 - `to_file` now accepts an optional second argument `relative_path` for the `(stage_name, relative_path)` form, and a `dict` literal for the metadata-object form.
 - Added Python custom data sources (private preview), following PySpark's Python Data Source API. Implement `snowflake.snowpark.datasource.DataSource` and `DataSourceReader`, register the data source with `Session.datasource.register()`, and read it with `session.read.format(...).load()`. `read()` runs on the client by default, or inside Snowflake in a UDTF when the `snowpark.external_access_integration` option is set. Custom data sources are not supported in local testing.
 
