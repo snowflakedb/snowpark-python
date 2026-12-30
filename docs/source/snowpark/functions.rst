@@ -107,6 +107,7 @@ Functions
     bitand_agg
     bitor
     bitor_agg
+    bitmap_absolute_position
     bitmap_and
     bitmap_and_agg
     bitmap_bit_position

@@ -16,6 +16,7 @@ import pytest
 from snowflake.snowpark import Row
 from snowflake.snowpark.exceptions import SnowparkSQLException
 from snowflake.snowpark.functions import (
+    bitmap_absolute_position,
     bitmap_and,
     bitmap_and_agg,
     bitmap_bit_position,
@@ -3415,6 +3416,39 @@ def test_bitmap_to_array_bucket_number(session):
     assert json.loads(row["DEFAULT"]) == [1]
     assert json.loads(row["ONE"]) == [1]
     assert json.loads(row["THREE"]) == [65537]
+
+
+@_NO_LOCAL_TESTING_FILE
+def test_bitmap_absolute_position(session):
+    # both sides of every bucket edge around 0, +-32768 and 65536
+    values = [-32769, -32768, -32767, -1, 0, 1, 32767, 32768, 32769, 65536, 65537]
+    df = session.create_dataframe(values, schema=["v"]).select(
+        "v",
+        bitmap_bucket_number("v").alias("bucket"),
+        bitmap_bit_position("v").alias("pos"),
+    )
+    rows = df.select(
+        "v",
+        bitmap_absolute_position("bucket", "pos").alias("by_name"),
+        bitmap_absolute_position(col("bucket"), col("pos")).alias("by_col"),
+    ).collect()
+    assert sorted(r["V"] for r in rows) == values
+    for r in rows:
+        assert r["BY_NAME"] == r["BY_COL"] == r["V"]
+
+    # integer arguments, alone and mixed with a column (v = 1 has bucket 1, position 0)
+    row = (
+        df.filter(col("v") == 1)
+        .select(
+            bitmap_absolute_position(2, 1).alias("ints"),
+            bitmap_absolute_position(0, 5).alias("bucket_zero"),
+            bitmap_absolute_position(-1, 0).alias("bucket_negative"),
+            bitmap_absolute_position("bucket", 9).alias("name_int"),
+            bitmap_absolute_position(3, col("pos")).alias("int_col"),
+        )
+        .collect()[0]
+    )
+    assert row == Row(32770, -5, -32768, 10, 65537)
 
 
 @_NO_LOCAL_TESTING_FILE

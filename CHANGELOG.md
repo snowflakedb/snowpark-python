@@ -12,6 +12,7 @@
   - `to_uuid`
   - `try_to_uuid`
   - `fl_filter_pages`
+  - `bitmap_absolute_position`
   - `bitmap_and`
   - `bitmap_and_agg`
   - `bitmap_count`

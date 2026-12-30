@@ -11990,7 +11990,8 @@ def bit_length(e: ColumnOrName, _emit_ast: bool = True) -> Column:
 @publicapi
 def bitmap_bit_position(numeric_expr: ColumnOrName, _emit_ast: bool = True) -> Column:
     """
-    Returns the position of the first set bit (i.e., the first '1' bit) in the binary representation of the input number.
+    Returns the zero-based position of the bit that represents the input value in its bitmap. Each
+    bitmap has 32768 bits; use :func:`bitmap_bucket_number` to find the bitmap that contains the value.
 
     Example::
 
@@ -12005,9 +12006,10 @@ def bitmap_bit_position(numeric_expr: ColumnOrName, _emit_ast: bool = True) -> C
 @publicapi
 def bitmap_bucket_number(e: ColumnOrName, _emit_ast: bool = True) -> Column:
     """
-    Returns the bucket number of the input value in a bitmap index.
+    Returns the identifier ("bucket number") of the bitmap that contains the bit representing the input value.
 
-    The bucket number is a value between 1 and the number of buckets in the bitmap index.
+    Each bitmap has 32768 bits. Bucket 1 represents the values 1 to 32768, bucket 2 the values 32769 to
+    65536, and so on. Zero and negative values are in bucket 0 and below.
 
     Example::
 
@@ -12034,6 +12036,50 @@ def bitmap_construct_agg(
     """
     c = _to_col_if_str(relative_position, "bitmap_construct_agg")
     return _call_function("bitmap_construct_agg", c, _emit_ast=_emit_ast)
+
+
+@publicapi
+def bitmap_absolute_position(
+    bucket_number: Union[ColumnOrName, int],
+    relative_position: Union[ColumnOrName, int],
+    _emit_ast: bool = True,
+) -> Column:
+    """
+    Returns the value represented by a relative bit position in the bitmap of the given bucket.
+    This is the inverse of :func:`bitmap_bucket_number` and :func:`bitmap_bit_position`.
+
+    Args:
+        bucket_number: The bucket number, as returned by :func:`bitmap_bucket_number`. It can be
+            an integer, a column, or a column name.
+        relative_position: The zero-based bit position within the bucket, as returned by
+            :func:`bitmap_bit_position`. It can be an integer, a column, or a column name.
+
+    Example::
+
+        >>> df = session.create_dataframe([1, 123, 123456], schema=["a"])
+        >>> df = df.select(bitmap_bucket_number("a").alias("bucket"), bitmap_bit_position("a").alias("position"))
+        >>> df.select(bitmap_absolute_position("bucket", "position").alias("value")).collect()
+        [Row(VALUE=1), Row(VALUE=123), Row(VALUE=123456)]
+        >>> df.select(bitmap_absolute_position(2, 0).alias("value")).distinct().collect()
+        [Row(VALUE=32769)]
+    """
+    # Build AST here to record both arguments as passed (int, str or Column).
+    ast = (
+        build_function_expr(
+            "bitmap_absolute_position", [bucket_number, relative_position]
+        )
+        if _emit_ast
+        else None
+    )
+    args = [
+        lit(arg, _emit_ast=False)
+        if isinstance(arg, int)
+        else _to_col_if_str(arg, "bitmap_absolute_position")
+        for arg in (bucket_number, relative_position)
+    ]
+    return _call_function(
+        "bitmap_absolute_position", *args, _ast=ast, _emit_ast=_emit_ast
+    )
 
 
 @publicapi
@@ -12098,10 +12144,10 @@ def bitmap_and_agg(bitmap: ColumnOrName, _emit_ast: bool = True) -> Column:
 
     Example::
 
-        >>> df = session.create_dataframe([1, 2, 3], schema=["a"])
-        >>> df = df.group_by(bitmap_bucket_number(col("a")).alias("id")).agg(bitmap_construct_agg(bitmap_bit_position(col("a"))).alias("bitmap"))
+        >>> df = session.create_dataframe([["x", 1], ["x", 2], ["y", 2], ["y", 3]], schema=["g", "a"])
+        >>> df = df.group_by("g").agg(bitmap_construct_agg(bitmap_bit_position("a")).alias("bitmap"))
         >>> df.select(bitmap_count(bitmap_and_agg("bitmap")).alias("cnt")).collect()
-        [Row(CNT=3)]
+        [Row(CNT=1)]
     """
     c = _to_col_if_str(bitmap, "bitmap_and_agg")
     return _call_function("bitmap_and_agg", c, _emit_ast=_emit_ast)
@@ -12115,8 +12161,8 @@ def bitmap_or_agg(bitmap: ColumnOrName, _emit_ast: bool = True) -> Column:
 
     Example::
 
-        >>> df = session.create_dataframe([1, 2, 3, 3], schema=["a"])
-        >>> df = df.group_by(bitmap_bucket_number(col("a")).alias("id")).agg(bitmap_construct_agg(bitmap_bit_position(col("a"))).alias("bitmap"))
+        >>> df = session.create_dataframe([["x", 1], ["x", 2], ["y", 2], ["y", 3]], schema=["g", "a"])
+        >>> df = df.group_by("g").agg(bitmap_construct_agg(bitmap_bit_position("a")).alias("bitmap"))
         >>> df.select(bitmap_count(bitmap_or_agg("bitmap")).alias("cnt")).collect()
         [Row(CNT=3)]
     """

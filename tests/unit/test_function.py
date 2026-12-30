@@ -14,6 +14,7 @@ from snowflake.snowpark._internal.analyzer.table_function import (
     PosArgumentsTableFunction,
 )
 from snowflake.snowpark.functions import (
+    bitmap_absolute_position,
     bitmap_and,
     bitmap_and_agg,
     bitmap_count,
@@ -613,6 +614,57 @@ def test_bitmap_to_array_bucket_number_sql():
     )
     with pytest.raises(TypeError):
         bitmap_to_array("a", 1.5)
+
+
+def test_bitmap_absolute_position_sql():
+    assert (
+        _analyze_sql(bitmap_absolute_position("a", "b"))
+        == """bitmap_absolute_position("A", "B")"""
+    )
+    assert (
+        _analyze_sql(bitmap_absolute_position(col("a"), col("b")))
+        == """bitmap_absolute_position("A", "B")"""
+    )
+    assert (
+        _analyze_sql(bitmap_absolute_position(2, 0))
+        == """bitmap_absolute_position(2, 0)"""
+    )
+    for args in [(1.5, "b"), ("a", 1.5), (None, "b"), ("a", None)]:
+        with pytest.raises(TypeError):
+            bitmap_absolute_position(*args)
+
+
+def test_bitmap_functions_ast_records_arguments_as_passed():
+    def pos_args(column):
+        kinds, named = _ast_pos_and_named(column)
+        assert named == []
+        # string_val and int64_val hold the value in `v`; a Column is an apply_expr
+        return [
+            (kind, getattr(getattr(arg, kind), "v", None))
+            for kind, arg in zip(kinds, column._ast.apply_expr.pos_args)
+        ]
+
+    # Other unit tests disable AST globally, so force it here, including for col()
+    a_str = ("string_val", "a")
+    # (argument as passed, how it's recorded)
+    cases = [
+        (2, ("int64_val", 2)),
+        (0, ("int64_val", 0)),
+        ("b", ("string_val", "b")),
+        (col("b", _emit_ast=True), ("apply_expr", None)),
+    ]
+
+    assert pos_args(bitmap_to_array("a", _emit_ast=True)) == [a_str]
+    for arg, recorded in cases:
+        assert pos_args(bitmap_to_array("a", arg, _emit_ast=True)) == [a_str, recorded]
+        assert pos_args(bitmap_absolute_position("a", arg, _emit_ast=True)) == [
+            a_str,
+            recorded,
+        ]
+        assert pos_args(bitmap_absolute_position(arg, "a", _emit_ast=True)) == [
+            recorded,
+            a_str,
+        ]
 
 
 def test_like_any_all_sql():
