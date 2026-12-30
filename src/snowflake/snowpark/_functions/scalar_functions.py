@@ -496,8 +496,8 @@ def is_role_in_session(role: ColumnOrName, _emit_ast: bool = True) -> Column:
 
 @publicapi
 def is_instance_role_in_session(
-    instance_name: ColumnOrName,
-    instance_role_name: ColumnOrName,
+    instance_name: Union[str, Column],
+    instance_role_name: Union[str, Column],
     _emit_ast: bool = True,
 ) -> Column:
     """
@@ -505,19 +505,20 @@ def is_instance_role_in_session(
     instance role; otherwise, returns False.
 
     Args:
-        instance_name (ColumnOrName): A Column or column name containing the (qualified) name of the instance,
-            for example a class instance.
-        instance_role_name (ColumnOrName): A Column or column name containing the name of the instance role.
+        instance_name: The (qualified) name of the instance, for example a class instance.
+        instance_role_name: The name of the instance role.
+
+    Snowflake requires both arguments to be constants. A Python string is sent as a string literal (not as a
+    column name); a :class:`~snowflake.snowpark.Column` must be a constant expression such as ``lit(...)``.
 
     Example::
 
-        >>> from snowflake.snowpark.functions import lit
         >>> df = session.create_dataframe([1])
-        >>> result = df.select(is_instance_role_in_session(lit("my_db.my_schema.my_instance"), lit("user"))).collect()  # doctest: +SKIP
+        >>> result = df.select(is_instance_role_in_session("my_db.my_schema.my_instance", "user")).collect()  # doctest: +SKIP
     """
-    instance = _to_col_if_str(instance_name, "is_instance_role_in_session")
-    role = _to_col_if_str(instance_role_name, "is_instance_role_in_session")
-    return builtin("is_instance_role_in_session", _emit_ast=_emit_ast)(instance, role)
+    return builtin("is_instance_role_in_session", _emit_ast=_emit_ast)(
+        instance_name, instance_role_name
+    )
 
 
 @publicapi
@@ -557,8 +558,10 @@ def sys_context(
     Args:
         namespace: The name of the context namespace. A Python string is sent as a string literal.
         property_or_function: The name of the property or function. A Python string is sent as a string literal.
-        args: Arguments of the function. Python strings are sent as string literals; use a
-            :class:`~snowflake.snowpark.Column` to pass a column.
+        args: Arguments of the function. Python strings are sent as string literals.
+
+    Snowflake requires all arguments to be constants, so a :class:`~snowflake.snowpark.Column` must be a
+    constant expression such as ``lit(...)``; referencing a column is an error.
 
     Example::
 
@@ -589,7 +592,22 @@ def set_sys_context(
     Args:
         namespace: The namespace. A Python string is sent as a string literal.
         key: The attribute or variable name. A Python string is sent as a string literal.
-        value: The value, a Python string (sent as a string literal) or a :class:`~snowflake.snowpark.Column`.
+        value: The value, a Python string (sent as a string literal) or a constant
+            :class:`~snowflake.snowpark.Column` expression such as ``lit(...)``. Snowflake requires all
+            arguments to be constants.
+
+    Note:
+        This function has a side effect, so set the value with a dedicated query, for example
+        ``session.create_dataframe([1]).select(set_sys_context(...)).collect()``, or with
+        ``session.sql("CALL SET_SYS_CONTEXT(...)").collect()``, and do not build further on that DataFrame:
+
+        - Like any unused column, the call can be removed from the generated SQL, in which case nothing is
+          set. For example, ``df.select(set_sys_context(...).alias("x"), "a").select("a")`` does not set it.
+        - Snowflake sets the value when it compiles a statement that contains the call, even if no row
+          evaluates it (for example with ``limit(0)``). Reading the schema of the DataFrame also compiles it.
+          As a result, operations that read the schema before running the query, such as
+          :meth:`DataFrame.cache_result`, fail for ``SNOWFLAKE$SESSION_ATTRIBUTES`` because the attribute
+          is already set, and for other namespaces the returned "previous" value can be the new one.
 
     Example::
 

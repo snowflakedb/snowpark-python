@@ -3379,42 +3379,6 @@ def test_try_to_file_null_and_invalid(session, file_stage):
         session.range(1).select(to_file(f"@{file_stage}", "missing.pdf")).collect()
 
 
-@_NO_LOCAL_TESTING_FILE
-@pytest.mark.parametrize(
-    "pages, expected",
-    [
-        ([{"start": 0, "end": 1}], 1),
-        ([{"start": 1, "end": 3}], 2),
-        ([{"start": -1}], 1),
-        ([{"start": -2}], 2),
-        ([{"end": 2}], 2),
-        ([{"start": 1, "end": -1}], 1),
-        ([{"end": 1}, {"start": -1}], 2),
-        ([{}], 3),
-    ],
-)
-def test_fl_filter_pages(session, file_stage, pages, expected):
-
-    f = fl_filter_pages(to_file(f"@{file_stage}/doc.pdf"), pages)
-    result = (
-        session.range(1).select(ai_parse_document(f, mode="OCR").alias("r")).collect()
-    )
-    metadata = json.loads(result[0][0])["metadata"]
-    assert metadata["processedPageCount"] == expected
-
-
-@_NO_LOCAL_TESTING_FILE
-def test_fl_filter_pages_columns(session, file_stage):
-
-    df = session.create_dataframe(
-        [[f"@{file_stage}/doc.pdf", [{"start": 0, "end": 1}]]],
-        schema=["path", "pages"],
-    )
-    f = fl_filter_pages(to_file(col("path")), col("pages"))
-    result = df.select(ai_parse_document(f, mode="OCR").alias("r")).collect()
-    assert json.loads(result[0][0])["metadata"]["processedPageCount"] == 1
-
-
 @pytest.mark.skipif(
     "config.getoption('local_testing_mode', default=False)",
     reason="context functions are not supported in local testing",
@@ -3470,8 +3434,81 @@ def test_sys_context_functions(session):
         is False
     )
 
-    # an instance that does not exist is an error, which shows the call is generated correctly
-    with pytest.raises(SnowparkSQLException, match="does not exist"):
-        df.select(
-            is_instance_role_in_session(lit("no_db.no_schema.inst"), lit("user"))
-        ).collect()
+    # strings are literals, not column names, and are escaped. An instance that does not
+    # exist is an error, which shows the call is generated correctly
+    for instance in ("no_db.no_schema.inst", lit("no_db.no_schema.inst")):
+        with pytest.raises(SnowparkSQLException, match="does not exist"):
+            df.select(is_instance_role_in_session(instance, "user")).collect()
+    query = df.select(is_instance_role_in_session("a'b", "user")).queries["queries"][-1]
+    assert "is_instance_role_in_session('a''b', 'user')" in query
+
+
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="context functions are not supported in local testing",
+)
+def test_set_sys_context_pruning(session):
+    from snowflake.snowpark.functions import set_sys_context, sys_context
+
+    attributes = "SNOWFLAKE$SESSION_ATTRIBUTES"
+    prefix = f"a_{Utils.random_alphanumeric_str(6)}"
+    df = session.create_dataframe([[1], [2]], schema=["a"])
+
+    def set_call(key):
+        return set_sys_context(attributes, f"{prefix}_{key}", "v").alias("x")
+
+    def value_of(key):
+        return df.select(sys_context(attributes, f"{prefix}_{key}")).collect()[0][0]
+
+    # the SQL simplifier removes an unused column, and the call with it
+    assert df.select(set_call("unused"), "a").select("a").collect() == [Row(1), Row(2)]
+    assert value_of("unused") == (None if session.sql_simplifier_enabled else "v")
+
+    # Snowflake keeps the call if it is in the SQL, even if its result is not used
+    assert df.select(set_call("count")).count() == 2
+    assert value_of("count") == "v"
+    assert df.select(set_call("limit")).limit(0).collect() == []
+    assert value_of("limit") == "v"
+
+    # describing the query already sets the value, so running it afterwards fails
+    described = df.select(set_call("schema"))
+    assert described.schema.names == ["X"]
+    assert value_of("schema") == "v"
+    with pytest.raises(SnowparkSQLException, match="Cannot overwrite"):
+        described.collect()
+
+
+@_NO_LOCAL_TESTING_FILE
+@pytest.mark.parametrize(
+    "pages, expected",
+    [
+        ([{"start": 0, "end": 1}], 1),
+        ([{"start": 1, "end": 3}], 2),
+        ([{"start": -1}], 1),
+        ([{"start": -2}], 2),
+        ([{"end": 2}], 2),
+        ([{"start": 1, "end": -1}], 1),
+        ([{"end": 1}, {"start": -1}], 2),
+        ([{}], 3),
+    ],
+)
+def test_fl_filter_pages(session, file_stage, pages, expected):
+
+    f = fl_filter_pages(to_file(f"@{file_stage}/doc.pdf"), pages)
+    result = (
+        session.range(1).select(ai_parse_document(f, mode="OCR").alias("r")).collect()
+    )
+    metadata = json.loads(result[0][0])["metadata"]
+    assert metadata["processedPageCount"] == expected
+
+
+@_NO_LOCAL_TESTING_FILE
+def test_fl_filter_pages_columns(session, file_stage):
+
+    df = session.create_dataframe(
+        [[f"@{file_stage}/doc.pdf", [{"start": 0, "end": 1}]]],
+        schema=["path", "pages"],
+    )
+    f = fl_filter_pages(to_file(col("path")), col("pages"))
+    result = df.select(ai_parse_document(f, mode="OCR").alias("r")).collect()
+    assert json.loads(result[0][0])["metadata"]["processedPageCount"] == 1
