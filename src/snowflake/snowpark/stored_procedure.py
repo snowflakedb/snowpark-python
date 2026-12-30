@@ -150,6 +150,12 @@ class StoredProcedure:
     ) -> Any:
         args, session = self._validate_call(args, session, kwargs)
 
+        # Without the AST of the registration, a named table call can't be recorded.
+        if kwargs and _emit_ast and self._is_return_table and self._ast is None:
+            raise NotImplementedError(
+                "Named arguments for table stored procedures registered without AST are not supported when AST collection is enabled."
+            )
+
         session._conn._telemetry_client.send_function_usage_telemetry(
             "StoredProcedure.__call__", TelemetryField.FUNC_CAT_USAGE.value
         )

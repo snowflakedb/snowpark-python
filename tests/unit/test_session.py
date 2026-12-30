@@ -1359,7 +1359,14 @@ def test_named_call_of_system_sproc(
     cursor.rowcount = len(rows)
     cursor.fetchall.return_value = rows
 
-    result = session.call("SYSTEM$MY_SP", a=1, block=block, _emit_ast=False)
+    statement_params = {"QUERY_TAG": "tag"}
+    result = session.call(
+        "SYSTEM$MY_SP",
+        a=1,
+        block=block,
+        statement_params=statement_params,
+        _emit_ast=False,
+    )
     if not block:
         result = result.result()
 
@@ -1373,6 +1380,7 @@ def test_named_call_of_system_sproc(
     # The procedure runs once, and nothing is looked up.
     calls = cursor.execute.call_args_list + cursor.execute_async.call_args_list
     assert [call.args[0] for call in calls] == ["CALL SYSTEM$MY_SP(a => 1)"]
+    assert calls[0].kwargs["_statement_params"] == statement_params
 
 
 @pytest.mark.parametrize("args, kwargs", [((1,), {}), ((), {"a": 1})])

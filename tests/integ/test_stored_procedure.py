@@ -3016,6 +3016,8 @@ def test_stored_procedure_call_with_named_arguments(session, anonymous):
     assert default_names_sp(arg3=7, arg1=5, arg2=6) == 567
     with pytest.raises(ValueError, match="cannot be mixed"):
         combine_sp(5, c=7)
+    with pytest.raises(ValueError, match="Incorrect number of arguments"):
+        combine_sp(a=1, b=2, c=3, d=4)
 
 
 def test_named_arguments_not_supported_in_local_testing(session, local_testing_mode):
@@ -3032,6 +3034,9 @@ def test_named_arguments_not_supported_in_local_testing(session, local_testing_m
         session.call(sproc_name, x=1, y=2)
     with pytest.raises(NotImplementedError, match="local testing"):
         add_sp(x=1, y=2)
+    assert add_sp(1, 2, block=True) == 3
+    with pytest.raises(NotImplementedError, match="`block=False` isn't supported"):
+        add_sp(1, 2, block=False)
 
 
 @pytest.mark.skipif(
@@ -3181,6 +3186,10 @@ def test_table_stored_procedure_named_arguments_ast(session):
         "a": 1,
         "b": 2,
     }
+    # the call is evaluated, as a positional call is
+    assert call.uid in [
+        stmt.eval.bind_id for stmt in request.body if stmt.HasField("eval")
+    ]
 
 
 @pytest.mark.skipif(

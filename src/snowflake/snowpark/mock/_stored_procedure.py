@@ -75,12 +75,17 @@ class MockStoredProcedure(StoredProcedure):
         *args: Any,
         session: Optional["snowflake.snowpark.session.Session"] = None,
         statement_params: Optional[Dict[str, str]] = None,
+        block: bool = True,
         _emit_ast: bool = True,
         **kwargs: Any,
     ) -> Any:
         if kwargs:
             raise NotImplementedError(
                 "Named arguments for stored procedures are not supported in local testing mode."
+            )
+        if not block:
+            raise NotImplementedError(
+                "`block=False` isn't supported in local testing mode."
             )
         args, session = self._validate_call(args, session)
         if self.strict and any([arg is None for arg in args]):

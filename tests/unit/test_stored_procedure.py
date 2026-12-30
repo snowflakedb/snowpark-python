@@ -21,8 +21,11 @@ from snowflake.snowpark._internal.utils import (
 )
 from snowflake.snowpark.exceptions import SnowparkSQLException
 from snowflake.snowpark.functions import sproc
-from snowflake.snowpark.stored_procedure import StoredProcedureRegistration
-from snowflake.snowpark.types import IntegerType
+from snowflake.snowpark.stored_procedure import (
+    StoredProcedure,
+    StoredProcedureRegistration,
+)
+from snowflake.snowpark.types import IntegerType, StructField, StructType
 from snowflake.snowpark.version import VERSION
 
 
@@ -161,3 +164,24 @@ def test_do_register_sproc_sandbox(session_sandbox, cleanup_registration_patch):
             "application_roles": ["app_viewer"],
         }
         assert callableProperties.raw_imports is None
+
+
+@pytest.mark.parametrize("anonymous_sp_sql", [None, "WITH p AS PROCEDURE ... "])
+def test_named_table_call_without_registration_ast(anonymous_sp_sql):
+    fake_session = mock.MagicMock()
+    table_sp = StoredProcedure(
+        lambda session_, a: None,
+        StructType([StructField("x", IntegerType())]),
+        [IntegerType()],
+        "my_sp",
+        anonymous_sp_sql=anonymous_sp_sql,
+    )
+
+    with pytest.raises(NotImplementedError, match="registered without AST"):
+        table_sp(a=1, session=fake_session, _emit_ast=True)
+    # nothing ran
+    assert not fake_session.method_calls
+
+    # positional calls are not affected
+    table_sp(1, session=fake_session, _emit_ast=True)
+    assert fake_session.method_calls

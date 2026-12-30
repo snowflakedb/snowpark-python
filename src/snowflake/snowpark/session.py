@@ -5109,7 +5109,9 @@ class Session:
                 ``return_dataframe``) are not passed to the stored procedure. Use a different
                 letter case for an argument with such a name, e.g. ``BLOCK=5``.
                 If ``return_dataframe`` is not set, a named call determines the return type
-                from the result of the ``CALL``. Named arguments are not supported when AST
+                from the result of the ``CALL``. It may then run an extra ``SHOW PROCEDURES`` query
+                after the ``CALL``, which ``LAST_QUERY_ID()`` can return; setting
+                ``return_dataframe`` avoids it. Named arguments are not supported when AST
                 collection is enabled or in local testing mode.
             statement_params: Dictionary of statement level parameters to be set while executing this action.
             block: Whether to block until the result is available. When it is ``False``, this function
