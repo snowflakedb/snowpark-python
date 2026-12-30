@@ -22,6 +22,8 @@
 #### Improvements
 
 - `DataFrameReader.documents()` (Private Preview) reads with a schema now send the AI calls of each round as the rows of one SQL statement instead of one query per call. The calls no longer queue behind the warehouse's `MAX_CONCURRENCY_LEVEL`, so a read of many documents or long documents finishes much sooner on a default warehouse. A file the model cannot read still fails only its own row. Set the session parameter `PYTHON_SNOWPARK_DOCUMENTS_BATCHED_CALLS` to `False` to go back to one query per call.
+- Added `FileOperation.refresh_directory` (`session.file.refresh_directory`) to refresh a stage's directory table with `ALTER STAGE ... REFRESH [SUBPATH = ...]`.
+- Added the `statement_params` parameter to `FileOperation.put_stream`.
 - SQL error tracing, enabled with `context.configure_development_features(enable_trace_sql_errors_to_dataframe=True)` (Experimental), now displays the mapped DataFrame operation's Python source location and code, and no longer adds the `Additional Debug Information` separator.
 
 #### Bug Fixes
