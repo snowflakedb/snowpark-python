@@ -7149,7 +7149,8 @@ def search_ip(
     argument is NULL. Raises an error if ``search_string`` is not a valid IP address.
 
     Args:
-        search_data: A column name or :class:`Column`, or a list / tuple of them, to search.
+        search_data: A column (or column name), a list / tuple of columns / column names to search,
+            or ``"*"`` to search all supported columns.
         search_string: The IP address or CIDR range to search for. It has to be a string literal.
 
     Example::
@@ -7157,6 +7158,8 @@ def search_ip(
         >>> df = session.create_dataframe([["192.0.2.146", "x"], ["198.51.100.1", "y"]], schema=["src", "dst"])
         >>> df.select(search_ip("src", "192.0.2.146").alias("a"), search_ip(["src", "dst"], "198.51.100.0/24").alias("b")).collect()
         [Row(A=True, B=False), Row(A=False, B=True)]
+        >>> df.select(search_ip("*", "192.0.2.146").alias("a")).collect()
+        [Row(A=True), Row(A=False)]
     """
     ast = (
         build_function_expr("search_ip", [search_data, search_string])
@@ -7164,16 +7167,17 @@ def search_ip(
         else None
     )
     if isinstance(search_data, (list, tuple)):
+        if not search_data:
+            raise ValueError("search_data must contain at least one column.")
         cols = [_to_col_if_str(c, "search_ip") for c in search_data]
-        data = (
-            cols[0]
-            if len(cols) == 1
-            else Column(
-                MultipleExpression([c._expression for c in cols]), _emit_ast=False
-            )
-        )
     else:
-        data = _to_col_if_str(search_data, "search_ip")
+        cols = [_to_col_if_str(search_data, "search_ip")]
+    # As in search(), parentheses are needed around multiple columns, including df["*"].
+    data = (
+        cols[0]
+        if len(cols) == 1 and not isinstance(cols[0]._expression, Star)
+        else Column(MultipleExpression([c._expression for c in cols]), _emit_ast=False)
+    )
     return _call_function(
         "search_ip",
         data,
