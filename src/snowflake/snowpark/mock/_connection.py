@@ -700,7 +700,8 @@ class MockServerConnection:
                 sf_types = [res.sf_types[col] for col in res.columns]
             for pdr in res.itertuples(index=False, name=None):
                 row_struct = (
-                    Row._builder.build(*columns)
+                    Row._RowBuilder()
+                    .build(*columns)
                     .set_case_sensitive(case_sensitive)
                     .to_row()
                 )

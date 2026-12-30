@@ -42,6 +42,7 @@
 - Fixed a bug in `DataFrameReader.jdbc` where partitioning on a timestamp column, including an Oracle `DATE` column, was rejected. An unquoted partition `column` now matches the source column case-insensitively and raises an error if it matches none or several; pass a double-quoted name for an exact match.
 - Fixed a bug where `DataFrameReader.dbapi` could hang in thread mode when a partition failed while uploads were failing.
 - Fixed a bug where `DataFrameReader.dbapi` failed to create its temporary table when a column name was a reserved word.
+- Fixed a bug where `DataFrame.collect` and `DataFrame.to_local_iterator` called from several threads could return rows with the column names of another query, or raise `ValueError`.
 
 ### Snowpark Local Testing Updates
 

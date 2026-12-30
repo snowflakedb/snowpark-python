@@ -103,8 +103,6 @@ class Row(tuple):
             row.__dict__["_case_sensitive"] = self._case_sensitive
             return row
 
-    _builder = _RowBuilder()
-
     def __new__(cls, *values: Any, **named_values: Any):
         if values and named_values:
             raise ValueError("Either values or named_values is required but not both.")
