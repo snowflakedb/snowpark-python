@@ -3264,6 +3264,131 @@ def test_try_to_decimal(session, local_testing_mode):
             df.select(try_to_decimal("a", 10, 2, fmt=col("f"))).collect()
 
 
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="sketch functions are not supported in local testing",
+)
+def test_approx_top_k_family(session):
+    df = session.create_dataframe([1, 1, 1, 2, 2, 3], schema=["a"])
+
+    def parse(c):
+        return json.loads(c) if isinstance(c, str) else c
+
+    assert parse(df.select(approx_top_k("a")).collect()[0][0]) == [[1, 3]]
+    assert parse(df.select(approx_top_k("a", 2)).collect()[0][0]) == [[1, 3], [2, 2]]
+    assert parse(df.select(approx_top_k("a", 2, 10)).collect()[0][0]) == [
+        [1, 3],
+        [2, 2],
+    ]
+
+    # accumulate -> estimate equals approx_top_k
+    states = df.select(approx_top_k_accumulate("a", 10).as_("s"))
+    assert parse(states.select(approx_top_k_estimate("s", 2)).collect()[0][0]) == [
+        [1, 3],
+        [2, 2],
+    ]
+
+    # accumulate over two halves -> combine -> estimate
+    df2 = session.create_dataframe([2, 2, 4], schema=["a"])
+    states = df.select(approx_top_k_accumulate("a", 10).as_("s")).union_all(
+        df2.select(approx_top_k_accumulate("a", 10).as_("s"))
+    )
+    combined = states.select(approx_top_k_combine("s").as_("s"))
+    assert parse(combined.select(approx_top_k_estimate("s", 2)).collect()[0][0]) == [
+        [2, 4],
+        [1, 3],
+    ]
+    combined = states.select(approx_top_k_combine("s", 5).as_("s"))
+    assert parse(combined.select(approx_top_k_estimate("s")).collect()[0][0])[0] == [
+        2,
+        4,
+    ]
+
+
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="sketch functions are not supported in local testing",
+)
+def test_hll_family(session):
+    df1 = session.create_dataframe([1, 1, 2, 3], schema=["a"])
+    df2 = session.create_dataframe([3, 4, 5], schema=["a"])
+
+    assert df1.select(hll_estimate(hll_accumulate("a"))).collect()[0][0] == 3
+
+    states = df1.select(hll_accumulate("a").as_("s")).union_all(
+        df2.select(hll_accumulate("a").as_("s"))
+    )
+    assert states.select(hll_estimate(hll_combine("s"))).collect()[0][0] == 5
+
+    # export / import round trip
+    one = df1.select(hll_accumulate("a").as_("s"))
+    assert one.select(hll_estimate(hll_import(hll_export("s")))).collect()[0][0] == 3
+
+    # multiple columns
+    df3 = session.create_dataframe([[1, 1], [1, 2], [1, 2]], schema=["a", "b"])
+    assert df3.select(hll_estimate(hll_accumulate("a", "b"))).collect()[0][0] == 2
+
+
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="sketch functions are not supported in local testing",
+)
+def test_datasketches_hll_family(session):
+    df1 = session.create_dataframe([1, 1, 2, 3], schema=["a"])
+    df2 = session.create_dataframe([3, 4, 5], schema=["a"])
+
+    assert df1.select(datasketches_hll("a")).collect()[0][0] == pytest.approx(
+        3, abs=0.01
+    )
+    assert df1.select(datasketches_hll("a", max_log_k=10)).collect()[0][
+        0
+    ] == pytest.approx(3, abs=0.01)
+
+    one = df1.select(datasketches_hll_accumulate("a", 12).as_("s"))
+    assert one.select(datasketches_hll_estimate("s")).collect()[0][0] == pytest.approx(
+        3, abs=0.01
+    )
+
+    states = df1.select(datasketches_hll_accumulate("a").as_("s")).union_all(
+        df2.select(datasketches_hll_accumulate("a").as_("s"))
+    )
+    for combine in (
+        datasketches_hll_combine("s"),
+        datasketches_hll_combine("s", max_log_k=12),
+    ):
+        res = states.select(combine.as_("s")).select(datasketches_hll_estimate("s"))
+        assert res.collect()[0][0] == pytest.approx(5, abs=0.01)
+
+
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="sketch functions are not supported in local testing",
+)
+def test_minhash_family(session):
+    df1 = session.create_dataframe([1, 2, 3, 4], schema=["a"])
+    df2 = session.create_dataframe([1, 2, 3, 4], schema=["a"])
+    df3 = session.create_dataframe([100, 200, 300, 400], schema=["a"])
+
+    same = df1.select(minhash(64, "a").as_("s")).union_all(
+        df2.select(minhash(64, "a").as_("s"))
+    )
+    assert same.select(approximate_similarity("s")).collect()[0][0] == 1.0
+    assert same.select(approximate_jaccard_index("s")).collect()[0][0] == 1.0
+
+    different = df1.select(minhash(64, "a").as_("s")).union_all(
+        df3.select(minhash(64, "a").as_("s"))
+    )
+    assert different.select(approximate_similarity("s")).collect()[0][0] < 0.5
+
+    # combined state estimates the same similarity as the merged set
+    combined = same.select(minhash_combine("s").as_("s"))
+    assert combined.select(approximate_similarity("s")).collect()[0][0] == 1.0
+
+    # multiple columns
+    df4 = session.create_dataframe([[1, 2], [3, 4]], schema=["a", "b"])
+    assert df4.select(minhash(8, "a", "b")).collect()[0][0] is not None
+
+
 def test_try_to_double_decfloat(session, local_testing_mode):
     df = _str_df(session, [["12.34"], ["3.45e-4"], ["oops"], [None]], "a")
     Utils.check_answer(
@@ -3430,128 +3555,3 @@ def test_fl_filter_pages_columns(session, file_stage):
     f = fl_filter_pages(to_file(col("path")), col("pages"))
     result = df.select(ai_parse_document(f, mode="OCR").alias("r")).collect()
     assert json.loads(result[0][0])["metadata"]["processedPageCount"] == 1
-
-
-@pytest.mark.skipif(
-    "config.getoption('local_testing_mode', default=False)",
-    reason="sketch functions are not supported in local testing",
-)
-def test_approx_top_k_family(session):
-    df = session.create_dataframe([1, 1, 1, 2, 2, 3], schema=["a"])
-
-    def parse(c):
-        return json.loads(c) if isinstance(c, str) else c
-
-    assert parse(df.select(approx_top_k("a")).collect()[0][0]) == [[1, 3]]
-    assert parse(df.select(approx_top_k("a", 2)).collect()[0][0]) == [[1, 3], [2, 2]]
-    assert parse(df.select(approx_top_k("a", 2, 10)).collect()[0][0]) == [
-        [1, 3],
-        [2, 2],
-    ]
-
-    # accumulate -> estimate equals approx_top_k
-    states = df.select(approx_top_k_accumulate("a", 10).as_("s"))
-    assert parse(states.select(approx_top_k_estimate("s", 2)).collect()[0][0]) == [
-        [1, 3],
-        [2, 2],
-    ]
-
-    # accumulate over two halves -> combine -> estimate
-    df2 = session.create_dataframe([2, 2, 4], schema=["a"])
-    states = df.select(approx_top_k_accumulate("a", 10).as_("s")).union_all(
-        df2.select(approx_top_k_accumulate("a", 10).as_("s"))
-    )
-    combined = states.select(approx_top_k_combine("s").as_("s"))
-    assert parse(combined.select(approx_top_k_estimate("s", 2)).collect()[0][0]) == [
-        [2, 4],
-        [1, 3],
-    ]
-    combined = states.select(approx_top_k_combine("s", 5).as_("s"))
-    assert parse(combined.select(approx_top_k_estimate("s")).collect()[0][0])[0] == [
-        2,
-        4,
-    ]
-
-
-@pytest.mark.skipif(
-    "config.getoption('local_testing_mode', default=False)",
-    reason="sketch functions are not supported in local testing",
-)
-def test_hll_family(session):
-    df1 = session.create_dataframe([1, 1, 2, 3], schema=["a"])
-    df2 = session.create_dataframe([3, 4, 5], schema=["a"])
-
-    assert df1.select(hll_estimate(hll_accumulate("a"))).collect()[0][0] == 3
-
-    states = df1.select(hll_accumulate("a").as_("s")).union_all(
-        df2.select(hll_accumulate("a").as_("s"))
-    )
-    assert states.select(hll_estimate(hll_combine("s"))).collect()[0][0] == 5
-
-    # export / import round trip
-    one = df1.select(hll_accumulate("a").as_("s"))
-    assert one.select(hll_estimate(hll_import(hll_export("s")))).collect()[0][0] == 3
-
-    # multiple columns
-    df3 = session.create_dataframe([[1, 1], [1, 2], [1, 2]], schema=["a", "b"])
-    assert df3.select(hll_estimate(hll_accumulate("a", "b"))).collect()[0][0] == 2
-
-
-@pytest.mark.skipif(
-    "config.getoption('local_testing_mode', default=False)",
-    reason="sketch functions are not supported in local testing",
-)
-def test_datasketches_hll_family(session):
-    df1 = session.create_dataframe([1, 1, 2, 3], schema=["a"])
-    df2 = session.create_dataframe([3, 4, 5], schema=["a"])
-
-    assert df1.select(datasketches_hll("a")).collect()[0][0] == pytest.approx(
-        3, abs=0.01
-    )
-    assert df1.select(datasketches_hll("a", 10)).collect()[0][0] == pytest.approx(
-        3, abs=0.01
-    )
-
-    one = df1.select(datasketches_hll_accumulate("a", 12).as_("s"))
-    assert one.select(datasketches_hll_estimate("s")).collect()[0][0] == pytest.approx(
-        3, abs=0.01
-    )
-
-    states = df1.select(datasketches_hll_accumulate("a").as_("s")).union_all(
-        df2.select(datasketches_hll_accumulate("a").as_("s"))
-    )
-    for combine in (
-        datasketches_hll_combine("s"),
-        datasketches_hll_combine("s", 12),
-    ):
-        res = states.select(combine.as_("s")).select(datasketches_hll_estimate("s"))
-        assert res.collect()[0][0] == pytest.approx(5, abs=0.01)
-
-
-@pytest.mark.skipif(
-    "config.getoption('local_testing_mode', default=False)",
-    reason="sketch functions are not supported in local testing",
-)
-def test_minhash_family(session):
-    df1 = session.create_dataframe([1, 2, 3, 4], schema=["a"])
-    df2 = session.create_dataframe([1, 2, 3, 4], schema=["a"])
-    df3 = session.create_dataframe([100, 200, 300, 400], schema=["a"])
-
-    same = df1.select(minhash(64, "a").as_("s")).union_all(
-        df2.select(minhash(64, "a").as_("s"))
-    )
-    assert same.select(approximate_similarity("s")).collect()[0][0] == 1.0
-    assert same.select(approximate_jaccard_index("s")).collect()[0][0] == 1.0
-
-    different = df1.select(minhash(64, "a").as_("s")).union_all(
-        df3.select(minhash(64, "a").as_("s"))
-    )
-    assert different.select(approximate_similarity("s")).collect()[0][0] < 0.5
-
-    # combined state estimates the same similarity as the merged set
-    combined = same.select(minhash_combine("s").as_("s"))
-    assert combined.select(approximate_similarity("s")).collect()[0][0] == 1.0
-
-    # multiple columns
-    df4 = session.create_dataframe([[1, 2], [3, 4]], schema=["a", "b"])
-    assert df4.select(minhash(8, "a", "b")).collect()[0][0] is not None

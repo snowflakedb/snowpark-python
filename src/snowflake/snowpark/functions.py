@@ -1739,11 +1739,11 @@ def hll_import(state: ColumnOrName, _emit_ast: bool = True) -> Column:
 
 
 def _datasketches_hll_call(
-    name: str, e: ColumnOrName, lg_config_k: Optional[int], _emit_ast: bool
+    name: str, e: ColumnOrName, max_log_k: Optional[int], _emit_ast: bool
 ) -> Column:
     c = _to_col_if_str(e, name)
-    opt = [] if lg_config_k is None else [lg_config_k]
-    # Build AST here to prevent `lg_config_k` from being recorded as a literal column.
+    opt = [] if max_log_k is None else [max_log_k]
+    # Build AST here to prevent `max_log_k` from being recorded as a literal column.
     ast = build_function_expr(name, [c, *opt]) if _emit_ast else None
     return _call_function(
         name,
@@ -1756,26 +1756,26 @@ def _datasketches_hll_call(
 
 @publicapi
 def datasketches_hll(
-    e: ColumnOrName, lg_config_k: Optional[int] = None, _emit_ast: bool = True
+    e: ColumnOrName, max_log_k: Optional[int] = None, _emit_ast: bool = True
 ) -> Column:
     """Aggregate function. Returns an approximation of the distinct cardinality of
     the input, using the Apache DataSketches HyperLogLog implementation.
 
     Args:
         e: The column or expression to count distinct values of.
-        lg_config_k: Log base 2 of the sketch size, between 4 and 21. Snowflake defaults to 12.
+        max_log_k: Log base 2 of the sketch size, between 4 and 21. Snowflake defaults to 12.
 
     Example::
         >>> df = session.create_dataframe([1, 1, 2, 3], schema=["a"])
         >>> df.select(round(datasketches_hll("a"), 2).alias("n")).collect()
         [Row(N=3.0)]
     """
-    return _datasketches_hll_call("datasketches_hll", e, lg_config_k, _emit_ast)
+    return _datasketches_hll_call("datasketches_hll", e, max_log_k, _emit_ast)
 
 
 @publicapi
 def datasketches_hll_accumulate(
-    e: ColumnOrName, lg_config_k: Optional[int] = None, _emit_ast: bool = True
+    e: ColumnOrName, max_log_k: Optional[int] = None, _emit_ast: bool = True
 ) -> Column:
     """Aggregate function. Returns the Apache DataSketches HyperLogLog state (as BINARY)
     at the end of aggregation, which can be passed to :func:`datasketches_hll_estimate`
@@ -1783,7 +1783,7 @@ def datasketches_hll_accumulate(
 
     Args:
         e: The column or expression to count distinct values of.
-        lg_config_k: Log base 2 of the sketch size, between 4 and 21. Snowflake defaults to 12.
+        max_log_k: Log base 2 of the sketch size, between 4 and 21. Snowflake defaults to 12.
 
     Example::
         >>> df = session.create_dataframe([1, 1, 2, 3], schema=["a"])
@@ -1791,20 +1791,20 @@ def datasketches_hll_accumulate(
         [Row(N=3.0)]
     """
     return _datasketches_hll_call(
-        "datasketches_hll_accumulate", e, lg_config_k, _emit_ast
+        "datasketches_hll_accumulate", e, max_log_k, _emit_ast
     )
 
 
 @publicapi
 def datasketches_hll_combine(
-    state: ColumnOrName, lg_config_k: Optional[int] = None, _emit_ast: bool = True
+    state: ColumnOrName, max_log_k: Optional[int] = None, _emit_ast: bool = True
 ) -> Column:
     """Aggregate function. Combines (merges) Apache DataSketches HyperLogLog states
     produced by :func:`datasketches_hll_accumulate` into a single state.
 
     Args:
         state: The column holding the states to combine.
-        lg_config_k: Log base 2 of the size of the combined sketch, between 4 and 21.
+        max_log_k: Log base 2 of the size of the combined sketch, between 4 and 21.
 
     Example::
         >>> df1 = session.create_dataframe([1, 2, 3], schema=["a"])
@@ -1814,7 +1814,7 @@ def datasketches_hll_combine(
         [Row(N=5.0)]
     """
     return _datasketches_hll_call(
-        "datasketches_hll_combine", state, lg_config_k, _emit_ast
+        "datasketches_hll_combine", state, max_log_k, _emit_ast
     )
 
 

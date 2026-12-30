@@ -563,6 +563,50 @@ def test_to_file_try_to_file_fl_filter_pages_sql_generation():
         fl_filter_pages("f", 1)
 
 
+@pytest.mark.parametrize(
+    "func, args, expected_name, num_children",
+    [
+        (approx_top_k, ("a",), "approx_top_k", 1),
+        (approx_top_k, ("a", 3), "approx_top_k", 2),
+        (approx_top_k, ("a", 3, 100), "approx_top_k", 3),
+        (approx_top_k_accumulate, ("a", 100), "approx_top_k_accumulate", 2),
+        (approx_top_k_combine, ("a",), "approx_top_k_combine", 1),
+        (approx_top_k_combine, ("a", 50), "approx_top_k_combine", 2),
+        (approx_top_k_estimate, ("a",), "approx_top_k_estimate", 1),
+        (approx_top_k_estimate, ("a", 3), "approx_top_k_estimate", 2),
+        (hll_accumulate, ("a",), "hll_accumulate", 1),
+        (hll_accumulate, ("a", "b"), "hll_accumulate", 2),
+        (hll_combine, ("a",), "hll_combine", 1),
+        (hll_estimate, ("a",), "hll_estimate", 1),
+        (hll_export, ("a",), "hll_export", 1),
+        (hll_import, ("a",), "hll_import", 1),
+        (datasketches_hll, ("a",), "datasketches_hll", 1),
+        (datasketches_hll, ("a", 10), "datasketches_hll", 2),
+        (datasketches_hll_accumulate, ("a", 10), "datasketches_hll_accumulate", 2),
+        (datasketches_hll_combine, ("a",), "datasketches_hll_combine", 1),
+        (datasketches_hll_combine, ("a", 10), "datasketches_hll_combine", 2),
+        (datasketches_hll_estimate, ("a",), "datasketches_hll_estimate", 1),
+        (minhash, (5, "a", "b"), "minhash", 3),
+        (minhash_combine, ("a",), "minhash_combine", 1),
+        (approximate_similarity, ("a",), "approximate_similarity", 1),
+        (approximate_jaccard_index, ("a",), "approximate_similarity", 1),
+    ],
+)
+def test_sketch_functions_expression(func, args, expected_name, num_children):
+    expr = func(*args)._expression
+    assert expr.name == expected_name
+    assert len(expr.children) == num_children
+
+
+def test_sketch_functions_negative():
+    with pytest.raises(ValueError, match="`k` must be specified"):
+        approx_top_k("a", counters=10)
+    with pytest.raises(TypeError, match="'HLL_ESTIMATE' expected Column or str"):
+        hll_estimate(1)
+    with pytest.raises(TypeError, match="'MINHASH' expected Column or str"):
+        minhash(5, 1)
+
+
 @pytest.mark.parametrize("func", [to_uuid, try_to_uuid])
 def test_uuid_functions_expression(func):
     expr = func("a")._expression
@@ -647,47 +691,3 @@ def test_strtok_split_to_table_call():
     assert tf.name == "strtok_split_to_table"
     assert len(tf.arguments) == 2
     assert len(strtok_split_to_table("a").arguments) == 1
-
-
-@pytest.mark.parametrize(
-    "func, args, expected_name, num_children",
-    [
-        (approx_top_k, ("a",), "approx_top_k", 1),
-        (approx_top_k, ("a", 3), "approx_top_k", 2),
-        (approx_top_k, ("a", 3, 100), "approx_top_k", 3),
-        (approx_top_k_accumulate, ("a", 100), "approx_top_k_accumulate", 2),
-        (approx_top_k_combine, ("a",), "approx_top_k_combine", 1),
-        (approx_top_k_combine, ("a", 50), "approx_top_k_combine", 2),
-        (approx_top_k_estimate, ("a",), "approx_top_k_estimate", 1),
-        (approx_top_k_estimate, ("a", 3), "approx_top_k_estimate", 2),
-        (hll_accumulate, ("a",), "hll_accumulate", 1),
-        (hll_accumulate, ("a", "b"), "hll_accumulate", 2),
-        (hll_combine, ("a",), "hll_combine", 1),
-        (hll_estimate, ("a",), "hll_estimate", 1),
-        (hll_export, ("a",), "hll_export", 1),
-        (hll_import, ("a",), "hll_import", 1),
-        (datasketches_hll, ("a",), "datasketches_hll", 1),
-        (datasketches_hll, ("a", 10), "datasketches_hll", 2),
-        (datasketches_hll_accumulate, ("a", 10), "datasketches_hll_accumulate", 2),
-        (datasketches_hll_combine, ("a",), "datasketches_hll_combine", 1),
-        (datasketches_hll_combine, ("a", 10), "datasketches_hll_combine", 2),
-        (datasketches_hll_estimate, ("a",), "datasketches_hll_estimate", 1),
-        (minhash, (5, "a", "b"), "minhash", 3),
-        (minhash_combine, ("a",), "minhash_combine", 1),
-        (approximate_similarity, ("a",), "approximate_similarity", 1),
-        (approximate_jaccard_index, ("a",), "approximate_similarity", 1),
-    ],
-)
-def test_sketch_functions_expression(func, args, expected_name, num_children):
-    expr = func(*args)._expression
-    assert expr.name == expected_name
-    assert len(expr.children) == num_children
-
-
-def test_sketch_functions_negative():
-    with pytest.raises(ValueError, match="`k` must be specified"):
-        approx_top_k("a", counters=10)
-    with pytest.raises(TypeError, match="'HLL_ESTIMATE' expected Column or str"):
-        hll_estimate(1)
-    with pytest.raises(TypeError, match="'MINHASH' expected Column or str"):
-        minhash(5, 1)
