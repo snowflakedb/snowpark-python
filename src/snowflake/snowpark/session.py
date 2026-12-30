@@ -55,12 +55,18 @@ from snowflake.snowpark._internal.analyzer.analyzer_utils import (
 )
 from snowflake.snowpark._internal.analyzer.datatype_mapper import str_to_sql
 from snowflake.snowpark._internal.analyzer.expression import Attribute
+from snowflake.snowpark._internal.analyzer.schema_utils import (
+    cached_analyze_attributes,
+)
 from snowflake.snowpark._internal.analyzer.select_statement import (
     SelectSQL,
     SelectStatement,
     SelectTableFunction,
 )
-from snowflake.snowpark._internal.analyzer.snowflake_plan import SnowflakePlanBuilder
+from snowflake.snowpark._internal.analyzer.snowflake_plan import (
+    SnowflakePlan,
+    SnowflakePlanBuilder,
+)
 from snowflake.snowpark._internal.analyzer.snowflake_plan_node import (
     Range,
     SnowflakeValues,
@@ -156,7 +162,7 @@ from snowflake.snowpark._internal.utils import (
     AstMode,
     private_preview,
     public_preview,
-    escape_single_quotes,
+    escape_quotes_and_backslashes,
     parse_table_name,
     result_set_to_rows,
 )
@@ -5099,11 +5105,12 @@ class Session:
                 you skip optional arguments that have default values. Positional and named
                 arguments cannot be mixed. A name is case-insensitive unless it is double-quoted,
                 e.g. ``**{'"MyArg"': 1}``. Names that match a parameter of this method
-                (``statement_params``, ``block``, ``log_on_exception``, ``return_dataframe``)
-                can only be passed in double-quoted form. If ``return_dataframe`` is not set,
-                a named call determines the return type from the columns of the ``CALL``
-                result. Named arguments are not supported when AST collection is enabled or in
-                local testing mode.
+                (``sproc_name``, ``statement_params``, ``block``, ``log_on_exception``,
+                ``return_dataframe``) are not passed to the stored procedure. Use a different
+                letter case for an argument with such a name, e.g. ``BLOCK=5``.
+                If ``return_dataframe`` is not set, a named call determines the return type
+                from the result of the ``CALL``. Named arguments are not supported when AST
+                collection is enabled or in local testing mode.
             statement_params: Dictionary of statement level parameters to be set while executing this action.
             block: Whether to block until the result is available. When it is ``False``, this function
                 executes the stored procedure asynchronously and returns an :class:`AsyncJob`.
@@ -5240,6 +5247,7 @@ class Session:
         _emit_ast: bool = True,
         block: bool = True,
         named_args: Optional[Dict[str, Any]] = None,
+        ast_stmt: Optional[proto.Bind] = None,
     ) -> Union[Any, AsyncJob]:
         """Private implementation of session.call
 
@@ -5249,6 +5257,7 @@ class Session:
             statement_params: Dictionary of statement level parameters to be set while executing this action.
             is_return_table: When set to a non-null value, it signifies whether the return type of sproc_name
                 is a table return type. This skips infer check and returns a dataframe with appropriate sql call.
+            ast_stmt: The statement that records this call, when the caller has already created it.
         """
 
         if named_args and isinstance(
@@ -5263,7 +5272,7 @@ class Session:
             )
 
         # AST.
-        stmt = None
+        stmt = ast_stmt
         if _emit_ast:
             stmt = self._ast_batch.bind()
             expr = with_src_position(stmt.expr.apply_expr, stmt)
@@ -5599,6 +5608,9 @@ class Session:
         When ``is_return_table`` is None, the return type is determined from the result
         of the CALL, which requires ``sproc_name``.
         """
+        # The procedure may change objects whose schemas are cached.
+        cached_analyze_attributes.clear_cache()
+
         if not block:
             results_cursor = self._conn.execute_async_and_notify_query_listener(
                 query, _statement_params=statement_params
@@ -5620,37 +5632,31 @@ class Session:
             return job
 
         if is_return_table is None:
-            try:
-                cursor = self._conn.execute_and_notify_query_listener(
-                    query, _statement_params=statement_params
-                )
-            except ProgrammingError as ex:
-                raise SnowparkClientExceptionMessages.SQL_EXCEPTION_FROM_PROGRAMMING_ERROR(
-                    ex
-                ) from ex
+            run_query = SnowflakePlan.Decorator.wrap_exception(self._conn.run_query)
+            qid = run_query(
+                query, ignore_results=True, _statement_params=statement_params
+            )["sfqid"]
             # Read the value of a single-row result before _is_scalar_sproc_result,
             # which may run a query on the same cursor.
-            qid, meta, row_count = cursor.sfqid, cursor.description, cursor.rowcount
+            cursor = self._conn._cursor
+            meta, row_count = cursor.description, cursor.rowcount
             rows = cursor.fetchall() if row_count == 1 else []
             if self._is_scalar_sproc_result(sproc_name, meta, row_count):
                 return result_set_to_rows(rows, meta)[0][0]
-            df = self.sql(result_scan_statement(qid), _ast_stmt=ast_stmt)
-            set_api_call_source(df, "Session.call")
-            return df
-
-        if is_return_table:
+        elif is_return_table:
             qid = self._conn.execute_and_get_sfqid(
                 query, statement_params=statement_params
             )
-            df = self.sql(result_scan_statement(qid), _ast_stmt=ast_stmt)
-            set_api_call_source(df, "Session.call")
-            return df
         else:
             # TODO SNOW-1672561: This here needs to emit an eval as well.
             df = self.sql(query, _ast_stmt=ast_stmt)
             set_api_call_source(df, "Session.call")
             # Note the collect is implicit within the stored procedure call, so should not emit_ast here.
             return df.collect(statement_params=statement_params, _emit_ast=False)[0][0]
+
+        df = self.sql(result_scan_statement(qid), _ast_stmt=ast_stmt)
+        set_api_call_source(df, "Session.call")
+        return df
 
     def _is_scalar_sproc_result(
         self, sproc_name: str, result_meta: List[Any], row_count: int
@@ -5659,8 +5665,6 @@ class Session:
 
         A scalar procedure returns one row with one column named after the procedure.
         """
-        if sproc_name.strip().upper().startswith("SYSTEM$"):
-            return True
         if len(result_meta) != 1 or row_count != 1:
             return False
         column_name = result_meta[0].name
@@ -5669,14 +5673,21 @@ class Session:
             name = name[1:-1].replace('""', '"')
         if column_name.upper() != name.upper():
             return False
+        if name.upper().startswith("SYSTEM$"):
+            # SHOW PROCEDURES doesn't list all system procedures, so skip the lookup.
+            return True
 
         # A table procedure with a single column named after itself gives the same
         # result, so look up the kind of the procedures with this name.
         kinds = set()
         try:
-            scope = f" in schema {'.'.join(prefix)}" if prefix else ""
+            # In "db..proc", the omitted schema is PUBLIC.
+            schema = ".".join(part or "PUBLIC" for part in prefix)
+            scope = f" in schema {schema}" if schema else ""
+            # A backslash is an escape character in the LIKE pattern as well.
+            pattern = escape_quotes_and_backslashes(column_name.replace("\\", r"\\"))
             rows = self.sql(
-                f"show procedures like '{escape_single_quotes(column_name)}'{scope}",
+                f"show procedures like '{pattern}'{scope}",
                 _emit_ast=False,
             )._internal_collect_with_tag_no_telemetry()
             kinds = {

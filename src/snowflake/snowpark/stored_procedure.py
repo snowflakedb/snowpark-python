@@ -59,6 +59,14 @@ class StoredProcedure:
     Call an instance of :class:`StoredProcedure` to invoke a stored procedure.
     The input should be Python literal values.
 
+    Arguments can be passed by position, as in ``my_sp(1, 2)``, or by name, as in ``my_sp(b=2, a=1)``,
+    but not both in the same call. The names are the argument names of the stored procedure in
+    Snowflake: ``arg1``, ``arg2``, ... unless it was registered with ``preserve_parameter_names=True``.
+    A name is case-insensitive unless it is double-quoted, e.g. ``**{'"MyArg"': 1}``.
+    ``session``, ``statement_params`` and ``block`` are parameters of the call itself and are not
+    passed to the stored procedure. Use a different letter case for an argument with such a name,
+    e.g. ``BLOCK=5``. Named arguments are not supported in local testing mode.
+
     See Also:
         - :class:`StoredProcedureRegistration`
         - :func:`~snowflake.snowpark.functions.sproc`
@@ -176,6 +184,15 @@ class StoredProcedure:
             if not block:
                 return res
         else:
+            call_stmt = None
+            if sproc_expr is not None and self._is_return_table and kwargs:
+                # Session._call records statement_params as the named arguments of its
+                # expression. Record a named call as an application of this procedure
+                # instead, where the named arguments are those of the procedure.
+                call_stmt = session._ast_batch.bind()
+                call_stmt.expr.CopyFrom(sproc_expr)
+                with_src_position(call_stmt.expr.apply_expr, call_stmt)
+                session._ast_batch.eval(call_stmt)
             res = session._call(
                 self.name,
                 *args,
@@ -184,6 +201,7 @@ class StoredProcedure:
                 _emit_ast=self._is_return_table and not kwargs,
                 block=block,
                 named_args=kwargs,
+                ast_stmt=call_stmt,
             )
 
         if self._is_return_table:

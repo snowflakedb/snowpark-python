@@ -44,6 +44,7 @@
 - Fixed a bug where `DataFrameReader.dbapi` could hang in thread mode when a partition failed while uploads were failing.
 - Fixed a bug where `DataFrameReader.dbapi` did not close its connections to Databricks when reading with `udtf_configs`.
 - Fixed a bug where `DataFrameReader.dbapi` failed to create its temporary table when a column name was a reserved word.
+- Fixed a bug where a DataFrame kept using the cached schema of a table that was changed by a table stored procedure called with `Session.call(..., return_dataframe=True)` or through a `StoredProcedure` object.
 - Fixed a bug where `DataFrame.collect` and `DataFrame.to_local_iterator` called from several threads could return rows with the column names of another query, or raise `ValueError`.
 
 ### Snowpark Local Testing Updates

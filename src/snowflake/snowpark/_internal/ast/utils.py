@@ -504,6 +504,7 @@ def build_sproc_apply(  # type: ignore[no-untyped-def] # TODO(SNOW-1491199) # Fu
     ast: proto.Expr,
     sproc_id: int,
     statement_params: Optional[Dict[str, str]] = None,
+    /,
     *args: Tuple[Union[proto.Expr, Any]],
     **kwargs,
 ) -> None:  # pragma: no cover
@@ -580,6 +581,7 @@ def build_indirect_table_fn_apply(
 # TODO(SNOW-1491199) - This method is not covered by tests until the end of phase 0. Drop the pragma when it is covered.
 def build_fn_apply_args(
     ast: proto.Expr,
+    /,
     *args: Tuple[Union[proto.Expr, Any]],
     **kwargs: Dict[str, Union[proto.Expr, Any]],
 ) -> None:  # pragma: no cover
