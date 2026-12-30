@@ -39,15 +39,18 @@ unit-tested directly.
 import hashlib
 import io
 import json
+import logging
 import math
 import os
 import re
 import time
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from snowflake.snowpark import DataFrame, Session
+
+_logger = logging.getLogger(__name__)
 
 STATUS_FIELD = "extraction_status"
 SCORES_FIELD = "extraction_scores"
@@ -229,6 +232,44 @@ def is_throttle_error(error: str) -> bool:
     if is_unknown_model_error(text) or "malformed request" in text:
         return False
     return any(pattern.search(text) for pattern in _THROTTLE_PATTERNS)
+
+
+# Signatures of a whole-statement failure that re-running every row as its own single
+# query cannot isolate (timeouts, cancellations, transport/session drops, warehouse or
+# privilege/credit errors). Falling back on these would re-send rows that may already
+# have been processed and billed by AI_COMPLETE before the statement failed.
+_NON_ISOLATABLE_BATCH_PATTERNS = (
+    re.compile(r"\b000604\b"),  # SQL execution canceled
+    re.compile(r"\b000630\b"),  # Statement reached its statement or warehouse timeout
+    re.compile(r"\bcancell?ed\b"),
+    re.compile(r"\btimed?\s*out\b"),
+    re.compile(r"\btimeout\b"),
+    re.compile(r"\baborted\b"),
+    re.compile(r"\bconnection\b"),
+    re.compile(r"\bnetwork\b"),
+    re.compile(r"\bbroken pipe\b"),
+    re.compile(r"\breset by peer\b"),
+    re.compile(r"session no longer exists"),
+    re.compile(r"authentication token has expired"),
+    re.compile(r"no active warehouse"),
+    re.compile(r"warehouse .* (suspended|does not exist)"),
+    re.compile(r"credit limit"),
+    re.compile(r"insufficient privileges"),
+    re.compile(r"access control error"),
+)
+
+
+def is_non_isolatable_batch_error(exc: Exception) -> bool:
+    """True when a batch statement failure affects the whole statement rather than one
+    bad row (unknown model, throttling, timeout, cancel, connection/session/warehouse/
+    privilege/credit errors), so falling back to single queries would not isolate a bad
+    input and could bill already-completed rows twice."""
+    if isinstance(exc, (ConnectionError, TimeoutError)):
+        return True
+    text = str(exc).lower()
+    if is_unknown_model_error(text) or is_throttle_error(text):
+        return True
+    return any(pattern.search(text) for pattern in _NON_ISOLATABLE_BATCH_PATTERNS)
 
 
 # AI_COMPLETE accepts a FILE up to about 15 MB (claude-sonnet-5-5 took 14.99 MB and
@@ -1084,13 +1125,43 @@ def qualify_listed_name(
 # claude-sonnet-5-5 rejects response_format, so the schema travels in the predicate and
 # the answer comes back as text. show_details adds the call's token usage beside it
 # (see split_details); with the session's token switch off the call goes without it.
+def _ai_complete_expr(
+    show_details: bool, predicate: str, file_expr: str, model_params: str
+) -> str:
+    """One AI_COMPLETE(...) call expression, shared by single-call and batched SQL."""
+    details = "show_details => TRUE, " if show_details else ""
+    return (
+        f"AI_COMPLETE(model => ?, predicate => {predicate}, "
+        f"file => {file_expr}, "
+        f"model_parameters => PARSE_JSON({model_params}), "
+        f"{details}return_error_details => TRUE)"
+    )
+
+
 def ai_complete_sql(show_details: bool) -> str:
     """The AI_COMPLETE statement each call runs, with or without show_details."""
+    return f"SELECT {_ai_complete_expr(show_details, '?', 'TO_FILE(?)', '?')}"
+
+
+def batch_sql(show_details: bool, rows: int) -> str:
+    """One statement for ``rows`` AI_COMPLETE calls (see ``CallBatch``). The model is the
+    first bind; each row binds ``(idx, predicate, staged path, model_parameters JSON)``
+    and comes back as ``(idx, answer)``, the answer ``ai_complete_sql`` would give, or
+    ``NULL`` when ``TRY_TO_FILE`` could not resolve that row's staged path (so one missing
+    or inaccessible file does not abort the other rows in the batch)."""
+    if rows < 1:
+        raise ValueError(f"batch_sql requires at least one row, got {rows}")
+    source = " UNION ALL ".join(
+        "SELECT ? AS idx, ? AS predicate, ? AS file_path, ? AS model_params"
+        for _ in range(rows)
+    )
+    resolved = (
+        f"SELECT idx, predicate, TRY_TO_FILE(file_path) AS f, model_params "
+        f"FROM ({source})"
+    )
+    expr = _ai_complete_expr(show_details, "predicate", "f", "model_params")
     return (
-        "SELECT AI_COMPLETE(model => ?, predicate => ?, file => TO_FILE(?), "
-        "model_parameters => PARSE_JSON(?), "
-        + ("show_details => TRUE, " if show_details else "")
-        + "return_error_details => TRUE)"
+        f"SELECT idx, CASE WHEN f IS NULL THEN NULL ELSE {expr} END FROM ({resolved})"
     )
 
 
@@ -1426,6 +1497,272 @@ class Submitted:
     model: str
 
 
+# A statement is closed, and the next calls go in a new one, once the predicates bound to
+# it add up to this many characters.
+MAX_STATEMENT_BIND_CHARS = 8_000_000
+
+
+@dataclass(frozen=True)
+class QueuedCall:
+    """One AI_COMPLETE call queued for submission."""
+
+    predicate: str
+    staged: str
+    max_tokens: int
+
+    @property
+    def model_parameters_json(self) -> str:
+        return json.dumps({"max_tokens": self.max_tokens})
+
+
+class CallBatch:
+    """The AI_COMPLETE calls of one chunk, sent as the rows of ONE statement instead of
+    one query each. One query per call competes for the warehouse's
+    MAX_CONCURRENCY_LEVEL (8 by default, 32 at most), so most of a chunk waits in the
+    queue; the rows of one statement do not.
+
+    A call is added with ``add`` and the statement is sent by ``start`` (the submitter
+    does this after a chunk is queued). ``result`` gives a row's answer in the shape of
+    a single call's job result. A file the model cannot read fails only its own row, in
+    the answer. A failure of the whole statement is raised from every row's ``result``,
+    so the extraction handles it per call like a single call's failure: systemic errors
+    (unknown model, throttling, timeouts, cancellations, transport/session/warehouse/
+    privilege/credit failures) and single-row batches are raised directly without
+    re-running completed rows, while other multi-row statement failures (e.g. a missing
+    staged file) log a warning and fall back to one query per call to isolate the bad
+    input. On throttling, ``on_throttle`` is notified with the batch size so the
+    submitter can halve future batches."""
+
+    def __init__(
+        self,
+        session: Session,
+        model: str,
+        show_details: bool,
+        submit_single: Callable[[str, QueuedCall], Any],
+        max_calls: Optional[int] = None,
+        on_throttle: Optional[Callable[[int], None]] = None,
+    ) -> None:
+        self.session = session
+        self.model = model
+        self.show_details = show_details
+        self._submit_single = submit_single
+        self.max_calls = max_calls
+        self._on_throttle = on_throttle
+        self.calls: List[QueuedCall] = []
+        self.predicate_chars = 0
+        self._started = False
+        self._resolved = False
+        self._job: Any = None
+        self._answers: Dict[Any, Any] = {}
+        self._batch_error: Optional[Exception] = None
+        self._fallback_jobs: Optional[List[Any]] = None
+        self._row_fallback_jobs: Dict[int, Any] = {}
+
+    def can_fit(self, predicate: str) -> bool:
+        """Whether a call with ``predicate`` fits in this batch without exceeding the
+        call-count or bind-character limit. An empty batch always accepts its first
+        call so a single oversized predicate still gets sent."""
+        limit = MAX_CALLS_IN_FLIGHT if self.max_calls is None else self.max_calls
+        if len(self.calls) >= limit:
+            return False
+        return (
+            not self.calls
+            or self.predicate_chars + len(predicate) <= MAX_STATEMENT_BIND_CHARS
+        )
+
+    def add(self, call: QueuedCall) -> "RowJob":
+        self.calls.append(call)
+        self.predicate_chars += len(call.predicate)
+        return RowJob(self, len(self.calls) - 1)
+
+    def start(self) -> None:
+        """Send the statement, once."""
+        if self._started or not self.calls:
+            return
+        self._started = True
+        params: List[Any] = [self.model]
+        for idx, call in enumerate(self.calls):
+            params.extend(
+                [idx, call.predicate, call.staged, call.model_parameters_json]
+            )
+        try:
+            self._job = self.session.sql(
+                batch_sql(self.show_details, len(self.calls)), params=params
+            ).collect_nowait()
+        except Exception as exc:
+            self._batch_error = exc
+
+    def _submit_single_job(self, call: QueuedCall) -> Any:
+        try:
+            return self._submit_single(self.model, call)
+        except Exception as exc:
+            return FailedJob(exc)
+
+    def _fallback_to_singles(self) -> List[Any]:
+        """Send every call as its own query, as an extraction without batching does."""
+        return [self._submit_single_job(call) for call in self.calls]
+
+    def _resolve(self) -> None:
+        """Collect the batch statement once.
+
+        Rows whose ``TRY_TO_FILE`` resolved to ``NULL`` come back with a ``None``
+        answer; only those rows are retried individually with ``TO_FILE`` so the
+        remaining rows in the batch are not re-run and the failing files still
+        surface their native Snowflake error. If the whole multi-row statement
+        fails with a potentially isolatable error, fall back to single queries
+        for all rows.
+        """
+        if self._resolved:
+            return
+        self.start()
+        if self._batch_error is None:
+            try:
+                self._answers = {row[0]: row[1] for row in self._job.result()}
+            except Exception as exc:
+                self._batch_error = exc
+        if self._batch_error is not None:
+            if is_throttle_error(str(self._batch_error)):
+                if self._on_throttle is not None and len(self.calls) > 1:
+                    self._on_throttle(len(self.calls))
+            elif len(self.calls) > 1 and not is_non_isolatable_batch_error(
+                self._batch_error
+            ):
+                _logger.warning(
+                    "Batched AI_COMPLETE statement of %d calls on model %s failed; "
+                    "falling back to single queries: %s",
+                    len(self.calls),
+                    self.model,
+                    str(self._batch_error)[:500],
+                )
+                self._batch_error = None
+                self._fallback_jobs = self._fallback_to_singles()
+        else:
+            null_indices = [
+                idx
+                for idx in range(len(self.calls))
+                if idx in self._answers and self._answers[idx] is None
+            ]
+            if null_indices:
+                _logger.warning(
+                    "Batched AI_COMPLETE statement of %d calls on model %s returned "
+                    "NULL for %d row(s) (unresolved file); retrying those row(s) "
+                    "individually",
+                    len(self.calls),
+                    self.model,
+                    len(null_indices),
+                )
+                for idx in null_indices:
+                    self._row_fallback_jobs[idx] = self._submit_single_job(
+                        self.calls[idx]
+                    )
+        self._resolved = True
+
+    def result(self, idx: int) -> Any:
+        """Call ``idx``'s answer as ``[[answer]]``, like one query's job result."""
+        self._resolve()
+        if self._batch_error is not None:
+            raise self._batch_error
+        if self._fallback_jobs is not None:
+            return self._fallback_jobs[idx].result()
+        if idx in self._row_fallback_jobs:
+            return self._row_fallback_jobs[idx].result()
+        if idx not in self._answers:
+            raise RuntimeError(f"the statement returned no answer for call {idx}")
+        return [[self._answers[idx]]]
+
+
+@dataclass
+class RowJob:
+    """One call of a ``CallBatch``, with the ``result`` of an async job."""
+
+    batch: CallBatch
+    idx: int
+
+    def result(self) -> Any:
+        return self.batch.result(self.idx)
+
+
+@dataclass
+class FailedJob:
+    """A job whose query could not be sent: ``result`` raises why."""
+
+    error: Exception
+
+    def result(self) -> Any:
+        raise self.error
+
+
+class CallSubmitter:
+    """Submits AI_COMPLETE calls either as single queries or grouped into
+    ``CallBatch`` statements, keeping batching state out of ``DocumentExtraction`` and
+    sharing the single-query path between unbatched reads and batch fallback."""
+
+    def __init__(self, session: Session, show_details: bool, batched: bool) -> None:
+        self.session = session
+        self.show_details = show_details
+        self.batched = batched
+        self.call_sql = ai_complete_sql(show_details)
+        self._open_batch: Optional[CallBatch] = None
+        self._batch_size_cap: Optional[int] = None
+        self._throttled_batch_size: int = 0
+
+    @property
+    def max_batch_size(self) -> int:
+        if self._batch_size_cap is None:
+            return MAX_CALLS_IN_FLIGHT
+        return min(self._batch_size_cap, MAX_CALLS_IN_FLIGHT)
+
+    def _note_throttled_batch(self, size: int) -> None:
+        self._throttled_batch_size = max(self._throttled_batch_size, size)
+
+    def halve_batch_size_if_throttled(self) -> None:
+        """Halve the batch size for subsequent rounds after a multi-row batch was
+        throttled, so retries send smaller statements instead of resending the same
+        throttled batch unchanged."""
+        if self.batched and self._throttled_batch_size > 1:
+            new_size = max(1, min(self.max_batch_size, self._throttled_batch_size) // 2)
+            _logger.warning(
+                "Batched AI_COMPLETE statement of %d calls was throttled; "
+                "reducing max batch size from %d to %d",
+                self._throttled_batch_size,
+                self.max_batch_size,
+                new_size,
+            )
+            self._batch_size_cap = new_size
+        self._throttled_batch_size = 0
+
+    def submit_single(self, model: str, call: QueuedCall) -> Any:
+        return self.session.sql(
+            self.call_sql,
+            params=[model, call.predicate, call.staged, call.model_parameters_json],
+        ).collect_nowait()
+
+    def submit(
+        self, model: str, predicate: str, staged: str, max_tokens: int
+    ) -> Submitted:
+        call = QueuedCall(predicate, staged, max_tokens)
+        if not self.batched:
+            return Submitted(self.submit_single(model, call), model)
+        batch = self._open_batch
+        if batch is None or batch.model != model or not batch.can_fit(predicate):
+            self.flush()
+            batch = self._open_batch = CallBatch(
+                self.session,
+                model,
+                self.show_details,
+                self.submit_single,
+                max_calls=self.max_batch_size,
+                on_throttle=self._note_throttled_batch,
+            )
+        return Submitted(batch.add(call), model)
+
+    def flush(self) -> None:
+        """Send the open batch, if any. Called once a chunk's calls are all queued."""
+        if self._open_batch is not None:
+            self._open_batch.start()
+            self._open_batch = None
+
+
 def result_row(file: FileState, fields: Optional[List[str]] = None) -> List[Any]:
     """The output row ``[STAGE_PATH, VALUE, ERROR, SCORES, INPUT_TOKENS, OUTPUT_TOKENS]``
     of one file: its parts merged in page order, so a table split across ranges comes
@@ -1480,6 +1817,7 @@ class DocumentExtraction:
         show_details: bool = True,
         external_stages: bool = True,
         heic_conversion: bool = True,
+        batched_calls: bool = True,
     ) -> None:
         """Precompute the schema sent to the model (with the status field added and
         every scalar made nullable) and its instruction text. ``models`` are the
@@ -1488,7 +1826,9 @@ class DocumentExtraction:
         their token usage (``ai_complete_sql``). ``external_stages`` says whether an
         external stage's files are named by its URL (``list_files``).
         ``heic_conversion`` says whether HEIC images are converted to JPEG or
-        rejected as unsupported (``load_file``)."""
+        rejected as unsupported (``load_file``). ``batched_calls`` says whether the calls
+        of a chunk are sent as the rows of one statement (``CallBatch``) instead of one
+        query each."""
         self.session = session
         self.external_stages = external_stages
         self.supported_extensions = (
@@ -1496,7 +1836,7 @@ class DocumentExtraction:
             if heic_conversion
             else SUPPORTED_FILE_EXTENSIONS - HEIC_EXTENSIONS
         )
-        self.call_sql = ai_complete_sql(show_details)
+        self.submitter = CallSubmitter(session, show_details, batched_calls)
         self.schema = response_format["schema"]
         self.sent_schema = with_status(response_format)["schema"]
         self.instruction = "\n\n" + schema_instruction(self.sent_schema)
@@ -1571,10 +1911,12 @@ class DocumentExtraction:
         return True
 
     def wait_if_throttled(self) -> None:
-        """Wait before the next round if a call in the last one was throttled."""
+        """Wait before the next round if a call in the last one was throttled, and halve
+        the batch size if a multi-row batch was throttled."""
         if self.throttle_wait:
             _sleep(self.throttle_wait)
             self.throttle_wait = 0
+            self.submitter.halve_batch_size_if_throttled()
 
     @staticmethod
     def read_bytes(name: str) -> bytes:
@@ -1761,12 +2103,7 @@ class DocumentExtraction:
         """Submit one AI_COMPLETE call for ``staged`` to the model in use and return it
         in flight; counts against ``file``'s call budget."""
         file.calls += 1
-        model = self.model
-        job = self.session.sql(
-            self.call_sql,
-            params=[model, predicate, staged, json.dumps({"max_tokens": max_tokens})],
-        ).collect_nowait()
-        return Submitted(job, model)
+        return self.submitter.submit(self.model, predicate, staged, max_tokens)
 
     @staticmethod
     def collect(
@@ -1800,7 +2137,7 @@ class DocumentExtraction:
                 break
             self.wait_if_throttled()
             again: List[Tuple[FileState, int, int]] = []
-            for chunk in chunks(segments, MAX_CALLS_IN_FLIGHT):
+            for chunk in chunks(segments, self.submitter.max_batch_size):
                 jobs = self.submit_plans(chunk, tasks)
                 again += self.collect_plans(jobs, tasks)
             segments = again
@@ -1874,6 +2211,7 @@ class DocumentExtraction:
                 tasks.append((file, a, b, "first"))
                 continue
             jobs.append((file, a, b, job))
+        self.submitter.flush()
         return jobs
 
     def collect_plans(
@@ -1925,7 +2263,7 @@ class DocumentExtraction:
         while tasks:
             self.wait_if_throttled()
             next_round: List[Task] = []
-            for chunk in chunks(tasks, MAX_CALLS_IN_FLIGHT):
+            for chunk in chunks(tasks, self.submitter.max_batch_size):
                 next_round += self.run_chunk(chunk, max_calls_per_file)
             tasks = next_round
             if tasks:
@@ -1986,6 +2324,7 @@ class DocumentExtraction:
                 )
                 continue
             jobs.append((file, start, end, budget_name, job))
+        self.submitter.flush()
         return jobs, oversized
 
     def collect_calls(
@@ -2073,6 +2412,7 @@ def run(
     show_details: bool = True,
     external_stages: bool = True,
     heic_conversion: bool = True,
+    batched_calls: bool = True,
 ) -> DataFrame:
     """Extract the schema's fields from every file under ``path``; one output row per
     file, however many AI_COMPLETE calls it took.
@@ -2097,6 +2437,10 @@ def run(
         heic_conversion: whether HEIC and HEIF images are converted to JPEG; False
             (the session's HEIC switch off) rejects them as unsupported file types,
             without registering the converter UDF.
+        batched_calls: whether the calls of a chunk are sent as the rows of one
+            statement (``CallBatch``) instead of one query each, so they do not queue
+            behind the warehouse's MAX_CONCURRENCY_LEVEL; False (the session's
+            batching switch off) sends one query per call instead.
 
     Raises:
         NoModelAvailable (a RuntimeError): AI_COMPLETE knows none of ``models`` (not
@@ -2127,6 +2471,7 @@ def run(
         show_details,
         external_stages,
         heic_conversion,
+        batched_calls,
     )
     # 1. List the files under the path, with their sizes.
     listed = extraction.list_files(path)
