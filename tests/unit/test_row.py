@@ -250,13 +250,16 @@ def test_case_sensitive():
     with pytest.raises(KeyError):
         emp["Salary"]
 
-    Employee = Row._builder.build("name", "salary").set_case_sensitive(False).to_row()
+    Employee = (
+        Row._RowBuilder().build("name", "salary").set_case_sensitive(False).to_row()
+    )
     emp = Employee("Don Janaher", 1000)
     assert emp.name == "Don Janaher" and emp.salary == 1000
     assert emp.Name == "Don Janaher" and emp.Salary == 1000
 
     emp = (
-        Row._builder.build(name="Don Janaher", salary=1000)
+        Row._RowBuilder()
+        .build(name="Don Janaher", salary=1000)
         .set_case_sensitive(False)
         .to_row()
     )
@@ -285,9 +288,16 @@ def test_case_sensitive():
         emp["Salary"]
 
     # case_sensitive is an acceptable named arg when creating row with row builder
-    emp = Row._builder.build(
-        name="Don Janaher", salary=1000, case_sensitive=False, department="Engineering"
-    ).to_row()
+    emp = (
+        Row._RowBuilder()
+        .build(
+            name="Don Janaher",
+            salary=1000,
+            case_sensitive=False,
+            department="Engineering",
+        )
+        .to_row()
+    )
     assert emp.as_dict() == {
         "name": "Don Janaher",
         "salary": 1000,
@@ -303,10 +313,48 @@ def test_case_sensitive():
     # when rows are quoted, fields are always case sensitive
     with pytest.raises(ValueError):
         Employee = (
-            Row._builder.build('"name"', "salary").set_case_sensitive(False).to_row()
+            Row._RowBuilder()
+            .build('"name"', "salary")
+            .set_case_sensitive(False)
+            .to_row()
         )
 
     with pytest.raises(ValueError):
         Employee = (
-            Row._builder.build("'name'", "salary").set_case_sensitive(False).to_row()
+            Row._RowBuilder()
+            .build("'name'", "salary")
+            .set_case_sensitive(False)
+            .to_row()
         )
+
+
+def test_queries_do_not_share_a_row_builder(monkeypatch):
+    from snowflake.connector.cursor import ResultMetadata
+    from snowflake.snowpark._internal.utils import result_set_to_rows
+
+    meta_a = [
+        ResultMetadata("A", 0, None, None, None, None, True),
+        ResultMetadata("B", 0, None, None, None, None, True),
+    ]
+    meta_x = [
+        ResultMetadata("X", 0, None, None, None, None, True),
+        ResultMetadata("Y", 0, None, None, None, None, True),
+    ]
+
+    orig_set_case_sensitive = Row._RowBuilder.set_case_sensitive
+    entered = False
+
+    def interleaved_set_case_sensitive(self, case_sensitive):
+        nonlocal entered
+        result = orig_set_case_sensitive(self, case_sensitive)
+        if not entered:
+            entered = True
+            result_set_to_rows([(10, 20)], meta_x)
+        return result
+
+    monkeypatch.setattr(
+        Row._RowBuilder, "set_case_sensitive", interleaved_set_case_sensitive
+    )
+
+    rows = result_set_to_rows([(1, 2)], meta_a)
+    assert rows[0].as_dict() == {"A": 1, "B": 2}

@@ -982,7 +982,7 @@ def test_to_json_value_numpy_array():
 
 
 def test_to_tool_result_snowpark_dataframe_with_duplicate_column_names():
-    row = Row._builder.build("x", "y", "z").to_row()
+    row = Row._RowBuilder().build("x", "y", "z").to_row()
     row.__dict__["_fields"] = ("A", "A", "B")
     df = FakeDataFrame([row], names=["A", "A", "B"])
     result = to_tool_result(df, max_rows=10, max_result_bytes=10_000)
