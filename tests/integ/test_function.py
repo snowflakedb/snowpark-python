@@ -3385,6 +3385,7 @@ def test_try_to_file_null_and_invalid(session, file_stage):
 )
 def test_sys_context_functions(session):
     from snowflake.snowpark.functions import (
+        getvariable,
         is_instance_role_in_session,
         is_organization_user_group_in_session,
         set_sys_context,
@@ -3406,6 +3407,19 @@ def test_sys_context_functions(session):
     assert res[0]["PUBLIC"] is True
     assert res[0]["MISSING"] is False
 
+    # without a cast, the value and its type are exactly what Snowflake returns. The type is
+    # VARCHAR or BOOLEAN/NUMBER depending on the account's behavior change bundles
+    uncast = df.select(
+        sys_context("SNOWFLAKE$SESSION", "IS_ROLE_ACTIVATED", "PUBLIC"),
+        sys_context(lit("SNOWFLAKE$SESSION"), lit("ID")),
+    ).collect()[0]
+    expected = session.sql(
+        "select sys_context('SNOWFLAKE$SESSION', 'IS_ROLE_ACTIVATED', 'PUBLIC'),"
+        " sys_context('SNOWFLAKE$SESSION', 'ID')"
+    ).collect()[0]
+    assert [(type(v), v) for v in uncast] == [(type(v), v) for v in expected]
+    assert str(uncast[0]).upper() == "TRUE"
+
     # session variables return the previous value
     namespace = f"snowpark_ns_{Utils.random_alphanumeric_str(6)}"
     first = df.select(set_sys_context(namespace, "k", "v1")).collect()
@@ -3413,6 +3427,15 @@ def test_sys_context_functions(session):
     second = df.select(set_sys_context(namespace, "k", lit("v2"))).collect()
     assert second[0][0] == "v1"
     assert df.select(sys_context(namespace, "k")).collect()[0][0] == "v2"
+    assert df.select(getvariable(f"{namespace}.k")).collect()[0][0] == "v2"
+
+    # without a namespace, the key is the whole name of the session variable
+    variable = f"snowpark_var_{Utils.random_alphanumeric_str(6)}"
+    assert df.select(sys_context(None, variable)).collect()[0][0] is None
+    first = df.select(set_sys_context(None, lit(variable), "v1")).collect()
+    assert first[0][0] is None
+    assert df.select(sys_context(None, variable)).collect()[0][0] == "v1"
+    assert df.select(getvariable(variable)).collect()[0][0] == "v1"
 
     # immutable session attributes
     attr = f"a_{Utils.random_alphanumeric_str(6)}"
@@ -3441,6 +3464,34 @@ def test_sys_context_functions(session):
             df.select(is_instance_role_in_session(instance, "user")).collect()
     query = df.select(is_instance_role_in_session("a'b", "user")).queries["queries"][-1]
     assert "is_instance_role_in_session('a''b', 'user')" in query
+
+
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="context functions are not supported in local testing",
+)
+def test_is_instance_role_in_session_with_instance(session):
+    from snowflake.snowpark.functions import is_instance_role_in_session
+
+    df = session.create_dataframe([1])
+    class_name = "SNOWFLAKE.ML.TOP_INSIGHTS"
+    instance = (
+        f"{session.get_fully_qualified_current_schema()}"
+        f".SNOWPARK_INSTANCE_{Utils.random_alphanumeric_str(10).upper()}"
+    )
+    try:
+        session.sql(f"CREATE {class_name} {instance}()").collect()
+    except SnowparkSQLException as e:
+        pytest.skip(f"cannot create an instance of {class_name}: {e.message}")
+    try:
+        # the role that creates the instance inherits its instance roles
+        for args in ((instance, "mlconsumer"), (lit(instance), lit("MLCONSUMER"))):
+            assert df.select(is_instance_role_in_session(*args)).collect()[0][0] is True
+        # an instance role that the class does not define is an error, not False
+        with pytest.raises(SnowparkSQLException, match="does not have role"):
+            df.select(is_instance_role_in_session(instance, "no_such_role")).collect()
+    finally:
+        session.sql(f"DROP {class_name} {instance}").collect()
 
 
 @pytest.mark.skipif(

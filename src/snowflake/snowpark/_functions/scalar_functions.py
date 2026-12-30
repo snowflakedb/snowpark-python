@@ -502,11 +502,13 @@ def is_instance_role_in_session(
 ) -> Column:
     """
     Returns True if the active primary or secondary roles of the current session inherit the specified
-    instance role; otherwise, returns False.
+    instance role; otherwise, returns False. It is an error, not False, if the instance does not exist or
+    its class does not define the instance role.
 
     Args:
-        instance_name: The (qualified) name of the instance, for example a class instance.
-        instance_role_name: The name of the instance role.
+        instance_name: The (qualified) name of the instance of a class.
+        instance_role_name: The name of the instance role. Each class defines its own instance roles, for
+            example ``user`` for ``SNOWFLAKE.ML.ANOMALY_DETECTION``.
 
     Snowflake requires both arguments to be constants. A Python string is sent as a string literal (not as a
     column name); a :class:`~snowflake.snowpark.Column` must be a constant expression such as ``lit(...)``.
@@ -514,7 +516,7 @@ def is_instance_role_in_session(
     Example::
 
         >>> df = session.create_dataframe([1])
-        >>> result = df.select(is_instance_role_in_session("my_db.my_schema.my_instance", "user")).collect()  # doctest: +SKIP
+        >>> result = df.select(is_instance_role_in_session("my_db.my_schema.my_anomaly_detector", "user")).collect()  # doctest: +SKIP
     """
     return builtin("is_instance_role_in_session", _emit_ast=_emit_ast)(
         instance_name, instance_role_name
@@ -542,8 +544,8 @@ def is_organization_user_group_in_session(role: str, _emit_ast: bool = True) -> 
 
 @publicapi
 def sys_context(
-    namespace: str,
-    property_or_function: str,
+    namespace: Optional[Union[str, Column]],
+    property_or_function: Union[str, Column],
     *args: Union[str, Column],
     _emit_ast: bool = True,
 ) -> Column:
@@ -552,12 +554,19 @@ def sys_context(
     (for example ``SNOWFLAKE$SESSION``, ``SNOWFLAKE$ENVIRONMENT`` or ``SNOWFLAKE$SESSION_ATTRIBUTES``).
     Without ``args`` the property is retrieved; with ``args`` the function is called with them, for example
     ``sys_context("SNOWFLAKE$SESSION", "IS_ROLE_ACTIVATED", "PUBLIC")``.
-    The result is a VARCHAR (or NULL); cast it, for example with ``.cast("boolean")``, if another type is needed.
-    Use :func:`set_sys_context` to set values in the ``SNOWFLAKE$SESSION_ATTRIBUTES`` namespace.
+    It also reads the session attributes and session variables that :func:`set_sys_context` sets.
+
+    The type of the result depends on the property or function. Most return a VARCHAR. Some, such as
+    ``IS_ROLE_ACTIVATED`` and ``ID`` of ``SNOWFLAKE$SESSION``, return a BOOLEAN or NUMBER, or a VARCHAR in
+    accounts that don't have the 2026_06 behavior change bundle. A cast, for example ``.cast("boolean")``,
+    works in both cases, unless the result is NULL: Snowflake can then fail with "NULL result in a
+    non-nullable column" if the result already has the type it is cast to.
 
     Args:
-        namespace: The name of the context namespace. A Python string is sent as a string literal.
-        property_or_function: The name of the property or function. A Python string is sent as a string literal.
+        namespace: The name of the context namespace. A Python string is sent as a string literal. ``None``
+            (NULL) reads the session variable named by ``property_or_function``, without a namespace prefix.
+        property_or_function: The name of the property, function, session attribute or session variable.
+            A Python string is sent as a string literal.
         args: Arguments of the function. Python strings are sent as string literals.
 
     Snowflake requires all arguments to be constants, so a :class:`~snowflake.snowpark.Column` must be a
@@ -578,8 +587,8 @@ def sys_context(
 
 @publicapi
 def set_sys_context(
-    namespace: str,
-    key: str,
+    namespace: Optional[Union[str, Column]],
+    key: Union[str, Column],
     value: Union[str, Column],
     _emit_ast: bool = True,
 ) -> Column:
@@ -590,11 +599,16 @@ def set_sys_context(
     (or NULL) is returned. Namespaces and keys are case-sensitive.
 
     Args:
-        namespace: The namespace. A Python string is sent as a string literal.
+        namespace: The namespace. A Python string is sent as a string literal. Except for
+            ``SNOWFLAKE$SESSION_ATTRIBUTES``, it is the prefix of the session variable name: namespace
+            ``"myns"`` and key ``"mykey"`` set the variable ``myns.mykey``. With ``None`` (NULL) there is no
+            prefix, so ``key`` is the whole name of the session variable.
         key: The attribute or variable name. A Python string is sent as a string literal.
-        value: The value, a Python string (sent as a string literal) or a constant
-            :class:`~snowflake.snowpark.Column` expression such as ``lit(...)``. Snowflake requires all
-            arguments to be constants.
+        value: The value, a Python string (sent as a string literal) or a constant string expression such as
+            ``lit("v1")``.
+
+    Snowflake requires all arguments to be constant strings. Referencing a column is an error, and so are
+    numbers and casts, for example ``lit(5)`` or ``lit("v1").cast("string")``.
 
     Note:
         This function has a side effect, so set the value with a dedicated query, for example

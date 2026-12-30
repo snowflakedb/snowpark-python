@@ -310,13 +310,13 @@ Functions
     is_decimal
     is_double
     is_granted_to_invoker_role
+    is_instance_role_in_session
     is_integer
     is_null
     is_null_value
     is_object
-    is_real
-    is_instance_role_in_session
     is_organization_user_group_in_session
+    is_real
     is_role_in_session
     is_time
     is_timestamp_ltz
@@ -445,8 +445,8 @@ Functions
     seq4
     seq8
     sequence
-    set_sys_context
     service
+    set_sys_context
     sha1
     sha1_binary
     sha2
