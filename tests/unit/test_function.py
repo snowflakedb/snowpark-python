@@ -13,6 +13,9 @@ from snowflake.snowpark._internal.analyzer.table_function import (
     NamedArgumentsTableFunction,
     PosArgumentsTableFunction,
 )
+from snowflake.snowpark._internal.select_projection_complexity_utils import (
+    has_invalid_projection_merge_functions,
+)
 from snowflake.snowpark.functions import (
     approx_percentile,
     approx_percentile_accumulate,
@@ -199,6 +202,11 @@ def _ast_pos_and_named(col):
     pos = [a.WhichOneof("variant") for a in ae.pos_args]
     named = [e._1 for e in ae.named_args]
     return pos, named
+
+
+def _ast_function_name(col):
+    """Return the name of the built-in function in a Column's ApplyExpr AST."""
+    return col._ast.apply_expr.fn.builtin_fn.name.name.name_flat.name
 
 
 def test_ai_functions_ast_optional_args_use_named_args():
@@ -569,11 +577,16 @@ def test_to_file_try_to_file_fl_filter_pages_sql_generation():
         (approx_top_k, ("a",), "approx_top_k", ['"A"']),
         (approx_top_k, ("a", 3), "approx_top_k", ['"A"', 3]),
         (approx_top_k, ("a", 3, 100), "approx_top_k", ['"A"', 3, 100]),
+        # 0 is passed on for the server to reject, not treated as omitted
+        (approx_top_k, ("a", 0), "approx_top_k", ['"A"', 0]),
+        (approx_top_k, ("a", 0, 0), "approx_top_k", ['"A"', 0, 0]),
         (approx_top_k_accumulate, ("a", 100), "approx_top_k_accumulate", ['"A"', 100]),
         (approx_top_k_combine, ("a",), "approx_top_k_combine", ['"A"']),
         (approx_top_k_combine, ("a", 50), "approx_top_k_combine", ['"A"', 50]),
+        (approx_top_k_combine, ("a", 0), "approx_top_k_combine", ['"A"', 0]),
         (approx_top_k_estimate, ("a",), "approx_top_k_estimate", ['"A"']),
         (approx_top_k_estimate, ("a", 3), "approx_top_k_estimate", ['"A"', 3]),
+        (approx_top_k_estimate, ("a", 0), "approx_top_k_estimate", ['"A"', 0]),
         (hll_accumulate, ("a",), "hll_accumulate", ['"A"']),
         (hll_accumulate, ("a", "b"), "hll_accumulate", ['"A"', '"B"']),
         (hll_combine, ("a",), "hll_combine", ['"A"']),
@@ -582,6 +595,7 @@ def test_to_file_try_to_file_fl_filter_pages_sql_generation():
         (hll_import, ("a",), "hll_import", ['"A"']),
         (datasketches_hll, ("a",), "datasketches_hll", ['"A"']),
         (datasketches_hll, ("a", 10), "datasketches_hll", ['"A"', 10]),
+        (datasketches_hll, ("a", 0), "datasketches_hll", ['"A"', 0]),
         (
             datasketches_hll_accumulate,
             ("a", 10),
@@ -619,10 +633,12 @@ def test_sketch_functions_expression(func, args, expected_name, expected_childre
     ],
 )
 def test_sketch_functions_ast(func, args, expected_ints):
-    """The integer arguments are recorded as passed, not as literal columns."""
+    """The function name is recorded, and the integer arguments are recorded as passed,
+    not as literal columns."""
     # Other tests disable AST globally; force emission, also for the column argument.
     column = func(col("a", _emit_ast=True), **args, _emit_ast=True)
     pos, named = _ast_pos_and_named(column)
+    assert _ast_function_name(column) == func.__name__
     assert pos == ["apply_expr"] + ["int64_val"] * len(expected_ints)
     assert named == []
     int_args = column._ast.apply_expr.pos_args[1:]
@@ -635,9 +651,36 @@ def test_minhash_ast():
         5, col("a", _emit_ast=True), col("b", _emit_ast=True), _emit_ast=True
     )
     pos, named = _ast_pos_and_named(column)
+    assert _ast_function_name(column) == "minhash"
     assert pos == ["int64_val", "apply_expr", "apply_expr"]
     assert named == []
     assert column._ast.apply_expr.pos_args[0].int64_val.v == 5
+
+
+def test_sketch_functions_projection_merge():
+    # The scalar functions don't block merging nested projections; the aggregates do.
+    for column in (
+        approx_top_k_estimate("a", 3),
+        datasketches_hll_estimate("a"),
+        hll_estimate("a"),
+        hll_export("a"),
+        hll_import("a"),
+    ):
+        assert not has_invalid_projection_merge_functions([column._expression])
+    for column in (
+        approx_top_k("a"),
+        approx_top_k_accumulate("a", 10),
+        approx_top_k_combine("a"),
+        approximate_similarity("a"),
+        datasketches_hll("a"),
+        datasketches_hll_accumulate("a"),
+        datasketches_hll_combine("a"),
+        hll_accumulate("a"),
+        hll_combine("a"),
+        minhash(5, "a"),
+        minhash_combine("a"),
+    ):
+        assert has_invalid_projection_merge_functions([column._expression])
 
 
 def test_sketch_functions_negative():

@@ -1809,9 +1809,9 @@ def datasketches_hll_combine(
     Args:
         state: The column holding the states to combine.
         max_log_k: Log base 2 of the maximum size of the combined sketch, between 4 and 21.
-            Snowflake defaults to 12. If the input states were created with a value above 12,
-            pass at least that value here: combining them into a smaller sketch can return
-            estimates that are far too low.
+            Snowflake defaults to 12. Pass at least the largest ``max_log_k`` used to create
+            the input states: combining them into a smaller sketch can return estimates that
+            are far too low.
 
     Example::
         >>> df1 = session.create_dataframe([1, 2, 3], schema=["a"])

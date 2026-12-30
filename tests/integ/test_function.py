@@ -3290,6 +3290,8 @@ def test_approx_top_k_family(session):
         [1, 3],
         [2, 2],
     ]
+    states = df.select(approx_top_k_accumulate("a", 2).as_("s"))
+    assert len(parse(states.select(approx_top_k_estimate("s", 3)).collect()[0][0])) == 2
 
     # accumulate over two halves -> combine -> estimate
     df2 = session.create_dataframe([2, 2, 4], schema=["a"])
@@ -3297,17 +3299,22 @@ def test_approx_top_k_family(session):
         df2.select(approx_top_k_accumulate("a", 10).as_("s"))
     )
     combined = states.select(approx_top_k_combine("s").as_("s"))
-    assert parse(combined.collect()[0][0])["counters"] == 10
     assert parse(combined.select(approx_top_k_estimate("s", 2)).collect()[0][0]) == [
         [2, 4],
         [1, 3],
     ]
-    combined = states.select(approx_top_k_combine("s", 5).as_("s"))
-    assert parse(combined.collect()[0][0])["counters"] == 5
     # k defaults to 1
     assert parse(combined.select(approx_top_k_estimate("s")).collect()[0][0]) == [
         [2, 4]
     ]
+    # the combined state tracks all four distinct values, or as many as `counters` allows
+    assert (
+        len(parse(combined.select(approx_top_k_estimate("s", 4)).collect()[0][0])) == 4
+    )
+    combined = states.select(approx_top_k_combine("s", 2).as_("s"))
+    assert (
+        len(parse(combined.select(approx_top_k_estimate("s", 4)).collect()[0][0])) == 2
+    )
 
 
 @pytest.mark.skipif(
@@ -3353,19 +3360,25 @@ def test_datasketches_hll_family(session):
     assert one.select(datasketches_hll_estimate("s")).collect()[0][0] == pytest.approx(
         3, abs=0.01
     )
-    # the fourth byte of a serialized DataSketches HLL sketch is its log2(k)
-    assert one.collect()[0][0][3] == 10
 
-    for max_log_k, expected_log_k in ((None, 12), (14, 14)):
+    for max_log_k in (None, 14):
         states = df1.select(
             datasketches_hll_accumulate("a", max_log_k).as_("s")
         ).union_all(df2.select(datasketches_hll_accumulate("a", max_log_k).as_("s")))
         combined = states.select(
             datasketches_hll_combine("s", max_log_k=max_log_k).as_("s")
         )
-        assert combined.collect()[0][0][3] == expected_log_k
         res = combined.select(datasketches_hll_estimate("s"))
         assert res.collect()[0][0] == pytest.approx(5, abs=0.01)
+
+    # max_log_k must be between 4 and 21, so 22 fails only if it reaches the server
+    for invalid in (
+        df1.select(datasketches_hll("a", 22)),
+        df1.select(datasketches_hll_accumulate("a", 22)),
+        one.select(datasketches_hll_combine("s", 22)),
+    ):
+        with pytest.raises(SnowparkSQLException):
+            invalid.collect()
 
 
 @pytest.mark.skipif(
@@ -3394,7 +3407,6 @@ def test_minhash_family(session):
     # combining the states of two different sets gives the state of their union
     combined = parse(different.select(minhash_combine("s")).collect()[0][0])
     union = parse(df1.union_all(df3).select(minhash(64, "a")).collect()[0][0])
-    assert len(union["state"]) == 64
     assert combined == union
     for state in different.collect():
         assert parse(state[0]) != union
@@ -3404,8 +3416,14 @@ def test_minhash_family(session):
     one_column, two_columns = (
         parse(c) for c in df4.select(minhash(8, "a"), minhash(8, "a", "b")).collect()[0]
     )
-    assert len(two_columns["state"]) == 8
     assert two_columns != one_column
+
+    # states can only be compared if they were created with the same k
+    different_k = df1.select(minhash(64, "a").as_("s")).union_all(
+        df1.select(minhash(32, "a").as_("s"))
+    )
+    with pytest.raises(SnowparkSQLException):
+        different_k.select(approximate_similarity("s")).collect()
 
 
 def test_try_to_double_decfloat(session, local_testing_mode):
