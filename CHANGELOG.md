@@ -23,7 +23,11 @@
 
 #### Behavior Changes
 
-- `DataFrame.copy_into_table` now merges the options set with `session.read.option(...)` with the `copy_options` kwargs and `format_type_options` key by key, matching option keys case-insensitively. Previously, passing any copy option kwarg ignored all reader copy options, and passing `format_type_options` ignored all reader format type options, so a load that relied on that can now behave differently or fail. The arguments of `copy_into_table` take precedence over conflicting reader options: `SKIP_HEADER` and `PARSE_HEADER` replace each other, as do `TRUNCATECOLUMNS` and `ENFORCE_LENGTH`, and `transformations` or `target_columns` make the reader's `MATCH_BY_COLUMN_NAME` and `INCLUDE_METADATA` ignored. This also fixes `LOAD_MODE`, `INFER_NESTED_TYPES` and `CLUSTER_AT_INGEST_TIME` set on the reader being passed as file format options, and the `INCLUDE_METADATA` checks depending on the case of the option keys.
+- `DataFrame.copy_into_table` now merges the options set with `session.read.option(...)` with its `format_type_options` and copy option arguments, and an argument wins over the same or a conflicting reader option. Previously, passing any copy option ignored all copy options of the reader, and passing `format_type_options` ignored all its format type options.
+  - Loads that combine both can change without an error. For example, when another copy option is passed as an argument, `PURGE=True` on the reader now deletes the staged files after the load, and `FORCE=True` on the reader now loads files again that were already loaded.
+  - Loads can now fail if they relied on an invalid reader option being ignored.
+  - `transformations`, `target_columns` and an inferred schema now ignore `MATCH_BY_COLUMN_NAME` and `INFER_NESTED_TYPES` set on the reader, and `PARSE_HEADER=True` on the reader skips the header line.
+  - `LOAD_MODE`, `INFER_NESTED_TYPES` and `CLUSTER_AT_INGEST_TIME` set on the reader are no longer sent as file format options.
 
 #### Bug Fixes
 

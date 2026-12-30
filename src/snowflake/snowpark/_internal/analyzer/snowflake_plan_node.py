@@ -377,7 +377,6 @@ class CopyIntoTableNode(LeafNode):
         copy_options: Dict[str, Any],
         validation_mode: Optional[str] = None,
         user_schema: Optional[StructType] = None,
-        cur_options: Optional[Dict[str, Any]] = None,  # the options of DataFrameReader
         create_table_from_infer_schema: bool = False,
         iceberg_config: Optional[dict] = None,
     ) -> None:
@@ -393,7 +392,6 @@ class CopyIntoTableNode(LeafNode):
         self.format_type_options = format_type_options
         self.validation_mode = validation_mode
         self.user_schema = user_schema
-        self.cur_options = cur_options
         self.create_table_from_infer_schema = create_table_from_infer_schema
         self.iceberg_config = iceberg_config
 
