@@ -1261,3 +1261,49 @@ def test_redirect_is_noop(
         result = session._redirect_inherited_stage_imports(import_paths)
 
     assert result == import_paths
+
+
+@pytest.mark.parametrize(
+    "columns, row_count, kinds, is_scalar, looks_up, warns",
+    [
+        (["MY_SP"], 1, ["N"], True, True, False),
+        (["MY_SP"], 1, ["Y"], False, True, False),
+        (["MY_SP"], 1, ["Y", "N"], True, True, True),
+        (["MY_SP"], 1, [], True, True, True),
+        (["MY_SP"], 1, ProgrammingError("no access"), True, True, True),
+        (["MY_SP"], 0, [], False, False, False),
+        (["MY_SP"], 2, [], False, False, False),
+        (["X"], 1, [], False, False, False),
+        (["MY_SP", "X"], 1, [], False, False, False),
+    ],
+)
+def test_is_scalar_sproc_result(
+    columns, row_count, kinds, is_scalar, looks_up, warns, caplog
+):
+    session = MagicMock()
+    collect = session.sql.return_value._internal_collect_with_tag_no_telemetry
+    if isinstance(kinds, Exception):
+        collect.side_effect = kinds
+    else:
+        collect.return_value = [
+            {"name": "MY_SP", "is_table_function": kind} for kind in kinds
+        ]
+    meta = []
+    for column in columns:
+        column_meta = MagicMock()
+        column_meta.name = column
+        meta.append(column_meta)
+
+    with caplog.at_level(logging.WARNING):
+        result = Session._is_scalar_sproc_result(
+            session, "db.sch.my_sp", meta, row_count
+        )
+
+    assert result is is_scalar
+    if looks_up:
+        session.sql.assert_called_once_with(
+            "show procedures like 'MY_SP' in schema db.sch", _emit_ast=False
+        )
+    else:
+        session.sql.assert_not_called()
+    assert ("Set return_dataframe=True" in caplog.text) is warns

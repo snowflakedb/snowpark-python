@@ -3039,3 +3039,94 @@ def test_named_arguments_not_supported_with_ast(session):
             session.call("any_sp", a=1)
     finally:
         session.ast_enabled = original
+
+
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="Named arguments are not supported in local testing mode",
+)
+@pytest.mark.skipif(
+    "config.getoption('enable_ast', default=False)",
+    reason="Named arguments for stored procedures don't support AST yet",
+)
+def test_call_table_procedure_with_named_arguments(session, caplog):
+    suffix = Utils.random_alphanumeric_str(5)
+    sproc_name = f"test_named_table_{suffix}"
+    session.sql(
+        f"create temp procedure {sproc_name}(a int default 1, b int default 2) "
+        "returns table(x int, y int) language sql as "
+        "'declare r resultset default (select :a x, :b y union all select :b, :a); "
+        "begin return table(r); end'"
+    ).collect()
+
+    expected = [Row(10, 2), Row(2, 10)]
+    df = session.call(sproc_name, a=10)
+    assert isinstance(df, DataFrame)
+    Utils.check_answer(df, expected)
+    full_name = f"{session.get_fully_qualified_current_schema()}.{sproc_name}"
+    Utils.check_answer(session.call(full_name, b=2, a=10), expected)
+    Utils.check_answer(session.call_nowait(sproc_name, a=10).result(), expected)
+    Utils.check_answer(session.call(sproc_name, a=10, block=False).to_df(), expected)
+    Utils.check_answer(session.call(sproc_name, a=10, return_dataframe=True), expected)
+
+    # an empty result, and a single cell whose column isn't the procedure name
+    for body, rows in [("select 1 x where false", []), ("select 1 x", [Row(1)])]:
+        name = f"test_named_table_shape_{Utils.random_alphanumeric_str(5)}"
+        session.sql(
+            f"create temp procedure {name}(a int) returns table(x int) language sql as "
+            f"'declare r resultset default ({body}); begin return table(r); end'"
+        ).collect()
+        Utils.check_answer(session.call(name, a=1), rows)
+
+    # A single column named after the procedure looks like a scalar result.
+    for name in [f"test_named_same_{suffix}", f'"Test Named Same {suffix}"']:
+        session.sql(
+            f"create temp procedure {name}(a int) returns table({name} int) language sql "
+            f"as 'declare r resultset default (select :a {name}); "
+            "begin return table(r); end'"
+        ).collect()
+        Utils.check_answer(session.call(name, a=7), [Row(7)])
+        qualified = f"{session.get_fully_qualified_current_schema()}.{name}"
+        Utils.check_answer(session.call(qualified, a=7), [Row(7)])
+        Utils.check_answer(session.call_nowait(name, a=7).result(), [Row(7)])
+    assert "Could not determine" not in caplog.text
+
+    # Overloads of different kinds: named arguments pick the procedure.
+    name = f"test_named_overload_{suffix}"
+    session.sql(
+        f"create temp procedure {name}(a int) returns table(x int) language sql as "
+        "'declare r resultset default (select :a x); begin return table(r); end'"
+    ).collect()
+    session.sql(
+        f"create temp procedure {name}(b varchar) returns varchar language sql as "
+        "'begin return b; end'"
+    ).collect()
+    Utils.check_answer(session.call(name, a=3), [Row(3)])
+    assert session.call(name, b="s") == "s"
+    assert session.call_nowait(name, b="s").result() == "s"
+
+
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="Named arguments are not supported in local testing mode",
+)
+@pytest.mark.skipif(
+    "config.getoption('enable_ast', default=False)",
+    reason="Named arguments for stored procedures don't support AST yet",
+)
+@pytest.mark.parametrize("anonymous", [True, False])
+def test_table_stored_procedure_object_call_with_named_arguments(session, anonymous):
+    def table_sp_fn(session_: Session, a: int, b: int) -> DataFrame:
+        return session_.sql(f"select {a} as x, {b} as y union all select {b}, {a}")
+
+    table_sp = sproc(
+        table_sp_fn,
+        return_type=StructType(
+            [StructField("x", IntegerType()), StructField("y", IntegerType())]
+        ),
+        anonymous=anonymous,
+        preserve_parameter_names=True,
+    )
+    expected = [Row(1, 2), Row(2, 1)]
+    Utils.check_answer(table_sp(b=2, a=1), expected)
+    Utils.check_answer(table_sp(b=2, a=1, block=False).result(), expected)

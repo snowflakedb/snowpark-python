@@ -156,6 +156,9 @@ from snowflake.snowpark._internal.utils import (
     AstMode,
     private_preview,
     public_preview,
+    escape_single_quotes,
+    parse_table_name,
+    result_set_to_rows,
 )
 from snowflake.snowpark.async_job import AsyncJob, _AsyncResultType
 from snowflake.snowpark.column import Column
@@ -5098,9 +5101,9 @@ class Session:
                 e.g. ``**{'"MyArg"': 1}``. Names that match a parameter of this method
                 (``statement_params``, ``block``, ``log_on_exception``, ``return_dataframe``)
                 can only be passed in double-quoted form. If ``return_dataframe`` is not set,
-                a named call is assumed to return a scalar, since the procedure's signature
-                cannot be resolved from the named arguments alone. Named arguments are not
-                supported when AST collection is enabled or in local testing mode.
+                a named call determines the return type from the columns of the ``CALL``
+                result. Named arguments are not supported when AST collection is enabled or in
+                local testing mode.
             statement_params: Dictionary of statement level parameters to be set while executing this action.
             block: Whether to block until the result is available. When it is ``False``, this function
                 executes the stored procedure asynchronously and returns an :class:`AsyncJob`.
@@ -5289,10 +5292,10 @@ class Session:
             self, sproc_name, *args, named_args=named_args
         )
 
-        if is_return_table is None and named_args:
-            # The signature can't be resolved from named arguments (skipped defaults).
-            is_return_table = False
-        elif is_return_table is None:
+        # A named call can't be described up front, because the argument types of the
+        # signature are unknown when defaults are skipped. The return type stays None and
+        # is determined from the result of the CALL.
+        if is_return_table is None and not named_args:
             is_return_table = self._infer_is_return_table(
                 sproc_name, *args, log_on_exception=log_on_exception
             )
@@ -5304,6 +5307,7 @@ class Session:
             statement_params=statement_params,
             ast_stmt=stmt,
             log_on_exception=log_on_exception,
+            sproc_name=sproc_name,
         )
 
     @deprecated(
@@ -5583,24 +5587,56 @@ class Session:
     def _execute_sproc_internal(
         self,
         query: str,
-        is_return_table: bool,
+        is_return_table: Optional[bool],
         block: bool,
         statement_params: Optional[Dict[str, Any]] = None,
         ast_stmt=None,
         log_on_exception: bool = False,
+        sproc_name: Optional[str] = None,
     ) -> Union[Any, AsyncJob]:
-        """Unified internal executor for sync/async, table/scalar SPROCs."""
+        """Unified internal executor for sync/async, table/scalar SPROCs.
+
+        When ``is_return_table`` is None, the return type is determined from the result
+        of the CALL, which requires ``sproc_name``.
+        """
         if not block:
             results_cursor = self._conn.execute_async_and_notify_query_listener(
                 query, _statement_params=statement_params
             )
-            return AsyncJob(
+            if is_return_table is None:
+                result_type = _AsyncResultType.SPROC
+            elif is_return_table:
+                result_type = _AsyncResultType.ROW
+            else:
+                result_type = _AsyncResultType.COUNT
+            job = AsyncJob(
                 results_cursor["queryId"],
                 query,
                 self,
-                _AsyncResultType.ROW if is_return_table else _AsyncResultType.COUNT,
+                result_type,
                 log_on_exception=log_on_exception,
             )
+            job._sproc_name = sproc_name
+            return job
+
+        if is_return_table is None:
+            try:
+                cursor = self._conn.execute_and_notify_query_listener(
+                    query, _statement_params=statement_params
+                )
+            except ProgrammingError as ex:
+                raise SnowparkClientExceptionMessages.SQL_EXCEPTION_FROM_PROGRAMMING_ERROR(
+                    ex
+                ) from ex
+            # Read the value of a single-row result before _is_scalar_sproc_result,
+            # which may run a query on the same cursor.
+            qid, meta, row_count = cursor.sfqid, cursor.description, cursor.rowcount
+            rows = cursor.fetchall() if row_count == 1 else []
+            if self._is_scalar_sproc_result(sproc_name, meta, row_count):
+                return result_set_to_rows(rows, meta)[0][0]
+            df = self.sql(result_scan_statement(qid), _ast_stmt=ast_stmt)
+            set_api_call_source(df, "Session.call")
+            return df
 
         if is_return_table:
             qid = self._conn.execute_and_get_sfqid(
@@ -5615,6 +5651,50 @@ class Session:
             set_api_call_source(df, "Session.call")
             # Note the collect is implicit within the stored procedure call, so should not emit_ast here.
             return df.collect(statement_params=statement_params, _emit_ast=False)[0][0]
+
+    def _is_scalar_sproc_result(
+        self, sproc_name: str, result_meta: List[Any], row_count: int
+    ) -> bool:
+        """Determines from the result of a CALL whether the procedure returns a scalar.
+
+        A scalar procedure returns one row with one column named after the procedure.
+        """
+        if sproc_name.strip().upper().startswith("SYSTEM$"):
+            return True
+        if len(result_meta) != 1 or row_count != 1:
+            return False
+        column_name = result_meta[0].name
+        *prefix, name = parse_table_name(sproc_name)
+        if name.startswith('"'):
+            name = name[1:-1].replace('""', '"')
+        if column_name.upper() != name.upper():
+            return False
+
+        # A table procedure with a single column named after itself gives the same
+        # result, so look up the kind of the procedures with this name.
+        kinds = set()
+        try:
+            scope = f" in schema {'.'.join(prefix)}" if prefix else ""
+            rows = self.sql(
+                f"show procedures like '{escape_single_quotes(column_name)}'{scope}",
+                _emit_ast=False,
+            )._internal_collect_with_tag_no_telemetry()
+            kinds = {
+                row["is_table_function"]
+                for row in rows
+                if row["name"].upper() == column_name.upper()
+            }
+        except Exception as exc:
+            _logger.debug(f"Could not look up procedure {sproc_name}: {exc}")
+        if kinds == {"Y"}:
+            return False
+        if kinds != {"N"}:
+            _logger.warning(
+                f"Could not determine whether {sproc_name} returns a table, so the single "
+                "value of its result is returned. Set return_dataframe=True to get a "
+                "DataFrame, or return_dataframe=False to silence this warning."
+            )
+        return True
 
     def _retrieve_aggregation_function_list(self) -> None:
         """Retrieve the list of aggregation functions which will later be used in sql simplifier."""
