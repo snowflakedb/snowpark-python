@@ -8,7 +8,7 @@ from typing import Union
 import pytest
 
 from snowflake.snowpark import Column
-from snowflake.snowpark._internal.analyzer.expression import Star
+from snowflake.snowpark._internal.analyzer.expression import Literal, Star
 from snowflake.snowpark._internal.analyzer.table_function import (
     NamedArgumentsTableFunction,
     PosArgumentsTableFunction,
@@ -564,38 +564,106 @@ def test_to_file_try_to_file_fl_filter_pages_sql_generation():
 
 
 @pytest.mark.parametrize(
-    "func, args, expected_name, num_children",
+    "func, args, expected_name, expected_children",
     [
-        (approx_top_k, ("a",), "approx_top_k", 1),
-        (approx_top_k, ("a", 3), "approx_top_k", 2),
-        (approx_top_k, ("a", 3, 100), "approx_top_k", 3),
-        (approx_top_k_accumulate, ("a", 100), "approx_top_k_accumulate", 2),
-        (approx_top_k_combine, ("a",), "approx_top_k_combine", 1),
-        (approx_top_k_combine, ("a", 50), "approx_top_k_combine", 2),
-        (approx_top_k_estimate, ("a",), "approx_top_k_estimate", 1),
-        (approx_top_k_estimate, ("a", 3), "approx_top_k_estimate", 2),
-        (hll_accumulate, ("a",), "hll_accumulate", 1),
-        (hll_accumulate, ("a", "b"), "hll_accumulate", 2),
-        (hll_combine, ("a",), "hll_combine", 1),
-        (hll_estimate, ("a",), "hll_estimate", 1),
-        (hll_export, ("a",), "hll_export", 1),
-        (hll_import, ("a",), "hll_import", 1),
-        (datasketches_hll, ("a",), "datasketches_hll", 1),
-        (datasketches_hll, ("a", 10), "datasketches_hll", 2),
-        (datasketches_hll_accumulate, ("a", 10), "datasketches_hll_accumulate", 2),
-        (datasketches_hll_combine, ("a",), "datasketches_hll_combine", 1),
-        (datasketches_hll_combine, ("a", 10), "datasketches_hll_combine", 2),
-        (datasketches_hll_estimate, ("a",), "datasketches_hll_estimate", 1),
-        (minhash, (5, "a", "b"), "minhash", 3),
-        (minhash_combine, ("a",), "minhash_combine", 1),
-        (approximate_similarity, ("a",), "approximate_similarity", 1),
-        (approximate_jaccard_index, ("a",), "approximate_similarity", 1),
+        (approx_top_k, ("a",), "approx_top_k", ['"A"']),
+        (approx_top_k, ("a", 3), "approx_top_k", ['"A"', 3]),
+        (approx_top_k, ("a", 3, 100), "approx_top_k", ['"A"', 3, 100]),
+        (approx_top_k_accumulate, ("a", 100), "approx_top_k_accumulate", ['"A"', 100]),
+        (approx_top_k_combine, ("a",), "approx_top_k_combine", ['"A"']),
+        (approx_top_k_combine, ("a", 50), "approx_top_k_combine", ['"A"', 50]),
+        (approx_top_k_estimate, ("a",), "approx_top_k_estimate", ['"A"']),
+        (approx_top_k_estimate, ("a", 3), "approx_top_k_estimate", ['"A"', 3]),
+        (hll_accumulate, ("a",), "hll_accumulate", ['"A"']),
+        (hll_accumulate, ("a", "b"), "hll_accumulate", ['"A"', '"B"']),
+        (hll_combine, ("a",), "hll_combine", ['"A"']),
+        (hll_estimate, ("a",), "hll_estimate", ['"A"']),
+        (hll_export, ("a",), "hll_export", ['"A"']),
+        (hll_import, ("a",), "hll_import", ['"A"']),
+        (datasketches_hll, ("a",), "datasketches_hll", ['"A"']),
+        (datasketches_hll, ("a", 10), "datasketches_hll", ['"A"', 10]),
+        (
+            datasketches_hll_accumulate,
+            ("a", 10),
+            "datasketches_hll_accumulate",
+            ['"A"', 10],
+        ),
+        (datasketches_hll_combine, ("a",), "datasketches_hll_combine", ['"A"']),
+        (datasketches_hll_combine, ("a", 10), "datasketches_hll_combine", ['"A"', 10]),
+        (datasketches_hll_estimate, ("a",), "datasketches_hll_estimate", ['"A"']),
+        (minhash, (5, "a", "b"), "minhash", [5, '"A"', '"B"']),
+        (minhash_combine, ("a",), "minhash_combine", ['"A"']),
+        (approximate_similarity, ("a",), "approximate_similarity", ['"A"']),
+        (approximate_jaccard_index, ("a",), "approximate_similarity", ['"A"']),
     ],
 )
-def test_sketch_functions_expression(func, args, expected_name, num_children):
+def test_sketch_functions_expression(func, args, expected_name, expected_children):
     expr = func(*args)._expression
     assert expr.name == expected_name
-    assert len(expr.children) == num_children
+    children = [c.value if isinstance(c, Literal) else c.name for c in expr.children]
+    assert children == expected_children
+
+
+@pytest.mark.parametrize(
+    "func, args, kwargs, expected_kinds, expected_ints",
+    [
+        (approx_top_k, ("a",), {}, ["string_val"], []),
+        (
+            approx_top_k,
+            ("a",),
+            {"counters": 100, "k": 3},
+            ["string_val", "int64_val", "int64_val"],
+            [3, 100],
+        ),
+        (
+            approx_top_k_accumulate,
+            ("a",),
+            {"counters": 100},
+            ["string_val", "int64_val"],
+            [100],
+        ),
+        (
+            approx_top_k_combine,
+            ("a",),
+            {"counters": 50},
+            ["string_val", "int64_val"],
+            [50],
+        ),
+        (approx_top_k_estimate, ("a",), {"k": 3}, ["string_val", "int64_val"], [3]),
+        (datasketches_hll, ("a",), {}, ["string_val"], []),
+        (
+            datasketches_hll,
+            ("a",),
+            {"max_log_k": 10},
+            ["string_val", "int64_val"],
+            [10],
+        ),
+        (
+            datasketches_hll_accumulate,
+            ("a",),
+            {"max_log_k": 10},
+            ["string_val", "int64_val"],
+            [10],
+        ),
+        (
+            datasketches_hll_combine,
+            ("a",),
+            {"max_log_k": 10},
+            ["string_val", "int64_val"],
+            [10],
+        ),
+        (minhash, (5, "a", "b"), {}, ["int64_val", "string_val", "string_val"], [5]),
+    ],
+)
+def test_sketch_functions_ast(func, args, kwargs, expected_kinds, expected_ints):
+    """The integer arguments are recorded as passed, not as literal columns."""
+    # CI unit-test runs disable AST globally; force emission for this test.
+    column = func(*args, **kwargs, _emit_ast=True)
+    pos, named = _ast_pos_and_named(column)
+    assert pos == expected_kinds
+    assert named == []
+    pos_args = column._ast.apply_expr.pos_args
+    assert [a.int64_val.v for a in pos_args if a.HasField("int64_val")] == expected_ints
 
 
 def test_sketch_functions_negative():

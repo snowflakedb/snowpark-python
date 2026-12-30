@@ -1545,8 +1545,10 @@ def approx_top_k(
 
     Args:
         e: The column or expression to count values of.
-        k: The number of most frequent values to return. Snowflake defaults to 1.
-        counters: The number of counters to maintain. Snowflake defaults to 100 times ``k``.
+        k: The number of most frequent values to return, at most 100000. Snowflake
+            defaults to 1.
+        counters: The number of counters to maintain, at most 100000. If omitted, Snowflake
+            chooses it. Use a value considerably larger than ``k`` for better accuracy.
             ``k`` must also be specified when ``counters`` is.
 
     Example::
@@ -1580,7 +1582,7 @@ def approx_top_k_accumulate(
 
     Args:
         e: The column or expression to count values of.
-        counters: The number of counters to maintain.
+        counters: The number of counters to maintain, at most 100000.
 
     Example::
         >>> df = session.create_dataframe([1, 1, 1, 2, 2, 3], schema=["a"])
@@ -1612,8 +1614,9 @@ def approx_top_k_combine(
 
     Args:
         state: The column holding the states to combine.
-        counters: The number of counters of the combined state. Defaults to the
-            number of counters of the input states.
+        counters: The number of counters of the combined state, at most 100000. If
+            omitted, all input states must have the same number of counters, which the
+            combined state keeps.
 
     Example::
         >>> df = session.create_dataframe([1, 1, 1, 2, 2, 3], schema=["a"])
@@ -1644,8 +1647,8 @@ def approx_top_k_estimate(
 
     Args:
         state: The column holding the state.
-        k: The number of most frequent values to return. Snowflake defaults to the
-            number of counters in the state.
+        k: The number of most frequent values to return, at most 100000. Snowflake
+            defaults to 1.
 
     Example::
         >>> df = session.create_dataframe([1, 1, 1, 2, 2, 3], schema=["a"])
@@ -1669,7 +1672,8 @@ def approx_top_k_estimate(
 def hll_accumulate(*cols: ColumnOrName, _emit_ast: bool = True) -> Column:
     """Aggregate function. Returns the HyperLogLog state (as BINARY) at the end of
     aggregation, which can be passed to :func:`hll_estimate`, :func:`hll_combine` or
-    :func:`hll_export`. ``hll_estimate(hll_accumulate(e))`` is equivalent to ``hll(e)``.
+    :func:`hll_export`. ``hll_estimate(hll_accumulate(e))`` is equivalent to
+    ``approx_count_distinct(e)``.
 
     Example::
         >>> df = session.create_dataframe([1, 1, 2, 3], schema=["a"])
@@ -1804,7 +1808,10 @@ def datasketches_hll_combine(
 
     Args:
         state: The column holding the states to combine.
-        max_log_k: Log base 2 of the size of the combined sketch, between 4 and 21.
+        max_log_k: Log base 2 of the maximum size of the combined sketch, between 4 and 21.
+            Snowflake defaults to 12. If the input states were created with a value above 12,
+            pass at least that value here: combining them into a smaller sketch can return
+            estimates that are far too low.
 
     Example::
         >>> df1 = session.create_dataframe([1, 2, 3], schema=["a"])
@@ -1834,12 +1841,13 @@ def datasketches_hll_estimate(state: ColumnOrName, _emit_ast: bool = True) -> Co
 
 @publicapi
 def minhash(k: int, *cols: ColumnOrName, _emit_ast: bool = True) -> Column:
-    """Aggregate function. Returns a MinHash state (as an OBJECT) for the rows of a
+    """Aggregate function. Returns a MinHash state (as a VARIANT) for the rows of a
     group, using ``k`` hash functions. The state can be passed to
     :func:`approximate_similarity` or :func:`minhash_combine`.
 
     Args:
-        k: The number of hash functions, which is the size of the MinHash array.
+        k: The number of hash functions, which is the size of the MinHash array, at most
+            1024. A larger value gives a better approximation; Snowflake suggests 100.
         cols: The columns to hash.
 
     Example::
@@ -1862,12 +1870,13 @@ def minhash_combine(state: ColumnOrName, _emit_ast: bool = True) -> Column:
     into a single state.
 
     Example::
-        >>> df = session.create_dataframe([1, 2, 3], schema=["a"])
+        >>> df1 = session.create_dataframe([1, 2, 3], schema=["a"])
         >>> df2 = session.create_dataframe([2, 3, 4], schema=["a"])
-        >>> states = df.select(minhash(5, "a").alias("s")).union_all(df2.select(minhash(5, "a").alias("s")))
+        >>> states = df1.select(minhash(5, "a").alias("s")).union_all(df2.select(minhash(5, "a").alias("s")))
         >>> combined = states.select(minhash_combine("s").alias("s"))
-        >>> combined.select(approximate_similarity("s").alias("r")).collect()
-        [Row(R=1.0)]
+        >>> # The combined state is the same as the state of all the rows together.
+        >>> combined.collect() == df1.union_all(df2).select(minhash(5, "a").alias("s")).collect()
+        True
     """
     c = _to_col_if_str(state, "minhash_combine")
     return _call_function("minhash_combine", c, _emit_ast=_emit_ast)

@@ -3280,6 +3280,9 @@ def test_approx_top_k_family(session):
         [1, 3],
         [2, 2],
     ]
+    # two counters can track only two of the three distinct values
+    assert len(parse(df.select(approx_top_k("a", 3)).collect()[0][0])) == 3
+    assert len(parse(df.select(approx_top_k("a", 3, 2)).collect()[0][0])) == 2
 
     # accumulate -> estimate equals approx_top_k
     states = df.select(approx_top_k_accumulate("a", 10).as_("s"))
@@ -3294,14 +3297,16 @@ def test_approx_top_k_family(session):
         df2.select(approx_top_k_accumulate("a", 10).as_("s"))
     )
     combined = states.select(approx_top_k_combine("s").as_("s"))
+    assert parse(combined.collect()[0][0])["counters"] == 10
     assert parse(combined.select(approx_top_k_estimate("s", 2)).collect()[0][0]) == [
         [2, 4],
         [1, 3],
     ]
     combined = states.select(approx_top_k_combine("s", 5).as_("s"))
-    assert parse(combined.select(approx_top_k_estimate("s")).collect()[0][0])[0] == [
-        2,
-        4,
+    assert parse(combined.collect()[0][0])["counters"] == 5
+    # k defaults to 1
+    assert parse(combined.select(approx_top_k_estimate("s")).collect()[0][0]) == [
+        [2, 4]
     ]
 
 
@@ -3344,19 +3349,22 @@ def test_datasketches_hll_family(session):
         0
     ] == pytest.approx(3, abs=0.01)
 
-    one = df1.select(datasketches_hll_accumulate("a", 12).as_("s"))
+    one = df1.select(datasketches_hll_accumulate("a", 10).as_("s"))
     assert one.select(datasketches_hll_estimate("s")).collect()[0][0] == pytest.approx(
         3, abs=0.01
     )
+    # the fourth byte of a serialized DataSketches HLL sketch is its log2(k)
+    assert one.collect()[0][0][3] == 10
 
-    states = df1.select(datasketches_hll_accumulate("a").as_("s")).union_all(
-        df2.select(datasketches_hll_accumulate("a").as_("s"))
-    )
-    for combine in (
-        datasketches_hll_combine("s"),
-        datasketches_hll_combine("s", max_log_k=12),
-    ):
-        res = states.select(combine.as_("s")).select(datasketches_hll_estimate("s"))
+    for max_log_k, expected_log_k in ((None, 12), (14, 14)):
+        states = df1.select(
+            datasketches_hll_accumulate("a", max_log_k).as_("s")
+        ).union_all(df2.select(datasketches_hll_accumulate("a", max_log_k).as_("s")))
+        combined = states.select(
+            datasketches_hll_combine("s", max_log_k=max_log_k).as_("s")
+        )
+        assert combined.collect()[0][0][3] == expected_log_k
+        res = combined.select(datasketches_hll_estimate("s"))
         assert res.collect()[0][0] == pytest.approx(5, abs=0.01)
 
 
@@ -3365,6 +3373,9 @@ def test_datasketches_hll_family(session):
     reason="sketch functions are not supported in local testing",
 )
 def test_minhash_family(session):
+    def parse(c):
+        return json.loads(c) if isinstance(c, str) else c
+
     df1 = session.create_dataframe([1, 2, 3, 4], schema=["a"])
     df2 = session.create_dataframe([1, 2, 3, 4], schema=["a"])
     df3 = session.create_dataframe([100, 200, 300, 400], schema=["a"])
@@ -3380,13 +3391,21 @@ def test_minhash_family(session):
     )
     assert different.select(approximate_similarity("s")).collect()[0][0] < 0.5
 
-    # combined state estimates the same similarity as the merged set
-    combined = same.select(minhash_combine("s").as_("s"))
-    assert combined.select(approximate_similarity("s")).collect()[0][0] == 1.0
+    # combining the states of two different sets gives the state of their union
+    combined = parse(different.select(minhash_combine("s")).collect()[0][0])
+    union = parse(df1.union_all(df3).select(minhash(64, "a")).collect()[0][0])
+    assert len(union["state"]) == 64
+    assert combined == union
+    for state in different.collect():
+        assert parse(state[0]) != union
 
     # multiple columns
     df4 = session.create_dataframe([[1, 2], [3, 4]], schema=["a", "b"])
-    assert df4.select(minhash(8, "a", "b")).collect()[0][0] is not None
+    one_column, two_columns = (
+        parse(c) for c in df4.select(minhash(8, "a"), minhash(8, "a", "b")).collect()[0]
+    )
+    assert len(two_columns["state"]) == 8
+    assert two_columns != one_column
 
 
 def test_try_to_double_decfloat(session, local_testing_mode):
