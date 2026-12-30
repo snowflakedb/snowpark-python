@@ -567,6 +567,7 @@ Functions
     to_time
     to_timestamp
     to_utc_timestamp
+    to_uuid
     to_varchar
     to_variant
     to_xml
@@ -590,6 +591,7 @@ Functions
     try_to_timestamp_ltz
     try_to_timestamp_ntz
     try_to_timestamp_tz
+    try_to_uuid
     typeof
     udaf
     udf

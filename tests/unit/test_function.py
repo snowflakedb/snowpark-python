@@ -28,6 +28,8 @@ from snowflake.snowpark.functions import (
     object_keys,
     sha2,
     typeof,
+    to_uuid,
+    try_to_uuid,
     xmlget,
     vector_avg,
     vector_cosine_similarity,
@@ -542,6 +544,15 @@ def test_to_file_try_to_file_fl_filter_pages_sql_generation():
         fl_filter_pages(1, "p")
     with pytest.raises(TypeError):
         fl_filter_pages("f", 1)
+
+
+@pytest.mark.parametrize("func", [to_uuid, try_to_uuid])
+def test_uuid_functions_expression(func):
+    expr = func("a")._expression
+    assert expr.name == func.__name__
+    assert len(expr.children) == 1
+    with pytest.raises(TypeError, match="expected Column or str"):
+        func(1)
 
 
 def _analyze_sql(column: Column) -> str:

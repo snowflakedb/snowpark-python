@@ -9,6 +9,8 @@
 - Added `Column.ilike`, `Column.like_any`, `Column.like_all` and `Column.ilike_any`.
 - Added support for the following functions in `functions.py`:
   - `try_to_file`
+  - `to_uuid`
+  - `try_to_uuid`
   - `fl_filter_pages`
   - `format_string_template`
   - `search`
