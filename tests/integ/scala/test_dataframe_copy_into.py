@@ -54,6 +54,7 @@ test_file_with_special_characters_parquet = "test_file_with_special_characters.p
 test_file_orc = "test.orc"
 test_file_xml = "test.xml"
 test_broken_csv = "broken.csv"
+test_file_csv_header = "testCSVheader.csv"
 
 user_fields = [
     StructField("A", LongType()),
@@ -193,6 +194,9 @@ def upload_files(session, tmp_stage_name1, tmp_stage_name2, resources_path):
     )
     Utils.upload_to_stage(
         session, "@" + tmp_stage_name1, test_files.test_file_orc, compress=False
+    )
+    Utils.upload_to_stage(
+        session, "@" + tmp_stage_name1, test_files.test_file_csv_header, compress=False
     )
     Utils.upload_to_stage(
         session, "@" + tmp_stage_name1, test_files.test_file_xml, compress=False
@@ -1630,3 +1634,131 @@ def test_copy_into_table_include_metadata_kwarg_case_insensitive(
             include_metadata={"filename_col": "METADATA$FILENAME"},
             match_by_column_name="CASE_INSENSITIVE",
         )
+
+
+@pytest.mark.parametrize(
+    "reader_options, kwargs",
+    [
+        (
+            {"PARSE_HEADER": True},
+            {"format_type_options": {"skip_header": 1}},
+        ),
+        (
+            {"SKIP_HEADER": 1},
+            {
+                "format_type_options": {"PARSE_HEADER": True},
+                "match_by_column_name": "CASE_INSENSITIVE",
+            },
+        ),
+    ],
+)
+def test_copy_into_table_header_kwarg_overrides_conflicting_reader_option(
+    session, tmp_stage_name1, reader_options, kwargs
+):
+    stage_file = f"@{tmp_stage_name1}/{test_file_csv_header}"
+    table_name = Utils.random_name_for_temp_object(TempObjectType.TABLE)
+    Utils.create_table(session, table_name, "id int, name string, rating double")
+    try:
+        df = session.read.schema(user_schema).options(reader_options).csv(stage_file)
+        df.copy_into_table(table_name, force=True, **kwargs)
+        Utils.check_answer(
+            session.table(table_name), [Row(1, "one", 1.2), Row(2, "two", 2.2)]
+        )
+    finally:
+        Utils.drop_table(session, table_name)
+
+
+@pytest.mark.parametrize(
+    "options_in_reader, options_in_kwargs",
+    [
+        ({"PARSE_HEADER": True, "SKIP_HEADER": 1}, {}),
+        ({}, {"PARSE_HEADER": True, "SKIP_HEADER": 1}),
+    ],
+)
+def test_copy_into_table_parse_header_with_skip_header_in_one_source(
+    session, tmp_stage_name1, options_in_reader, options_in_kwargs
+):
+    stage_file = f"@{tmp_stage_name1}/{test_file_csv_header}"
+    table_name = Utils.random_name_for_temp_object(TempObjectType.TABLE)
+    Utils.create_table(session, table_name, "a int, b string, c double")
+    try:
+        reader = session.read.schema(user_schema)
+        for key, value in options_in_reader.items():
+            reader = reader.option(key, value)
+        with pytest.raises(
+            SnowparkSQLException,
+            match="SKIP_HEADER and PARSE_HEADER are not compatible",
+        ):
+            reader.csv(stage_file).copy_into_table(
+                table_name, format_type_options=options_in_kwargs
+            )
+    finally:
+        Utils.drop_table(session, table_name)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"transformations": [col("$1"), col("$2"), col("$3")]},
+        {
+            "transformations": [col("$1"), col("$2"), col("$3")],
+            "force": True,
+        },
+        {"target_columns": ["a", "b", "c"], "force": True},
+    ],
+)
+def test_copy_into_table_kwarg_overrides_reader_match_by_column_name(
+    session, tmp_stage_name1, kwargs
+):
+    stage_file = f"@{tmp_stage_name1}/{test_file_csv}"
+    table_name = Utils.random_name_for_temp_object(TempObjectType.TABLE)
+    Utils.create_table(session, table_name, "a int, b string, c double")
+    try:
+        df = (
+            session.read.schema(user_schema)
+            .option("MATCH_BY_COLUMN_NAME", "CASE_INSENSITIVE")
+            .csv(stage_file)
+        )
+        df.copy_into_table(table_name, **kwargs)
+        assert session.table(table_name).count() == 2
+    finally:
+        Utils.drop_table(session, table_name)
+
+
+def test_copy_into_table_reader_match_by_column_name_with_inferred_schema(
+    session, tmp_stage_name1
+):
+    stage_file = f"@{tmp_stage_name1}/{test_file_csv}"
+    table_name = Utils.random_name_for_temp_object(TempObjectType.TABLE)
+    Utils.create_table(session, table_name, '"c1" int, "c2" string, "c3" double')
+    try:
+        df = session.read.option("MATCH_BY_COLUMN_NAME", "CASE_INSENSITIVE").csv(
+            stage_file
+        )
+        # schema inference generates transformations, so copy options given as
+        # arguments keep loading by position
+        df.copy_into_table(table_name, force=True)
+        assert session.table(table_name).count() == 2
+    finally:
+        Utils.drop_table(session, table_name)
+
+
+def test_copy_into_table_match_by_column_name_argument_with_transformations(
+    session, tmp_stage_name1
+):
+    stage_file = f"@{tmp_stage_name1}/{test_file_csv}"
+    table_name = Utils.random_name_for_temp_object(TempObjectType.TABLE)
+    Utils.create_table(session, table_name, "a int, b string, c double")
+    try:
+        df = session.read.schema(user_schema).csv(stage_file)
+        with pytest.raises(
+            SnowparkSQLException,
+            match="match_by_column_name is not supported with copy transform",
+        ):
+            df.copy_into_table(
+                table_name,
+                transformations=[col("$1"), col("$2"), col("$3")],
+                match_by_column_name="CASE_INSENSITIVE",
+            )
+    finally:
+        Utils.drop_table(session, table_name)
