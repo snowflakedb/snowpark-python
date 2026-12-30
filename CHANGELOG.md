@@ -24,10 +24,11 @@
 #### Behavior Changes
 
 - `DataFrame.copy_into_table` now merges the options set with `session.read.option(...)` with its `format_type_options` and copy option arguments, and an argument wins over the same or a conflicting reader option. Previously, passing any copy option ignored all copy options of the reader, and passing `format_type_options` ignored all its format type options.
-  - Loads that combine both can change without an error. For example, when another copy option is passed as an argument, `PURGE=True` on the reader now deletes the staged files after the load, and `FORCE=True` on the reader now loads files again that were already loaded.
+  - Loads that combine both can change without an error. For example, when another copy option is passed as an argument, `PURGE=True` on the reader now deletes the staged files after the load, `FORCE=True` on the reader now loads files again that were already loaded, and `ON_ERROR` on the reader now takes effect.
   - Loads can now fail if they relied on an invalid reader option being ignored.
   - `transformations`, `target_columns` and an inferred schema now ignore `MATCH_BY_COLUMN_NAME` and `INFER_NESTED_TYPES` set on the reader, and `PARSE_HEADER=True` on the reader skips the header line.
   - `LOAD_MODE`, `INFER_NESTED_TYPES` and `CLUSTER_AT_INGEST_TIME` set on the reader are no longer sent as file format options.
+  - `INCLUDE_METADATA` with `transformations`, `target_columns` or an inferred schema now raises a `ValueError`.
 
 #### Bug Fixes
 
@@ -52,6 +53,7 @@
 - Fixed a bug where `DataFrameReader.dbapi` did not close its connections to Databricks when reading with `udtf_configs`.
 - Fixed a bug where `DataFrameReader.dbapi` failed to create its temporary table when a column name was a reserved word.
 - Fixed a bug where `DataFrame.collect` and `DataFrame.to_local_iterator` called from several threads could return rows with the column names of another query, or raise `ValueError`.
+- Fixed a bug where `DataFrame.copy_into_table` rejected `INCLUDE_METADATA` with a lower-case `match_by_column_name` argument, and failed for CSV files with a lower-case `include_metadata` argument.
 
 ### Snowpark Local Testing Updates
 

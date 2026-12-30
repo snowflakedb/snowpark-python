@@ -5076,9 +5076,9 @@ class DataFrame:
         Options set with ``session.read.option(...)`` are merged with ``format_type_options`` and ``copy_options``,
         and an argument wins over the same option or a conflicting option of the reader. When the data is loaded with
         ``transformations``, ``target_columns`` or an inferred schema, the reader's ``MATCH_BY_COLUMN_NAME`` and
-        ``INFER_NESTED_TYPES`` are ignored, and its ``INCLUDE_METADATA`` isn't supported. If the reader has a
-        ``FORMAT_NAME``, all other format type options are ignored, unless ``format_type_options`` has its own
-        ``FORMAT_NAME``.
+        ``INFER_NESTED_TYPES`` are ignored, and ``INCLUDE_METADATA``, set on the reader or passed as an argument,
+        raises a ``ValueError``. If the reader has a ``FORMAT_NAME``, all other format type options are ignored,
+        unless ``format_type_options`` has its own ``FORMAT_NAME``.
 
         The arguments of this function match the optional parameters of the `COPY INTO <table> <https://docs.snowflake.com/en/sql-reference/sql/copy-into-table.html#optional-parameters>`__.
 
@@ -5234,6 +5234,10 @@ class DataFrame:
             has_select_or_column_list=bool(transformations or target_columns),
         )
 
+        if "INCLUDE_METADATA" in copy_options and (transformations or target_columns):
+            raise ValueError(
+                "INCLUDE_METADATA can't be used with transformations, target_columns or an inferred schema."
+            )
         if copy_options.get("INCLUDE_METADATA", None) is not None:
             for metadata_col in copy_options["INCLUDE_METADATA"].values():
                 if quote_name(metadata_col.upper()) not in METADATA_COLUMN_TYPES:

@@ -203,12 +203,12 @@ COPY_INTO_TABLE_COPY_OPTIONS = {
     "CLUSTER_AT_INGEST_TIME",
 }
 
-# Copy options that COPY INTO <table> rejects together with a SELECT or a column list.
-COPY_INTO_TABLE_OPTIONS_NOT_ALLOWED_WITH_SELECT = {
+# Copy options of the reader that are ignored with a SELECT or a column list, as
+# COPY INTO <table> rejects them there.
+COPY_INTO_TABLE_READER_OPTIONS_IGNORED_WITH_SELECT = (
     "MATCH_BY_COLUMN_NAME",
-    "INCLUDE_METADATA",
     "INFER_NESTED_TYPES",
-}
+)
 
 # Pairs of options that COPY INTO <table> rejects together, and whether it does so only
 # if both are turned on. The other pairs set the same thing, so any two values conflict.
@@ -1587,10 +1587,18 @@ def merge_copy_into_table_options(
 
     An argument replaces the same option of the reader, ignoring the case of the keys, and
     the option that conflicts with it. An argument that is None counts as not given.
+    Raises ValueError if an argument is given twice, in different cases, with two values.
     """
 
     def normalize(options: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         return {k.upper(): v for k, v in (options or {}).items() if v is not None}
+
+    def normalize_arguments(arguments: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        normalized = normalize(arguments)
+        for key, value in (arguments or {}).items():
+            if value is not None and value != normalized[key.upper()]:
+                raise ValueError(f"Conflicting values are given for {key.upper()}.")
+        return normalized
 
     def remove_replaced(options: Dict[str, Any], arguments: Dict[str, Any]) -> None:
         replaced = set(arguments)
@@ -1603,19 +1611,21 @@ def merge_copy_into_table_options(
 
     reader_format, reader_copy = get_copy_into_table_options(reader_options)
     merged_format, merged_copy = normalize(reader_format), normalize(reader_copy)
-    format_arguments = normalize(format_type_options)
-    copy_arguments = normalize(copy_options)
+    format_arguments = normalize_arguments(format_type_options)
+    copy_arguments = normalize_arguments(copy_options)
     remove_replaced(merged_format, format_arguments)
     remove_replaced(merged_copy, copy_arguments)
 
     if has_select_or_column_list:
-        # If INCLUDE_METADATA is an argument, or on the reader without any copy option
-        # argument, let the load fail instead of silently leaving its columns empty
-        if "INCLUDE_METADATA" not in (copy_arguments or merged_copy):
-            for key in COPY_INTO_TABLE_OPTIONS_NOT_ALLOWED_WITH_SELECT:
-                merged_copy.pop(key, None)
-        # PARSE_HEADER is not allowed either, so only skip the header line, like read_file
-        if merged_format.pop("PARSE_HEADER", False):
+        for key in COPY_INTO_TABLE_READER_OPTIONS_IGNORED_WITH_SELECT:
+            merged_copy.pop(key, None)
+        # PARSE_HEADER is not allowed either, so only skip the header line, like read_file.
+        # Other values, and a SKIP_HEADER next to it, are left for the server to reject
+        parse_header = str(merged_format.get("PARSE_HEADER")).lower()
+        if parse_header == "false":
+            del merged_format["PARSE_HEADER"]
+        elif parse_header == "true" and str(merged_format.get("SKIP_HEADER", 0)) == "0":
+            del merged_format["PARSE_HEADER"]
             merged_format["SKIP_HEADER"] = 1
 
     merged_format.update(format_arguments)

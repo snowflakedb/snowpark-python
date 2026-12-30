@@ -1670,14 +1670,66 @@ def test_copy_into_table_header_kwarg_overrides_conflicting_reader_option(
 
 
 @pytest.mark.parametrize(
-    "options_in_reader, options_in_kwargs",
+    "header, skip_header, loaded_rows",
     [
-        ({"PARSE_HEADER": True, "SKIP_HEADER": 1}, {}),
-        ({}, {"PARSE_HEADER": True, "SKIP_HEADER": 1}),
+        (False, None, 3),
+        ("false", None, 3),
+        ("FALSE", None, 3),
+        ("true", None, 2),
+        ("TRUE", None, 2),
+        (True, 0, 2),
+        (True, "0", 2),
+        (False, 2, 1),
     ],
 )
-def test_copy_into_table_parse_header_with_skip_header_in_one_source(
-    session, tmp_stage_name1, options_in_reader, options_in_kwargs
+def test_copy_into_table_select_reader_header_values(
+    session, tmp_stage_name1, header, skip_header, loaded_rows
+):
+    stage_file = f"@{tmp_stage_name1}/{test_file_csv_header}"
+    table_name = Utils.random_name_for_temp_object(TempObjectType.TABLE)
+    Utils.create_table(session, table_name, "a string, b string, c string")
+    try:
+        reader = session.read.schema(user_schema).option("header", header)
+        if skip_header is not None:
+            reader = reader.option("SKIP_HEADER", skip_header)
+        reader.csv(stage_file).copy_into_table(
+            table_name, transformations=[col("$1"), col("$2"), col("$3")]
+        )
+        lines = [("id", "name", "rating"), ("1", "one", "1.2"), ("2", "two", "2.2")]
+        Utils.check_answer(
+            session.table(table_name), [Row(*line) for line in lines[-loaded_rows:]]
+        )
+    finally:
+        Utils.drop_table(session, table_name)
+
+
+@pytest.mark.parametrize(
+    "options_in_reader, kwargs, error",
+    [
+        (
+            {"PARSE_HEADER": True, "SKIP_HEADER": 1},
+            {},
+            "SKIP_HEADER and PARSE_HEADER are not compatible",
+        ),
+        (
+            {},
+            {"format_type_options": {"PARSE_HEADER": True, "SKIP_HEADER": 1}},
+            "SKIP_HEADER and PARSE_HEADER are not compatible",
+        ),
+        (
+            {"PARSE_HEADER": True, "SKIP_HEADER": 3},
+            {"transformations": [col("$1"), col("$2"), col("$3")]},
+            "SKIP_HEADER and PARSE_HEADER are not compatible",
+        ),
+        (
+            {"PARSE_HEADER": "yes"},
+            {"transformations": [col("$1"), col("$2"), col("$3")]},
+            "PARSE_HEADER",
+        ),
+    ],
+)
+def test_copy_into_table_header_options_left_for_server_to_reject(
+    session, tmp_stage_name1, options_in_reader, kwargs, error
 ):
     stage_file = f"@{tmp_stage_name1}/{test_file_csv_header}"
     table_name = Utils.random_name_for_temp_object(TempObjectType.TABLE)
@@ -1686,13 +1738,9 @@ def test_copy_into_table_parse_header_with_skip_header_in_one_source(
         reader = session.read.schema(user_schema)
         for key, value in options_in_reader.items():
             reader = reader.option(key, value)
-        with pytest.raises(
-            SnowparkSQLException,
-            match="SKIP_HEADER and PARSE_HEADER are not compatible",
-        ):
-            reader.csv(stage_file).copy_into_table(
-                table_name, format_type_options=options_in_kwargs
-            )
+        with pytest.raises(SnowparkSQLException, match=error):
+            reader.csv(stage_file).copy_into_table(table_name, **kwargs)
+        assert session.table(table_name).count() == 0
     finally:
         Utils.drop_table(session, table_name)
 
@@ -1731,22 +1779,75 @@ def test_copy_into_table_select_ignores_reader_options(
         Utils.drop_table(session, table_name)
 
 
-def test_copy_into_table_reader_include_metadata_with_inferred_schema(
-    session, tmp_stage_name1
+@pytest.mark.parametrize("in_reader", [True, False])
+@pytest.mark.parametrize(
+    "infer_schema, kwargs",
+    [
+        (True, {}),
+        (True, {"force": True}),
+        (False, {"transformations": [col("$1"), col("$2")], "force": True}),
+        (False, {"target_columns": ['"id"', '"name"']}),
+    ],
+)
+def test_copy_into_table_include_metadata_with_select_or_column_list(
+    session, tmp_stage_name1, in_reader, infer_schema, kwargs
 ):
+    stage_file = f"@{tmp_stage_name1}/{test_file_csv_header}"
     table_name = Utils.random_name_for_temp_object(TempObjectType.TABLE)
     Utils.create_table(session, table_name, '"id" int, "name" string, file string')
+    options = {
+        "MATCH_BY_COLUMN_NAME": "CASE_INSENSITIVE",
+        "INCLUDE_METADATA": {"file": "METADATA$FILENAME"},
+    }
     try:
-        df = session.read.options(
-            {
-                "PARSE_HEADER": True,
-                "MATCH_BY_COLUMN_NAME": "CASE_INSENSITIVE",
-                "INCLUDE_METADATA": {"file": "METADATA$FILENAME"},
-            }
-        ).csv(f"@{tmp_stage_name1}/{test_file_csv_header}")
-        # fails instead of loading NULL into the metadata column
-        with pytest.raises(SnowparkSQLException, match="not supported with copy trans"):
-            df.copy_into_table(table_name)
+        reader = session.read.option("PARSE_HEADER", True)
+        if not infer_schema:
+            reader = reader.schema(user_schema)
+        if in_reader:
+            reader = reader.options(options)
+        else:
+            kwargs = {**kwargs, **options}
+        df = reader.csv(stage_file)
+        # fails before loading, instead of loading NULL into the metadata column
+        with pytest.raises(
+            ValueError,
+            match="INCLUDE_METADATA can't be used with transformations, target_columns or an inferred schema",
+        ):
+            df.copy_into_table(table_name, **kwargs)
+        assert session.table(table_name).count() == 0
+    finally:
+        Utils.drop_table(session, table_name)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"force": True, "FORCE": False},
+        {"format_type_options": {"SKIP_HEADER": 1, "skip_header": 0}},
+    ],
+)
+def test_copy_into_table_conflicting_duplicate_arguments(
+    session, tmp_stage_name1, kwargs
+):
+    table_name = Utils.random_name_for_temp_object(TempObjectType.TABLE)
+    df = session.read.schema(user_schema).csv(f"@{tmp_stage_name1}/{test_file_csv}")
+    with pytest.raises(ValueError, match="Conflicting values are given for"):
+        df.copy_into_table(table_name, **kwargs)
+
+
+def test_copy_into_table_equal_duplicate_arguments(session, tmp_stage_name1):
+    table_name = Utils.random_name_for_temp_object(TempObjectType.TABLE)
+    Utils.create_table(session, table_name, "a int, b string, c double")
+    try:
+        df = session.read.schema(user_schema).csv(f"@{tmp_stage_name1}/{test_file_csv}")
+        df.copy_into_table(
+            table_name,
+            format_type_options={"SKIP_HEADER": 1, "skip_header": 1},
+            force=True,
+            FORCE=True,
+            Force=None,
+        )
+        Utils.check_answer(session.table(table_name), [Row(2, "two", 2.2)])
     finally:
         Utils.drop_table(session, table_name)
 
@@ -1872,8 +1973,12 @@ def test_copy_into_table_format_name(session, tmp_stage_name1, key):
         f"create temp file format {skip_first} type = csv skip_header = 1"
     ).collect()
     one, two = Row(1, "one", 1.2), Row(2, "two", 2.2)
+    # unlike FORMAT_NAME, a lower case format_name is combined with other options
+    combined = (
+        [({}, {key: all_rows, "skip_header": 1}, [two])] if key == "format_name" else []
+    )
     try:
-        for reader_options, format_type_options, expected in [
+        for reader_options, format_type_options, expected in combined + [
             # the argument wins over the named file format and the options of the reader
             ({key: all_rows}, {key: skip_first}, [two]),
             ({"SKIP_HEADER": 1}, {key: all_rows}, [one, two]),
@@ -1890,7 +1995,10 @@ def test_copy_into_table_format_name(session, tmp_stage_name1, key):
         Utils.drop_table(session, table_name)
 
 
-def test_copy_into_table_include_metadata_with_format_name(session, tmp_stage_name1):
+@pytest.mark.parametrize("format_name_in_reader", [True, False])
+def test_copy_into_table_include_metadata_with_format_name(
+    session, tmp_stage_name1, format_name_in_reader
+):
     table_name = Utils.random_name_for_temp_object(TempObjectType.TABLE)
     format_name = Utils.random_name_for_temp_object(TempObjectType.FILE_FORMAT)
     session.sql(
@@ -1900,14 +2008,17 @@ def test_copy_into_table_include_metadata_with_format_name(session, tmp_stage_na
     Utils.create_table(session, table_name, "id int, name string, row_num int")
     try:
         # the reader option isn't sent with a named file format, so it must not raise
-        df = (
-            session.read.schema(user_schema)
-            .option("ERROR_ON_COLUMN_COUNT_MISMATCH", True)
-            .csv(f"@{tmp_stage_name1}/{test_file_csv_header}")
+        reader = session.read.schema(user_schema).option(
+            "ERROR_ON_COLUMN_COUNT_MISMATCH", True
         )
+        format_type_options = {"FORMAT_NAME": format_name}
+        if format_name_in_reader:
+            reader = reader.options(format_type_options)
+            format_type_options = None
+        df = reader.csv(f"@{tmp_stage_name1}/{test_file_csv_header}")
         df.copy_into_table(
             table_name,
-            format_type_options={"FORMAT_NAME": format_name},
+            format_type_options=format_type_options,
             match_by_column_name="CASE_INSENSITIVE",
             include_metadata={"row_num": "METADATA$FILE_ROW_NUMBER"},
         )
