@@ -2831,3 +2831,94 @@ def test_unterminated_comment_literal_is_rejected():
 def test_unterminated_quoted_identifier_is_rejected():
     with pytest.raises(ValueError, match="Unterminated quoted identifier"):
         type_string_to_type_object('"abc INT')
+
+
+@pytest.mark.parametrize(
+    "type_string, expected",
+    [
+        ("interval year to month", YearMonthIntervalType(0, 1)),
+        ("INTERVAL YEAR", YearMonthIntervalType(0, 0)),
+        ("interval  month", YearMonthIntervalType(1, 1)),
+        ("interval day to second", DayTimeIntervalType(0, 3)),
+        ("interval day to minute", DayTimeIntervalType(0, 2)),
+        ("interval day to hour", DayTimeIntervalType(0, 1)),
+        ("interval day", DayTimeIntervalType(0, 0)),
+        ("interval hour to second", DayTimeIntervalType(1, 3)),
+        ("interval hour to minute", DayTimeIntervalType(1, 2)),
+        ("interval hour", DayTimeIntervalType(1, 1)),
+        ("interval minute to second", DayTimeIntervalType(2, 3)),
+        ("interval minute", DayTimeIntervalType(2, 2)),
+        ("interval second", DayTimeIntervalType(3, 3)),
+        ("decimal(10)", DecimalType(10, 0)),
+        (" NUMBER ( 5 ) ", DecimalType(5, 0)),
+        ("numeric(38)", DecimalType(38, 0)),
+    ],
+)
+def test_type_string_to_type_object_intervals_and_precision_only_decimals(
+    type_string, expected
+):
+    assert type_string_to_type_object(type_string) == expected
+    assert type_string_to_type_object(f"a {type_string}") == StructType(
+        [StructField("a", expected)]
+    )
+
+
+@pytest.mark.parametrize(
+    "type_string",
+    [
+        "interval second to day",
+        "interval",
+        "interval year to day",
+        "decimal()",
+        "number(a)",
+    ],
+)
+def test_type_string_to_type_object_rejects_invalid_intervals_and_decimals(type_string):
+    with pytest.raises(ValueError):
+        type_string_to_type_object(type_string)
+
+
+@pytest.mark.parametrize(
+    "type_string, expected",
+    [
+        ("int", IntegerType()),
+        ("INTEGER", IntegerType()),
+        ("bigint", LongType()),
+        ("float", FloatType()),
+        ("double", DoubleType()),
+        ("string", StringType()),
+        ("varchar(10)", StringType(10)),
+        ("char", StringType(1)),
+        ("decimal", DecimalType()),
+        ("decimal(10, 2)", DecimalType(10, 2)),
+        ("  numeric  (  3  ,  1  )  ", DecimalType(3, 1)),
+        ("interval year to month", YearMonthIntervalType(0, 1)),
+        ("interval_day_to_second", DayTimeIntervalType(0, 3)),
+        ("intervaldaytosecond", DayTimeIntervalType(0, 3)),
+        ("interval_year_month", YearMonthIntervalType(0, 1)),
+        ("interval_day_time", DayTimeIntervalType(0, 3)),
+        ("time", TimeType()),
+        ("date", DateType()),
+        ("timestamp_ntz", TimestampType(TimestampTimeZone.NTZ)),
+        ("array<int>", ArrayType(IntegerType())),
+        ("map<string, int>", MapType(StringType(), IntegerType())),
+        (
+            "struct<a: int, b: string>",
+            StructType(
+                [StructField("a", IntegerType()), StructField("b", StringType())]
+            ),
+        ),
+    ],
+)
+def test_type_string_to_type_object_existing_inputs_are_unchanged(
+    type_string, expected
+):
+    assert type_string_to_type_object(type_string) == expected
+
+
+@pytest.mark.parametrize("type_string", ["decimal(0)", "number(39)", "numeric(100)"])
+def test_type_string_to_type_object_rejects_precisions_out_of_range(type_string):
+    with pytest.raises(ValueError, match="not a supported type"):
+        type_string_to_type_object(type_string)
+    assert type_string_to_type_object("decimal(1)") == DecimalType(1, 0)
+    assert type_string_to_type_object("number(38)") == DecimalType(38, 0)

@@ -34,14 +34,18 @@ from snowflake.snowpark.types import (
     BooleanType,
     DataType,
     DateType,
+    DayTimeIntervalType,
     DecimalType,
     MapType,
     StringType,
     StructField,
     StructType,
+    TimestampTimeZone,
     TimestampType,
     TimeType,
     VariantType,
+    YearMonthIntervalType,
+    _AnsiIntervalType,
     _FractionalType,
     _IntegralType,
 )
@@ -53,46 +57,68 @@ if TYPE_CHECKING:
 
 _SEMI_STRUCTURED_TYPES = (VariantType, ArrayType, MapType, StructType)
 _SUPPORTED_TYPES = (
-    _IntegralType,
-    _FractionalType,
-    StringType,
-    BinaryType,
-    BooleanType,
-    DateType,
-    TimeType,
-    TimestampType,
-) + _SEMI_STRUCTURED_TYPES
+    (
+        _IntegralType,
+        _FractionalType,
+        StringType,
+        BinaryType,
+        BooleanType,
+        DateType,
+        TimeType,
+        TimestampType,
+    )
+    + _SEMI_STRUCTURED_TYPES
+    + (YearMonthIntervalType, DayTimeIntervalType)
+)
+
+# Snowflake's INTERVAL types hold at most 9 digits in their leading field
+_MAX_INTERVAL_LEADING_FIELD = 999_999_999
 
 
-def _validate_datatype(datatype: Optional[DataType], description: str) -> None:
+def _validate_datatype(
+    datatype: Optional[DataType], description: str, nested: bool = False
+) -> None:
     from snowflake.snowpark.types import DecFloatType
 
     if not isinstance(datatype, _SUPPORTED_TYPES) or isinstance(datatype, DecFloatType):
         raise NotImplementedError(
             f"{description} has type {datatype}, which custom data sources don't support yet."
         )
+    if nested and isinstance(datatype, _AnsiIntervalType):
+        # nested values are staged as JSON, which can't hold intervals
+        raise NotImplementedError(
+            f"{description} has type {datatype}, which custom data sources don't support yet "
+            "in arrays, maps and structs."
+        )
     if isinstance(datatype, DecimalType):
-        if (
-            not 1 <= datatype.precision <= 38
-            or not 0 <= datatype.scale <= datatype.precision
+        if not 1 <= datatype.precision <= 38 or not 0 <= datatype.scale <= min(
+            datatype.precision, 37
         ):
             raise ValueError(
                 f"{description} has type {datatype}, but the precision of a decimal must be between "
-                "1 and 38, and its scale between 0 and the precision."
+                "1 and 38, and its scale between 0 and the precision, and at most 37."
             )
     # the description of the enclosing type within a sentence, e.g. "an element of column A"
     inner = description[0].lower() + description[1:]
     if isinstance(datatype, ArrayType):
         if datatype.element_type is not None:
-            _validate_datatype(datatype.element_type, f"An element of {inner}")
+            _validate_datatype(datatype.element_type, f"An element of {inner}", True)
     elif isinstance(datatype, MapType):
         if datatype.key_type is not None:
-            _validate_datatype(datatype.key_type, f"A key of {inner}")
+            _validate_datatype(datatype.key_type, f"A key of {inner}", True)
         if datatype.value_type is not None:
-            _validate_datatype(datatype.value_type, f"A value of {inner}")
+            _validate_datatype(datatype.value_type, f"A value of {inner}", True)
     elif isinstance(datatype, StructType):
+        seen = set()
         for field in datatype.fields:
-            _validate_datatype(field.datatype, f"Field {field.name} of {inner}")
+            name = unquote_if_quoted(field.name)
+            if name in seen:
+                raise ValueError(
+                    f"{description} has more than one field named {name}, and field names "
+                    "are case-insensitive unless they are quoted."
+                )
+            seen.add(name)
+            _validate_datatype(field.datatype, f"Field {field.name} of {inner}", True)
 
 
 def validate_schema(schema: StructType) -> None:
@@ -116,14 +142,25 @@ def is_semi_structured(datatype: DataType) -> bool:
     return isinstance(datatype, _SEMI_STRUCTURED_TYPES)
 
 
+def is_staged_as_string(datatype: DataType) -> bool:
+    return (
+        is_semi_structured(datatype)
+        or isinstance(datatype, _AnsiIntervalType)
+        or isinstance(datatype, TimestampType)
+    )
+
+
 def staging_schema(schema: StructType) -> StructType:
     """The schema of the temporary table that staged Parquet files are copied into.
-    Semi-structured columns are staged as JSON strings and parsed when the table is read."""
+    Semi-structured columns are staged as JSON strings and parsed when the table is read. COPY INTO
+    can't load Parquet data into INTERVAL columns, so intervals are staged as strings too and cast.
+    Timestamps are staged as strings in a fixed format and converted with explicit formats, because
+    COPY INTO would read them with the TIMESTAMP_INPUT_FORMAT of the session."""
     return StructType(
         [
             StructField(
                 field.name,
-                StringType() if is_semi_structured(field.datatype) else field.datatype,
+                StringType() if is_staged_as_string(field.datatype) else field.datatype,
                 field.nullable,
             )
             for field in schema.fields
@@ -133,22 +170,11 @@ def staging_schema(schema: StructType) -> StructType:
 
 def udtf_output_schema(schema: StructType) -> StructType:
     """The output schema of the UDTF of server-side reads. Like in staged reads, semi-structured
-    columns are returned as JSON strings, and timestamp columns are returned as ISO strings with
-    their offsets. A UDTF can only return a naive datetime for TIMESTAMP_LTZ, which Snowflake reads
+    columns are returned as JSON strings, interval columns as strings, and timestamp columns as ISO
+    strings with their offsets. A UDTF can only return a naive datetime for TIMESTAMP_LTZ, which Snowflake reads
     in the session time zone, so an aware value would lose its offset.
     :func:`cast_udtf_output_columns` converts them to the target types."""
-    return StructType(
-        [
-            StructField(
-                field.name,
-                StringType()
-                if isinstance(field.datatype, TimestampType)
-                else field.datatype,
-                field.nullable,
-            )
-            for field in staging_schema(schema).fields
-        ]
-    )
+    return staging_schema(schema)
 
 
 def is_arrow_data(item: Any) -> bool:
@@ -176,13 +202,16 @@ class FieldMatcher:
             if not field.name.startswith('"'):
                 self._lower.setdefault(name.lower(), []).append(idx)
 
-    def match(self, input_names: Sequence[str]) -> Tuple[List[Optional[int]], str]:
+    def match(
+        self, input_names: Sequence[str], allow_missing: bool = False
+    ) -> Tuple[List[Optional[int]], str]:
         """Matches the input names to the schema fields, which must correspond exactly.
 
         Returns, for each schema field, the index of the matching input name or ``None``, and
         a description of the problems: schema fields without a match, input names without a
         match, and input names that match the same field or several fields. It is empty if
-        the names correspond exactly to the schema fields."""
+        the names correspond exactly to the schema fields. With ``allow_missing``, schema fields
+        without a match are not a problem."""
         matched = [[] for _ in self.fields]
         unexpected = []
         ambiguous = []
@@ -202,7 +231,7 @@ class FieldMatcher:
                 matched[idx].append(i)
         problems = []
         missing = [n for n, m in zip(self.names, matched) if not m]
-        if missing:
+        if missing and not allow_missing:
             problems.append(f"is missing the schema fields {missing}")
         if unexpected:
             problems.append(f"has the names {unexpected}, which are not schema fields")
@@ -224,6 +253,9 @@ def to_row_tuple(item: Any, matcher: FieldMatcher) -> Tuple:
     elif isinstance(item, dict):
         return _match_named_values(list(item.keys()), list(item.values()), matcher)
     elif isinstance(item, (tuple, list)):
+        fields = getattr(item, "__fields__", None)  # pyspark.sql.Row
+        if fields:
+            return _match_named_values(list(fields), list(item), matcher)
         values = tuple(item)
     else:
         hint = (
@@ -281,7 +313,12 @@ def _is_numpy_array(value: Any) -> bool:
     return type(value).__module__ == "numpy" and type(value).__name__ == "ndarray"
 
 
+_JSON_LEAF_TYPES = (str, int, float, bool, type(None))
+
+
 def _to_json_compatible(value: Any) -> Any:
+    if type(value) in _JSON_LEAF_TYPES:
+        return value
     # json encodes tuples (and so Rows) as arrays without calling the encoder, so Rows with
     # field names are converted to dicts first
     if isinstance(value, Row):
@@ -290,8 +327,17 @@ def _to_json_compatible(value: Any) -> Any:
         return [_to_json_compatible(v) for v in value]
     if isinstance(value, dict):
         return {k: _to_json_compatible(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)) or _is_numpy_array(value):
+    if isinstance(value, (list, tuple)):
+        fields = getattr(value, "__fields__", None)  # pyspark.sql.Row
+        if fields:
+            return {k: _to_json_compatible(v) for k, v in zip(fields, value)}
         return [_to_json_compatible(v) for v in value]
+    if _is_numpy_array(value):
+        return [_to_json_compatible(v) for v in value]
+    if type(value).__name__ == "VariantVal" and callable(
+        getattr(value, "toJson", None)
+    ):  # pyspark.sql.types.VariantVal
+        return json.loads(value.toJson())
     if type(value).__name__ == "NaTType":
         # pandas.NaT is a datetime, whose isoformat() is 'NaT'
         return None
@@ -299,6 +345,8 @@ def _to_json_compatible(value: Any) -> Any:
 
 
 def _contains_decimal(value: Any) -> bool:
+    if type(value) in _JSON_LEAF_TYPES:
+        return False
     if isinstance(value, decimal.Decimal):
         return True
     if isinstance(value, dict):
@@ -346,6 +394,7 @@ def _json_dumps_exact_decimals(value: Any) -> str:
 
 def _json_dumps(value: Any) -> Optional[str]:
     value = _to_json_compatible(value)
+    # including a VariantVal of JSON null, which is loaded as SQL NULL
     if value is None:
         return None
     if _contains_decimal(value):
@@ -368,7 +417,21 @@ _TIMESTAMP_PATTERN = re.compile(
 )
 
 
+def _reject_missing_marker(value: Any, kind: str) -> None:
+    """pandas.NaT is a datetime, which would be staged as a date or timestamp, and pandas.NA and
+    NaT are not numbers, so they can't be accepted or mistaken for NULL."""
+    if type(value).__name__ in ("NaTType", "NAType") and type(
+        value
+    ).__module__.startswith("pandas"):
+        raise ValueError(f"{value!r} is not {kind}, use None for NULL values")
+
+
 def _to_date(value: Any) -> Any:
+    _reject_missing_marker(value, "a date")
+    if _is_numpy_datetime64(value):
+        _check_numpy_datetime64(value)
+        # like datetimes, the time is dropped
+        return value.astype("datetime64[D]").item()
     # integers and floats are not days since the epoch
     if isinstance(value, datetime.datetime):
         return value.date()
@@ -383,6 +446,7 @@ def _to_date(value: Any) -> Any:
 
 
 def _to_time(value: Any) -> Any:
+    _reject_missing_marker(value, "a time")
     # datetimes (timestamps), integers and floats are not times
     if isinstance(value, datetime.time):
         return value
@@ -413,15 +477,70 @@ def _to_binary(value: Any) -> Any:
     raise ValueError(f"{value!r} is not binary data or a string")
 
 
-def _check_timestamp_string(value: str) -> None:
+_OFFSET_WITH_SECONDS = re.compile(
+    r"(?<=[0-9])[+-][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?$", re.ASCII
+)
+
+
+def _offset_with_seconds_error(value: Any) -> ValueError:
+    return ValueError(
+        f"{value!r} has a time zone offset with seconds, which Snowflake doesn't support"
+    )
+
+
+def _is_numpy_datetime64(value: Any) -> bool:
+    return type(value).__module__ == "numpy" and type(value).__name__ == "datetime64"
+
+
+# the units of numpy.datetime64 values that are points in time
+_NUMPY_DATETIME_UNITS = frozenset(("Y", "M", "W", "D", "h", "m", "s", "ms", "us", "ns"))
+
+
+def _check_numpy_datetime64(value: Any) -> None:
+    import numpy
+
+    unit = numpy.datetime_data(value.dtype)[0]
+    if numpy.isnat(value):
+        raise ValueError(f"{value!r} is not a timestamp, use None for NULL values")
+    if unit not in _NUMPY_DATETIME_UNITS:
+        raise ValueError(
+            f"{value!r} has the unit {unit!r}, which is not supported: the units from years "
+            "to nanoseconds are"
+        )
+
+
+# The fixed formats of the staged timestamp strings, which are converted with these explicit
+# formats, because the TIMESTAMP_INPUT_FORMAT of the session applies to every other format.
+TIMESTAMP_FORMAT = 'YYYY-MM-DD"T"HH24:MI:SS.FF9'
+TIMESTAMP_TZ_FORMAT = TIMESTAMP_FORMAT + "TZH:TZM"
+# the length of a staged timestamp without an offset
+TIMESTAMP_STRING_LENGTH = 29
+
+
+def _canonical_timestamp(text: str, value: Any) -> str:
+    """Validates a timestamp string and returns it as ``YYYY-MM-DDTHH:MM:SS.fffffffff``, with
+    ``+HH:MM`` if it has an offset. ``value`` is what the user returned, for the errors."""
+    match = _TIMESTAMP_PATTERN.fullmatch(text)
+    if match is None:
+        if _OFFSET_WITH_SECONDS.search(text):
+            raise _offset_with_seconds_error(value)
+        if isinstance(value, str):
+            raise ValueError(
+                f"{value!r} is not a timestamp string in the format "
+                "YYYY-MM-DD[ HH:MM[:SS[.fffffffff]][Z|+HH:MM]]"
+            )
+        raise ValueError(
+            f"{value!r} is not a timestamp between 0001-01-01 and 9999-12-31"
+        )
+    year, month, day, hour, minute, second, fraction, offset = match.groups()
     error = ValueError(
         f"{value!r} is not a timestamp string in the format "
         "YYYY-MM-DD[ HH:MM[:SS[.fffffffff]][Z|+HH:MM]]"
     )
-    match = _TIMESTAMP_PATTERN.fullmatch(value)
-    if match is None:
-        raise error
-    year, month, day, hour, minute, second, fraction, offset = match.groups()
+    if year == "0000":
+        raise ValueError(
+            f"{value!r} is not a timestamp between 0001-01-01 and 9999-12-31"
+        )
     try:
         datetime.datetime(
             int(year),
@@ -430,7 +549,6 @@ def _check_timestamp_string(value: str) -> None:
             int(hour or 0),
             int(minute or 0),
             int(second or 0),
-            int((fraction or "0")[:6].ljust(6, "0")),
         )
         if offset and offset != "Z":
             if int(offset[4:6]) >= 60:
@@ -440,25 +558,155 @@ def _check_timestamp_string(value: str) -> None:
             )
     except ValueError:
         raise error from None
+    result = (
+        f"{year}-{month}-{day}T{hour or '00'}:{minute or '00'}:{second or '00'}."
+        f"{(fraction or '').ljust(9, '0')}"
+    )
+    if offset:
+        result += "+00:00" if offset == "Z" else offset
+    return result
 
 
-def _check_timestamp_input(value: Any) -> None:
-    if isinstance(value, str):
-        _check_timestamp_string(value)
-    elif type(value).__name__ == "NaTType":
-        # pandas.NaT is a datetime whose isoformat() is 'NaT'
-        raise ValueError(f"{value!r} is not a timestamp, use None for NULL values")
-    elif not isinstance(value, datetime.date):
-        raise ValueError(f"{value!r} is not a datetime, date or timestamp string")
+def _format_datetime(value: datetime.datetime) -> str:
+    result = (
+        f"{value.year:04d}-{value.month:02d}-{value.day:02d}T{value.hour:02d}:"
+        f"{value.minute:02d}:{value.second:02d}.{value.microsecond:06d}000"
+    )
+    offset = value.utcoffset() if value.tzinfo is not None else None
+    if offset is None:
+        return result
+    seconds = offset.days * 86400 + offset.seconds
+    if seconds % 60 or offset.microseconds:
+        raise _offset_with_seconds_error(value)
+    minutes = abs(seconds) // 60
+    return (
+        f"{result}{'-' if seconds < 0 else '+'}{minutes // 60:02d}:{minutes % 60:02d}"
+    )
 
 
 def _to_timestamp_string(value: Any) -> Any:
-    # timestamps are staged as ISO strings so that COPY INTO keeps the time zone offset for
-    # TIMESTAMP_TZ and interprets naive values in the session time zone for TIMESTAMP_LTZ
-    _check_timestamp_input(value)
+    # timestamps are staged as strings in a fixed format that keeps the nanoseconds and the time
+    # zone offset for TIMESTAMP_TZ, and that is interpreted in the session time zone for
+    # TIMESTAMP_LTZ if it has no offset
+    kind = type(value)
+    # the common types, without regular expressions
+    if kind is datetime.datetime:
+        return _format_datetime(value)
+    if kind is datetime.date:
+        return f"{value.year:04d}-{value.month:02d}-{value.day:02d}T00:00:00.000000000"
+    if kind is str:
+        return _canonical_timestamp(value, value)
+    _reject_missing_marker(value, "a timestamp")
+    if isinstance(value, str):
+        return _canonical_timestamp(value, value)
+    if _is_numpy_datetime64(value):
+        import numpy
+
+        _check_numpy_datetime64(value)
+        return _canonical_timestamp(
+            str(numpy.datetime_as_string(value, unit="ns")), value
+        )
     if isinstance(value, datetime.date):
-        return value.isoformat()
-    return value
+        # subclasses, such as pandas timestamps, which have nanoseconds
+        return _canonical_timestamp(value.isoformat(), value)
+    raise ValueError(
+        f"{value!r} is not a datetime, date, numpy.datetime64 or timestamp string"
+    )
+
+
+_DAY_TIME_FIELD_NANOS = {
+    DayTimeIntervalType.DAY: 86400 * 10**9,
+    DayTimeIntervalType.HOUR: 3600 * 10**9,
+    DayTimeIntervalType.MINUTE: 60 * 10**9,
+    DayTimeIntervalType.SECOND: 10**9,
+}
+_DAY_TIME_FIELD_NAMES = {0: "days", 1: "hours", 2: "minutes", 3: "seconds"}
+
+
+def _format_day_time_interval(
+    nanos: int, start_field: int = DayTimeIntervalType.DAY
+) -> str:
+    """The string of an interval of ``nanos`` nanoseconds that Snowflake casts to INTERVAL DAY TO
+    SECOND, like ``-3 04:05:06.123456``. Nanoseconds are only written if the value has them.
+    The number of units of the first field of the column type, which are the days if it is the
+    full type, is checked, because Snowflake allows 9 digits for it."""
+    leading = abs(nanos) // _DAY_TIME_FIELD_NANOS[start_field]
+    if leading > _MAX_INTERVAL_LEADING_FIELD:
+        raise ValueError(
+            f"{leading} {_DAY_TIME_FIELD_NAMES[start_field]} are out of range for the column type, "
+            f"which has at most 9 digits of {_DAY_TIME_FIELD_NAMES[start_field]}"
+        )
+    days, rest = divmod(abs(nanos), 86400 * 10**9)
+    seconds, fraction = divmod(rest, 10**9)
+    minutes, seconds = divmod(seconds, 60)
+    hours, minutes = divmod(minutes, 60)
+    fraction_text = f"{fraction:09d}" if fraction % 1000 else f"{fraction // 1000:06d}"
+    sign = "-" if nanos < 0 else ""
+    return f"{sign}{days} {hours:02d}:{minutes:02d}:{seconds:02d}.{fraction_text}"
+
+
+def _format_year_month_interval(
+    months: int, start_field: int = YearMonthIntervalType.YEAR
+) -> str:
+    """The number of units of the first field of the column type is checked, because Snowflake
+    allows 9 digits for it."""
+    leading = (
+        abs(months) // 12 if start_field == YearMonthIntervalType.YEAR else abs(months)
+    )
+    if leading > _MAX_INTERVAL_LEADING_FIELD:
+        unit = "years" if start_field == YearMonthIntervalType.YEAR else "months"
+        raise ValueError(
+            f"{leading} {unit} are out of range for the column type, which has at most 9 digits of {unit}"
+        )
+    years, months_of_year = divmod(abs(months), 12)
+    sign = "-" if months < 0 else "+"
+    return f"{sign}{years}-{months_of_year:02d}"
+
+
+_NUMPY_TIMEDELTA_UNIT_NANOS = {
+    "W": 7 * 86400 * 10**9,
+    "D": 86400 * 10**9,
+    "h": 3600 * 10**9,
+    "m": 60 * 10**9,
+    "s": 10**9,
+    "ms": 10**6,
+    "us": 10**3,
+    "ns": 1,
+}
+
+
+def _to_day_time_nanos(value: Any) -> int:
+    _reject_missing_marker(value, "a time delta")
+    if isinstance(value, datetime.timedelta):
+        micros = (value.days * 86400 + value.seconds) * 10**6 + value.microseconds
+        # pandas.Timedelta has nanoseconds, which are the sub-microsecond part of the value
+        return micros * 1000 + (getattr(value, "nanoseconds", 0) or 0)
+    if type(value).__module__ == "numpy" and type(value).__name__ == "timedelta64":
+        import numpy
+
+        unit = numpy.datetime_data(value.dtype)[0]
+        if numpy.isnat(value):
+            raise ValueError(f"{value!r} is not a time delta, use None for NULL values")
+        nanos_per_unit = _NUMPY_TIMEDELTA_UNIT_NANOS.get(unit)
+        if nanos_per_unit is None:
+            raise ValueError(
+                f"{value!r} has the unit {unit!r}, which has no fixed length of time or is "
+                "finer than nanoseconds"
+            )
+        return int(value.astype("int64")) * nanos_per_unit
+    raise ValueError(
+        f"{value!r} is not a datetime.timedelta or numpy.timedelta64, which "
+        "day-time interval columns require"
+    )
+
+
+def _to_months(value: Any) -> int:
+    _reject_missing_marker(value, "a number of months")
+    if isinstance(value, numbers.Integral) and not _is_bool(value):
+        return int(value)
+    raise ValueError(
+        f"{value!r} is not an int, the total number of months, which year-month interval columns require"
+    )
 
 
 def _is_bool(value: Any) -> bool:
@@ -478,6 +726,7 @@ def _decimal_converter(precision: int, scale: int) -> Callable[[Any], Any]:
     )
 
     def convert(value: Any) -> Any:
+        _reject_missing_marker(value, "a number")
         if _is_bool(value):
             raise ValueError(f"{value!r} is not a number")
         if isinstance(value, (bytes, bytearray, memoryview)):
@@ -488,7 +737,10 @@ def _decimal_converter(precision: int, scale: int) -> Callable[[Any], Any]:
         elif isinstance(value, numbers.Real):
             value = context.create_decimal(str(float(value)))
         elif isinstance(value, str):
-            value = context.create_decimal(value)
+            try:
+                value = context.create_decimal(value)
+            except decimal.InvalidOperation:
+                raise ValueError(f"{value!r} is not a decimal number") from None
         if isinstance(value, decimal.Decimal):
             if not value.is_finite():
                 raise ValueError(f"{value!r} is not a finite number")
@@ -517,6 +769,7 @@ def _check_int64(original: Any, result: int) -> int:
 def _to_integer(value: Any) -> Any:
     # pyarrow silently truncates fractions like 1.7 when it converts them to integers, and
     # rejects strings. Booleans (also numpy's) are loaded as 0 and 1.
+    _reject_missing_marker(value, "an integer")
     if isinstance(value, (str, bytes)):
         raise ValueError(f"{value!r} is not an integer")
     if _is_bool(value):
@@ -594,6 +847,7 @@ def _to_bool(value: Any) -> Any:
 
 def _to_float(value: Any) -> Any:
     # pyarrow rejects decimals and strings, and booleans are not numbers here
+    _reject_missing_marker(value, "a number")
     if isinstance(value, (str, bytes)) or _is_bool(value):
         raise ValueError(f"{value!r} is not a number")
     if isinstance(value, (decimal.Decimal, numbers.Real)) and not isinstance(
@@ -608,61 +862,151 @@ def _to_float(value: Any) -> Any:
     return value
 
 
-def _semi_structured_converter(datatype: DataType) -> Callable[[Any], Any]:
-    """Like PySpark, rows are checked against the Python types of the column type."""
-    if isinstance(datatype, VariantType):
-        return _json_dumps
+def _row_fields(value: Any) -> Optional[List[str]]:
+    """The field names of a Row or a ``pyspark.sql.Row``, or ``None`` if it has none."""
+    if isinstance(value, Row):
+        return list(value._fields or ()) or None
+    if isinstance(value, tuple):
+        return getattr(value, "__fields__", None) or None  # pyspark.sql.Row
+    return None
+
+
+def _identity(value: Any) -> Any:
+    return value
+
+
+def _nested_converter(datatype: DataType) -> Callable[[Any], Any]:
+    """Converts a non-NULL value of a semi-structured type, recursively, into the objects that are
+    written as JSON, and checks it against the Python types of the type like PySpark does. The
+    names of struct values are matched to the fields like the names of rows, case-insensitively
+    unless they are quoted, and written with the field names as written in the schema. Unknown names are errors,
+    and missing fields are NULL, like in Spark."""
     if isinstance(datatype, ArrayType):
         expected = "a list, tuple, array.array or numpy.ndarray"
+        element = (
+            _nested_converter(datatype.element_type)
+            if datatype.element_type is not None
+            else None
+        )
 
         def accepts(value: Any) -> bool:
-            if isinstance(value, Row):
-                return not value._fields
+            if _row_fields(value):
+                return False
             return isinstance(value, (list, tuple, array.array)) or _is_numpy_array(
                 value
             )
 
         def to_object(value: Any) -> Any:
-            return value
+            if element is None:
+                return value
+            return [None if v is None else element(v) for v in value]
 
     elif isinstance(datatype, MapType):
         expected = "a dict"
+        item = (
+            _nested_converter(datatype.value_type)
+            if datatype.value_type is not None
+            else None
+        )
 
         def accepts(value: Any) -> bool:
             return isinstance(value, dict)
 
         def to_object(value: Any) -> Any:
-            return value
+            if item is None:
+                return value
+            return {k: None if v is None else item(v) for k, v in value.items()}
 
-    else:
-        field_names = [unquote_if_quoted(f.name) for f in datatype.fields]
+    elif isinstance(datatype, StructType):
+        matcher = FieldMatcher(datatype)
+        # the keys keep the case of the field names as written, which structured OBJECT types
+        # require, while the matching uses the column naming conventions
+        keys = [
+            unquote_if_quoted(f._name) if f._name else name
+            for f, name in zip(datatype.fields, matcher.names)
+        ]
+        children = [_nested_converter(f.datatype) for f in datatype.fields]
+        # the converters of values that are written as they are are skipped
+        steps = [(None if c is _identity else c) for c in children]
+        key_set = set(keys)
+        key_tuple = tuple(keys)
+        # the indices of the matched names of values with names that are not the keys, by names
+        indices_cache = {}
         expected = (
             "a dict, a Row with field names, or a tuple, list or Row without field names "
-            f"with {len(field_names)} values"
+            f"with {len(keys)} values"
         )
 
         def accepts(value: Any) -> bool:
-            if isinstance(value, Row) and value._fields:
+            if _row_fields(value):
                 return True
             if isinstance(value, (dict, list, tuple)):
-                return isinstance(value, dict) or len(value) == len(field_names)
+                return isinstance(value, dict) or len(value) == len(keys)
             return False
 
         def to_object(value: Any) -> Any:
-            if isinstance(value, (list, tuple)) and not (
-                isinstance(value, Row) and value._fields
+            # the common case: names that are exactly the keys, in any order
+            if type(value) is dict and value.keys() == key_set:
+                return {
+                    key: None
+                    if value[key] is None
+                    else (value[key] if step is None else step(value[key]))
+                    for key, step in zip(keys, steps)
+                }
+            if (
+                type(value) is Row
+                and value._fields
+                and tuple(value._fields) == key_tuple
             ):
-                return dict(zip(field_names, value))
-            return value
+                return {
+                    key: None if v is None else (v if step is None else step(v))
+                    for key, step, v in zip(keys, steps, value)
+                }
+            fields = _row_fields(value)
+            if fields or isinstance(value, dict):
+                names = tuple(fields or value.keys())
+                values = list(value) if fields else list(value.values())
+                indices = indices_cache.get(names)
+                if indices is None:
+                    indices, problems = matcher.match(names, allow_missing=True)
+                    if problems:
+                        raise ValueError(
+                            f"The names of {value!r} must be fields of {datatype}, but it "
+                            f"{problems}"
+                        )
+                    if len(indices_cache) < 64:
+                        indices_cache[names] = indices
+                # all the fields are written, because a structured OBJECT needs all its keys
+                return {
+                    key: None
+                    if i is None or values[i] is None
+                    else (values[i] if step is None else step(values[i]))
+                    for key, step, i in zip(keys, steps, indices)
+                }
+            return {
+                key: None if v is None else (v if step is None else step(v))
+                for key, step, v in zip(keys, steps, value)
+            }
+
+    else:
+        return _identity
 
     def convert(value: Any) -> Any:
         if not accepts(value):
             raise ValueError(
                 f"{value!r} is not {expected}, which {datatype} columns require"
             )
-        return _json_dumps(to_object(value))
+        return to_object(value)
 
     return convert
+
+
+def _semi_structured_converter(datatype: DataType) -> Callable[[Any], Any]:
+    """Like PySpark, rows are checked against the Python types of the column type."""
+    if isinstance(datatype, VariantType):
+        return _json_dumps
+    nested = _nested_converter(datatype)
+    return lambda value: _json_dumps(nested(value))
 
 
 def _value_converter(datatype: DataType) -> Optional[Callable[[Any], Any]]:
@@ -688,6 +1032,12 @@ def _value_converter(datatype: DataType) -> Optional[Callable[[Any], Any]]:
         return _to_timestamp_string
     if is_semi_structured(datatype):
         return _semi_structured_converter(datatype)
+    if isinstance(datatype, DayTimeIntervalType):
+        start = datatype.start_field
+        return lambda value: _format_day_time_interval(_to_day_time_nanos(value), start)
+    if isinstance(datatype, YearMonthIntervalType):
+        start = datatype.start_field
+        return lambda value: _format_year_month_interval(_to_months(value), start)
     raise NotImplementedError(f"Unsupported type {datatype}")  # pragma: no cover
 
 
@@ -898,6 +1248,10 @@ def _arrow_source_type_allowed(
         return pat.is_time(arrow_type)
     if isinstance(datatype, TimestampType):
         return pat.is_timestamp(arrow_type)
+    if isinstance(datatype, DayTimeIntervalType):
+        return pat.is_duration(arrow_type)
+    if isinstance(datatype, YearMonthIntervalType):
+        return pat.is_integer(arrow_type)
     if isinstance(datatype, ArrayType):
         return _is_list_like(arrow_type)
     if isinstance(datatype, MapType):
@@ -938,6 +1292,25 @@ def _arrow_timestamp_to_pylist(column: "pyarrow.ChunkedArray") -> List[Any]:
     return result
 
 
+_ARROW_DURATION_UNIT_NANOS = {"s": 10**9, "ms": 10**6, "us": 10**3, "ns": 1}
+
+
+def _arrow_duration_to_strings(
+    column: "pyarrow.ChunkedArray", start_field: int
+) -> List[Optional[str]]:
+    """Formats the ``duration`` values of a column as day-time interval strings, keeping the
+    nanoseconds of ``duration[ns]`` columns without needing pandas."""
+    import pyarrow as pa
+
+    nanos_per_unit = _ARROW_DURATION_UNIT_NANOS[column.type.unit]
+    return [
+        None
+        if n is None
+        else _format_day_time_interval(n * nanos_per_unit, start_field)
+        for n in column.cast(pa.int64()).to_pylist()
+    ]
+
+
 def arrow_to_staged_table(
     data: Any, matcher: FieldMatcher, partition_idx: int
 ) -> "pyarrow.Table":
@@ -968,8 +1341,27 @@ def arrow_to_staged_table(
             if pa.types.is_null(column.type):
                 column = column.cast(arrow_type)
             elif is_semi_structured(field.datatype):
+                convert = _semi_structured_converter(field.datatype)
                 column = pa.array(
-                    [_json_dumps(v) for v in _arrow_column_to_pylist(column)],
+                    [
+                        None if v is None else convert(v)
+                        for v in _arrow_column_to_pylist(column)
+                    ],
+                    type=pa.string(),
+                )
+            elif isinstance(field.datatype, DayTimeIntervalType):
+                column = pa.array(
+                    _arrow_duration_to_strings(column, field.datatype.start_field),
+                    type=pa.string(),
+                )
+            elif isinstance(field.datatype, YearMonthIntervalType):
+                column = pa.array(
+                    [
+                        None
+                        if v is None
+                        else _format_year_month_interval(v, field.datatype.start_field)
+                        for v in column.to_pylist()
+                    ],
                     type=pa.string(),
                 )
             elif isinstance(field.datatype, TimestampType):
@@ -1042,9 +1434,44 @@ def udtf_rows(
             )
 
 
-def _parse_semi_structured(
+def _cast_staged_column(
     column: "snowflake.snowpark.Column", datatype: DataType
 ) -> "snowflake.snowpark.Column":
+    """Casts a column of staged strings to the target type: JSON strings are parsed, timestamp
+    strings are converted with explicit formats, and interval strings are cast to the interval
+    type with all fields first. Snowflake only casts a string to a subtype, such as
+    INTERVAL DAY TO HOUR, if the string has just the fields of that subtype."""
+    if isinstance(datatype, TimestampType):
+        from snowflake.snowpark.functions import (
+            length,
+            lit,
+            to_timestamp,
+            to_timestamp_ltz,
+            to_timestamp_ntz,
+            to_timestamp_tz,
+            when,
+        )
+
+        convert = {
+            TimestampTimeZone.NTZ: to_timestamp_ntz,
+            TimestampTimeZone.LTZ: to_timestamp_ltz,
+            TimestampTimeZone.TZ: to_timestamp_tz,
+        }.get(datatype.tz, to_timestamp)
+        # the formats are explicit, because the TIMESTAMP_INPUT_FORMAT of the session applies to
+        # the others, and the offset is the only difference of the two formats
+        return when(
+            length(column) == TIMESTAMP_STRING_LENGTH,
+            convert(column, lit(TIMESTAMP_FORMAT)),
+        ).otherwise(convert(column, lit(TIMESTAMP_TZ_FORMAT)))
+    if isinstance(datatype, _AnsiIntervalType):
+        full_type = type(datatype)()
+        column = column.cast(full_type)
+        if (datatype.start_field, datatype.end_field) != (
+            full_type.start_field,
+            full_type.end_field,
+        ):
+            column = column.cast(datatype)
+        return column
     from snowflake.snowpark.functions import parse_json
 
     column = parse_json(column)
@@ -1055,37 +1482,33 @@ def cast_udtf_output_columns(
     df: "snowflake.snowpark.DataFrame", schema: StructType, _emit_ast: bool = False
 ) -> "snowflake.snowpark.DataFrame":
     """Projects the output of the UDTF of server-side reads to the target schema, casting the
-    timestamp columns and parsing the semi-structured JSON columns."""
+    timestamp columns, parsing the semi-structured JSON columns and casting the interval strings."""
     from snowflake.snowpark.functions import col
 
-    if not any(
-        isinstance(f.datatype, TimestampType) or is_semi_structured(f.datatype)
-        for f in schema.fields
-    ):
+    if not any(is_staged_as_string(f.datatype) for f in schema.fields):
         return df
     columns = []
     for field in schema.fields:
         column = col(field.name)
-        if isinstance(field.datatype, TimestampType):
-            column = column.cast(field.datatype)
-        elif is_semi_structured(field.datatype):
-            column = _parse_semi_structured(column, field.datatype)
+        if is_staged_as_string(field.datatype):
+            column = _cast_staged_column(column, field.datatype)
         columns.append(column.alias(field.name))
     return df.select(columns, _emit_ast=_emit_ast)
 
 
-def parse_semi_structured_columns(
+def cast_staged_columns(
     df: "snowflake.snowpark.DataFrame", schema: StructType, _emit_ast: bool = False
 ) -> "snowflake.snowpark.DataFrame":
-    """Projects the staged table back to the target schema, parsing semi-structured JSON columns."""
+    """Projects the staged table back to the target schema, parsing semi-structured JSON columns
+    and casting the interval strings."""
     from snowflake.snowpark.functions import col
 
-    if not any(is_semi_structured(f.datatype) for f in schema.fields):
+    if not any(is_staged_as_string(f.datatype) for f in schema.fields):
         return df
     columns = []
     for field in schema.fields:
         column = col(field.name)
-        if is_semi_structured(field.datatype):
-            column = _parse_semi_structured(column, field.datatype)
+        if is_staged_as_string(field.datatype):
+            column = _cast_staged_column(column, field.datatype)
         columns.append(column.alias(field.name))
     return df.select(columns, _emit_ast=_emit_ast)

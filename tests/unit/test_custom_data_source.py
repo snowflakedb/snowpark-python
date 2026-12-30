@@ -50,10 +50,12 @@ from snowflake.snowpark.types import (
     BinaryType,
     BooleanType,
     DateType,
+    DayTimeIntervalType,
     DecFloatType,
     DecimalType,
     DoubleType,
     GeographyType,
+    IntegerType,
     LongType,
     MapType,
     StringType,
@@ -63,6 +65,7 @@ from snowflake.snowpark.types import (
     TimestampType,
     TimeType,
     VariantType,
+    YearMonthIntervalType,
 )
 
 try:
@@ -277,7 +280,7 @@ def test_staging_and_udtf_schema():
         StringType(),
         StringType(),
         StringType(),
-        TimestampType(TimestampTimeZone.TZ),
+        StringType(),
         LongType(),
     ]
     udtf_schema = udtf_output_schema(schema)
@@ -328,6 +331,22 @@ def test_to_row_tuple():
         to_row_tuple(1, matcher)
 
 
+def test_to_row_tuple_pyspark_row_like():
+    class FakeSparkRow(tuple):
+        def __new__(cls, **kwargs):
+            row = tuple.__new__(cls, kwargs.values())
+            row.__fields__ = list(kwargs.keys())
+            return row
+
+    matcher = FieldMatcher(SCHEMA)
+    assert to_row_tuple(FakeSparkRow(Name="a", ID=1), matcher) == (1, "a")
+    # like PySpark, the names must be exactly the schema fields
+    with pytest.raises(ValueError, match="must be exactly the schema fields"):
+        to_row_tuple(FakeSparkRow(Name="a", ID=1, extra=2), matcher)
+    with pytest.raises(ValueError, match="missing the schema fields"):
+        to_row_tuple(FakeSparkRow(Name="a"), matcher)
+
+
 def test_convert_row():
     ts = datetime.datetime(2024, 1, 2, 3, 4, 5, tzinfo=datetime.timezone.utc)
     schema = StructType(
@@ -340,7 +359,7 @@ def test_convert_row():
     converters = udtf_row_converters(schema)
     assert convert_row((1, ts, None), converters, schema.fields, 0) == (
         1,
-        "2024-01-02T03:04:05+00:00",
+        "2024-01-02T03:04:05.000000000+00:00",
         None,
     )
     # semi-structured values are returned as JSON strings, like they are staged
@@ -414,7 +433,7 @@ def test_rows_to_arrow_table():
         "I": 1,
         "D": decimal.Decimal("1.24"),
         "DT": datetime.date(2024, 1, 2),
-        "TS": "2024-01-02T03:04:05",
+        "TS": "2024-01-02T03:04:05.000000000",
         "V": '{"a": {"x": 1}}',
         "A": "[1, 2]",
     }
@@ -455,7 +474,7 @@ def test_arrow_to_staged_table():
     # timestamps are staged as ISO strings, like those of rows
     assert table.schema.field("TS").type == pa.string()
     assert table.to_pylist() == [
-        {"ID": 1, "M": '{"a": 1}', "TS": "2024-01-02T00:00:00", "S": "1"}
+        {"ID": 1, "M": '{"a": 1}', "TS": "2024-01-02T00:00:00.000000000", "S": "1"}
     ]
     with pytest.raises(
         SnowparkDataframeReaderException, match="partition 3 .*is missing the schema"
@@ -518,7 +537,10 @@ def test_arrow_timestamp_keeps_offset():
         }
     )
     table = conversion.arrow_to_staged_table(batch, FieldMatcher(schema), 0)
-    assert table.column("TS").to_pylist() == ["2024-01-02T03:04:05+08:00", None]
+    assert table.column("TS").to_pylist() == [
+        "2024-01-02T03:04:05.000000000+08:00",
+        None,
+    ]
 
 
 @requires_pyarrow
@@ -1383,10 +1405,13 @@ def test_converters_accept_values_that_staging_accepts():
     assert convert(LongType(), 2**63 - 1) == 2**63 - 1
     assert convert(LongType(), -(2**63)) == -(2**63)
     assert convert(DecimalType(5, 2), "123.455") == decimal.Decimal("123.46")
-    assert convert(TimestampType(), day) == "2024-01-02"
+    assert convert(TimestampType(), day) == "2024-01-02T00:00:00.000000000"
     now = datetime.datetime(2024, 1, 2, 3)
-    assert convert(TimestampType(), now) == "2024-01-02T03:00:00"
-    assert convert(TimestampType(), "2024-01-02 03:04:05") == "2024-01-02 03:04:05"
+    assert convert(TimestampType(), now) == "2024-01-02T03:00:00.000000000"
+    assert (
+        convert(TimestampType(), "2024-01-02 03:04:05")
+        == "2024-01-02T03:04:05.000000000"
+    )
 
 
 @requires_pyarrow
@@ -1573,7 +1598,7 @@ def test_rows_reject_nat_for_timestamps():
         conversion.rows_to_arrow_table([(pd.NaT,)], matcher, 0)
     assert conversion.rows_to_arrow_table(
         [(pd.Timestamp("2024-01-01 10:00"),)], matcher, 0
-    ).column(0).to_pylist() == ["2024-01-01T10:00:00"]
+    ).column(0).to_pylist() == ["2024-01-01T10:00:00.000000000"]
 
 
 def test_integers_reject_huge_decimals_without_computing_them():
@@ -1823,23 +1848,32 @@ def test_named_values_error_lists_the_names():
 
 
 @pytest.mark.parametrize(
-    "value",
+    "value, expected",
     [
-        "2024-01-02",
-        "2024-01-02 03:04",
-        "2024-01-02T03:04",
-        "2024-01-02 03:04:05",
-        "2024-01-02T03:04:05.1",
-        "2024-01-02 03:04:05.123456789",
-        "2024-01-02 03:04:05Z",
-        "2024-01-02T03:04:05+08:00",
-        "2024-01-02 03:04-05:30",
-        "2024-01-02 03:04:05.123456789+01:00",
-        "2024-02-29",
+        ("2024-01-02", "2024-01-02T00:00:00.000000000"),
+        ("2024-01-02 03:04", "2024-01-02T03:04:00.000000000"),
+        ("2024-01-02T03:04", "2024-01-02T03:04:00.000000000"),
+        ("2024-01-02 03:04:05", "2024-01-02T03:04:05.000000000"),
+        ("2024-01-02T03:04:05.1", "2024-01-02T03:04:05.100000000"),
+        ("2024-01-02 03:04:05.123456789", "2024-01-02T03:04:05.123456789"),
+        ("2024-01-02 03:04:05Z", "2024-01-02T03:04:05.000000000+00:00"),
+        ("2024-01-02T03:04:05+08:00", "2024-01-02T03:04:05.000000000+08:00"),
+        ("2024-01-02 03:04-05:30", "2024-01-02T03:04:00.000000000-05:30"),
+        (
+            "2024-01-02 03:04:05.123456789+01:00",
+            "2024-01-02T03:04:05.123456789+01:00",
+        ),
+        ("2024-02-29", "2024-02-29T00:00:00.000000000"),
+        ("0001-01-01", "0001-01-01T00:00:00.000000000"),
     ],
 )
-def test_timestamp_strings_accept(value):
-    assert conversion._to_timestamp_string(value) == value
+def test_timestamp_strings_accept(value, expected):
+    # staged in a fixed format, which is converted with explicit formats
+    assert conversion._to_timestamp_string(value) == expected
+    assert len(expected) == (35 if expected[-6] in "+-" else 29)
+    assert (
+        len(expected) - 6 * (expected[-6] in "+-") == conversion.TIMESTAMP_STRING_LENGTH
+    )
 
 
 @pytest.mark.parametrize(
@@ -1965,7 +1999,7 @@ def test_decimal_converter_ignores_the_context_of_the_caller():
         assert convert(2) == decimal.Decimal("2.00")
         assert convert(0.125) == decimal.Decimal("0.13")
         ctx.traps[decimal.InvalidOperation] = False
-        with pytest.raises(decimal.InvalidOperation):
+        with pytest.raises(ValueError):
             convert("abc")
     assert conversion._decimal_converter(1, 0)(decimal.Decimal("1.0")) == 1
 
@@ -2112,7 +2146,7 @@ def test_validate_schema_rejects_duplicates_bad_decimals_and_nested_types():
     validate_schema(
         StructType(
             [
-                StructField("A", DecimalType(38, 38)),
+                StructField("A", DecimalType(38, 37)),
                 StructField("B", ArrayType()),
                 StructField("C", MapType(StringType(), ArrayType(LongType()))),
                 StructField("D", StructType([StructField("X", DateType())])),
@@ -2620,11 +2654,15 @@ def test_arrow_timestamp_ns_without_pandas(tz):
     expected = [
         f"2020-09-13T{hour}:26:40.123456789{suffix}",
         None,
-        ("1970-01-01T08:00:00" if tz == "Asia/Shanghai" else "1970-01-01T00:00:00")
+        (
+            "1970-01-01T08:00:00.000000000"
+            if tz == "Asia/Shanghai"
+            else "1970-01-01T00:00:00.000000000"
+        )
         + suffix,
         ("1970-01-01T07:59:59" if tz == "Asia/Shanghai" else "1969-12-31T23:59:59")
         + f".999999999{suffix}",
-        f"2020-09-13T{hour}:26:40.123456{suffix}",
+        f"2020-09-13T{hour}:26:40.123456000{suffix}",
     ]
     assert staged.column("TS").to_pylist() == expected
 
@@ -3061,3 +3099,755 @@ def test_udtf_ingestion_error_names_the_unpicklable_partition(tmp_path):
     finally:
         sys.path.remove(str(tmp_path))
         sys.modules.pop("cds_lock_glob_mod", None)
+
+
+_INTERVAL_SCHEMA = StructType(
+    [
+        StructField("D", DayTimeIntervalType()),
+        StructField(
+            "H", DayTimeIntervalType(DayTimeIntervalType.DAY, DayTimeIntervalType.HOUR)
+        ),
+        StructField("Y", YearMonthIntervalType()),
+        StructField("M", YearMonthIntervalType(YearMonthIntervalType.MONTH)),
+        StructField("I", LongType()),
+    ]
+)
+
+
+def test_interval_schemas_and_validation():
+    validate_schema(_INTERVAL_SCHEMA)
+    assert [f.datatype for f in staging_schema(_INTERVAL_SCHEMA).fields] == [
+        StringType(),
+        StringType(),
+        StringType(),
+        StringType(),
+        LongType(),
+    ]
+    assert [f.datatype for f in udtf_output_schema(_INTERVAL_SCHEMA).fields] == [
+        StringType(),
+        StringType(),
+        StringType(),
+        StringType(),
+        LongType(),
+    ]
+    for nested in (
+        ArrayType(DayTimeIntervalType()),
+        MapType(StringType(), YearMonthIntervalType()),
+        StructType([StructField("X", DayTimeIntervalType())]),
+        ArrayType(ArrayType(YearMonthIntervalType())),
+    ):
+        with pytest.raises(
+            NotImplementedError, match="yet in arrays, maps and structs"
+        ):
+            validate_schema(StructType([StructField("N", nested)]))
+    with pytest.raises(NotImplementedError, match="A key of column N"):
+        validate_schema(
+            StructType([StructField("N", MapType(DayTimeIntervalType(), StringType()))])
+        )
+
+
+def _day_time(value):
+    return conversion._value_converter(DayTimeIntervalType())(value)
+
+
+def _year_month(value):
+    return conversion._value_converter(YearMonthIntervalType())(value)
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        (datetime.timedelta(0), "0 00:00:00.000000"),
+        (
+            datetime.timedelta(
+                days=3, hours=4, minutes=5, seconds=6, microseconds=123456
+            ),
+            "3 04:05:06.123456",
+        ),
+        (datetime.timedelta(microseconds=1), "0 00:00:00.000001"),
+        # Python normalizes -1us to days=-1, seconds=86399, microseconds=999999
+        (datetime.timedelta(microseconds=-1), "-0 00:00:00.000001"),
+        (datetime.timedelta(days=-2, hours=-3), "-2 03:00:00.000000"),
+        (datetime.timedelta(days=-1, seconds=1), "-0 23:59:59.000000"),
+        (datetime.timedelta.max, "999999999 23:59:59.999999"),
+        (datetime.timedelta.min, "-999999999 00:00:00.000000"),
+    ],
+)
+def test_day_time_interval_converter(value, expected):
+    assert _day_time(value) == expected
+
+
+@pytest.mark.parametrize(
+    "value", [True, 1, 1.5, "1 00:00:00", b"1", datetime.time(1), (1,)]
+)
+def test_day_time_interval_converter_rejects(value):
+    with pytest.raises(ValueError, match="timedelta"):
+        _day_time(value)
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        (0, "+0-00"),
+        (14, "+1-02"),
+        (-14, "-1-02"),
+        (11, "+0-11"),
+        (-1, "-0-01"),
+        (12 * 999_999_999 + 11, "+999999999-11"),
+    ],
+)
+def test_year_month_interval_converter(value, expected):
+    assert _year_month(value) == expected
+
+
+@pytest.mark.parametrize(
+    "value", [True, 1.0, "1-02", datetime.timedelta(days=1), decimal.Decimal(1)]
+)
+def test_year_month_interval_converter_rejects(value):
+    with pytest.raises(ValueError, match="months"):
+        _year_month(value)
+
+
+def test_interval_leading_field_is_limited_to_9_digits():
+    with pytest.raises(ValueError, match="9 digits of years"):
+        _year_month(12 * 10**9)
+    with pytest.raises(ValueError, match="9 digits of years"):
+        _year_month(-12 * 10**9)
+
+
+def test_numpy_and_pandas_intervals():
+    np = pytest.importorskip("numpy")
+    assert _year_month(np.int32(-14)) == "-1-02"
+    assert _year_month(np.int64(3)) == "+0-03"
+    with pytest.raises(ValueError, match="months"):
+        _year_month(np.bool_(True))
+    with pytest.raises(ValueError, match="months"):
+        _year_month(np.float64(1))
+    assert _day_time(np.timedelta64(90, "m")) == "0 01:30:00.000000"
+    assert _day_time(np.timedelta64(-1, "D")) == "-1 00:00:00.000000"
+    assert _day_time(np.timedelta64(1, "W")) == "7 00:00:00.000000"
+    assert _day_time(np.timedelta64(1500, "ms")) == "0 00:00:01.500000"
+    assert _day_time(np.timedelta64(1, "ns")) == "0 00:00:00.000000001"
+    assert _day_time(np.timedelta64(-1, "ns")) == "-0 00:00:00.000000001"
+    assert _day_time(np.timedelta64(2000, "ns")) == "0 00:00:00.000002"
+    with pytest.raises(ValueError, match="use None"):
+        _day_time(np.timedelta64("NaT"))
+    with pytest.raises(ValueError, match="unit"):
+        _day_time(np.timedelta64(1, "M"))
+    with pytest.raises(ValueError, match="9 digits of days"):
+        _day_time(np.timedelta64(10**9 + 1, "D"))
+    pd = pytest.importorskip("pandas")
+    assert (
+        _day_time(pd.Timedelta("1 days 00:00:00.000000001")) == "1 00:00:00.000000001"
+    )
+    assert _day_time(pd.Timedelta(-1, "ns")) == "-0 00:00:00.000000001"
+    assert _day_time(pd.Timedelta(hours=1)) == "0 01:00:00.000000"
+    with pytest.raises(ValueError, match="use None"):
+        _day_time(pd.NaT)
+
+
+def test_interval_rows_are_converted_in_udtf_and_report_the_column():
+    converters = udtf_row_converters(_INTERVAL_SCHEMA)
+    row = convert_row(
+        (
+            datetime.timedelta(days=1, seconds=1),
+            datetime.timedelta(hours=-5),
+            14,
+            -1,
+            7,
+        ),
+        converters,
+        _INTERVAL_SCHEMA.fields,
+        0,
+    )
+    assert row == ("1 00:00:01.000000", "-0 05:00:00.000000", "+1-02", "-0-01", 7)
+    with pytest.raises(SnowparkDataframeReaderException, match="column D"):
+        convert_row((1, None, None, None, 1), converters, _INTERVAL_SCHEMA.fields, 0)
+
+
+@requires_pyarrow
+@pytest.mark.parametrize(
+    "unit, values, expected",
+    [
+        ("s", [1, -1, None], ["0 00:00:01.000000", "-0 00:00:01.000000", None]),
+        ("ms", [1500, None], ["0 00:00:01.500000", None]),
+        (
+            "us",
+            [1, -1, 86400 * 10**6],
+            ["0 00:00:00.000001", "-0 00:00:00.000001", "1 00:00:00.000000"],
+        ),
+        (
+            "ns",
+            [1, -1, 1000, 86400 * 10**9 + 5, None],
+            [
+                "0 00:00:00.000000001",
+                "-0 00:00:00.000000001",
+                "0 00:00:00.000001",
+                "1 00:00:00.000000005",
+                None,
+            ],
+        ),
+    ],
+)
+def test_arrow_durations_are_staged_as_interval_strings(unit, values, expected):
+    schema = StructType([StructField("D", DayTimeIntervalType())])
+    table = pa.table({"d": pa.array(values, pa.duration(unit))})
+    # no pandas, which UDTFs often don't have
+    with mock.patch.dict("sys.modules", {"pandas": None}):
+        staged = conversion.arrow_to_staged_table(table, FieldMatcher(schema), 0)
+    assert staged.schema.field("D").type == pa.string()
+    assert staged.column("D").to_pylist() == expected
+
+
+@requires_pyarrow
+def test_arrow_year_month_intervals_and_type_checks():
+    schema = StructType(
+        [
+            StructField("Y", YearMonthIntervalType()),
+            StructField("D", DayTimeIntervalType()),
+        ]
+    )
+    matcher = FieldMatcher(schema)
+    staged = conversion.arrow_to_staged_table(
+        pa.table(
+            {
+                "y": pa.array([14, -14, None, 0], pa.int32()),
+                "d": pa.array([None, None, None, None], pa.null()),
+            }
+        ),
+        matcher,
+        0,
+    )
+    assert staged.column("Y").to_pylist() == ["+1-02", "-1-02", None, "+0-00"]
+    assert staged.column("D").to_pylist() == [None] * 4
+    with pytest.raises(SnowparkDataframeReaderException, match="Y"):
+        conversion.arrow_to_staged_table(
+            pa.table({"y": pa.array([1.0]), "d": pa.array([1], pa.duration("s"))}),
+            matcher,
+            0,
+        )
+    with pytest.raises(SnowparkDataframeReaderException, match="D"):
+        conversion.arrow_to_staged_table(
+            pa.table({"y": pa.array([1]), "d": pa.array([1])}), matcher, 0
+        )
+    with pytest.raises(SnowparkDataframeReaderException, match="9 digits"):
+        conversion.arrow_to_staged_table(
+            pa.table(
+                {"y": pa.array([12 * 10**9]), "d": pa.array([1], pa.duration("s"))}
+            ),
+            matcher,
+            0,
+        )
+
+
+@requires_pyarrow
+def test_interval_rows_are_staged_as_strings():
+    matcher = FieldMatcher(_INTERVAL_SCHEMA)
+    table = conversion.rows_to_arrow_table(
+        [
+            (datetime.timedelta(days=1), datetime.timedelta(hours=2), 14, 5, 1),
+            (None, None, None, None, None),
+        ],
+        matcher,
+        0,
+    )
+    assert table.column("D").to_pylist() == ["1 00:00:00.000000", None]
+    assert table.column("H").to_pylist() == ["0 02:00:00.000000", None]
+    assert table.column("Y").to_pylist() == ["+1-02", None]
+    assert table.column("M").to_pylist() == ["+0-05", None]
+    assert table.schema.field("D").type == pa.string()
+
+
+def test_cast_staged_columns_casts_in_two_steps():
+    for func in (conversion.cast_staged_columns, conversion.cast_udtf_output_columns):
+        df = mock.MagicMock()
+        func(df, _INTERVAL_SCHEMA)
+        sql = [str(c._expression) for c in df.select.call_args[0][0]]
+        assert len(sql) == 5
+    # a table without intervals is returned as is
+    df = mock.MagicMock()
+    assert (
+        conversion.cast_staged_columns(df, StructType([StructField("I", LongType())]))
+        is df
+    )
+
+
+_STRUCT = StructType(
+    [
+        StructField("Ab", LongType()),
+        StructField("c", StringType()),
+        StructField('"q"', LongType()),
+    ]
+)
+
+
+def _struct_json(value, datatype=_STRUCT):
+    return json.loads(conversion._semi_structured_converter(datatype)(value))
+
+
+def test_struct_values_use_the_schema_spelling():
+    # Ab and c are unquoted, so they match case-insensitively, and are written as the schema has
+    # them, which structured OBJECT types require
+    assert _struct_json({"ab": 1, "C": "x", "q": 3}) == {"Ab": 1, "c": "x", "q": 3}
+    # missing fields are NULL, and written, because structured OBJECTs need all their keys
+    assert _struct_json({"AB": 1}) == {"Ab": 1, "c": None, "q": None}
+    assert _struct_json(Row(ab=1, c=None)) == {"Ab": 1, "c": None, "q": None}
+    assert _struct_json((1, "x", 3)) == {"Ab": 1, "c": "x", "q": 3}
+    assert _struct_json([1, None, None]) == {"Ab": 1, "c": None, "q": None}
+
+
+def test_struct_values_of_ddl_schemas_keep_the_written_case():
+    from snowflake.snowpark._internal.data_source.datasource_partitioner import (
+        DataSourcePartitioner,
+    )
+
+    schema = DataSourcePartitioner.formatting_custom_schema(
+        'o STRUCT<x: INT, Ab: INT, "Mixed": INT>'
+    )
+    datatype = schema.fields[0].datatype
+    assert _struct_json({"X": 1, "AB": 2, "Mixed": 3}, datatype) == {
+        "x": 1,
+        "Ab": 2,
+        "Mixed": 3,
+    }
+    with pytest.raises(ValueError, match="not schema fields"):
+        _struct_json({"mixed": 3}, datatype)  # quoted names match exactly
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        {"Ab": 1, "zzz": 5},
+        Row(Ab=1, d=3),
+        {"Q": 1},  # the quoted field "q" matches exactly
+        {"ab": 1, "AB": 2},
+        (1, 2),
+        5,
+        "x",
+    ],
+)
+def test_struct_values_are_checked(value):
+    with pytest.raises(ValueError, match="column|fields|not a dict|which"):
+        _struct_json(value)
+
+
+def test_nested_struct_values_are_checked_recursively():
+    inner = StructType([StructField("X", LongType()), StructField("Y", StringType())])
+    schema = StructType(
+        [
+            StructField("A", ArrayType(inner)),
+            StructField("M", MapType(StringType(), inner)),
+            StructField("S", StructType([StructField("In", inner)])),
+        ]
+    )
+    converter = conversion._semi_structured_converter(schema)
+    assert json.loads(
+        converter(
+            {
+                "a": [{"x": 1}, None, (2, "b")],
+                "m": {"k": Row(y="z")},
+                "s": {"IN": {"X": 3}},
+            }
+        )
+    ) == {
+        "A": [{"X": 1, "Y": None}, None, {"X": 2, "Y": "b"}],
+        "M": {"k": {"X": None, "Y": "z"}},
+        "S": {"In": {"X": 3, "Y": None}},
+    }
+    for bad in (
+        {"a": [{"zzz": 1}]},
+        {"m": {"k": {"zzz": 1}}},
+        {"s": {"in": {"X": 1, "w": 2}}},
+        {"a": [5]},
+        {"a": 5},
+    ):
+        with pytest.raises(ValueError):
+            converter(bad)
+
+
+@requires_pyarrow
+def test_arrow_struct_columns_use_the_schema_spelling():
+    matcher = FieldMatcher(StructType([StructField("S", _STRUCT)]))
+    column = pa.array(
+        [{"ab": 1, "c": "x", "Q": None}, None],
+        pa.struct([("ab", pa.int64()), ("c", pa.string()), ("Q", pa.int64())]),
+    )
+    # the Arrow field Q doesn't match the quoted field "q"
+    with pytest.raises(SnowparkDataframeReaderException, match="not schema fields"):
+        conversion.arrow_to_staged_table(pa.table({"s": column}), matcher, 0)
+    column = pa.array(
+        [{"ab": 1, "c": "x", "q": 7}, None],
+        pa.struct([("ab", pa.int64()), ("c", pa.string()), ("q", pa.int64())]),
+    )
+    staged = conversion.arrow_to_staged_table(pa.table({"s": column}), matcher, 0)
+    assert [
+        None if v is None else json.loads(v) for v in staged.column("S").to_pylist()
+    ] == [
+        {"Ab": 1, "c": "x", "q": 7},
+        None,
+    ]
+
+
+def test_interval_range_depends_on_the_first_field_of_the_column_type():
+    def check(datatype, value, error=None):
+        converter = conversion._value_converter(datatype)
+        if error is None:
+            return converter(value)
+        with pytest.raises(ValueError, match=error):
+            converter(value)
+
+    second = DayTimeIntervalType(DayTimeIntervalType.SECOND)
+    hour_to_second = DayTimeIntervalType(
+        DayTimeIntervalType.HOUR, DayTimeIntervalType.SECOND
+    )
+    assert (
+        check(second, datetime.timedelta(seconds=999_999_999))
+        == "11574 01:46:39.000000"
+    )
+    check(second, datetime.timedelta(seconds=1_000_000_000), "9 digits of seconds")
+    check(second, datetime.timedelta(days=100000), "9 digits of seconds")
+    check(second, datetime.timedelta(seconds=-1_000_000_000), "9 digits of seconds")
+    # a fraction is not a unit
+    check(second, datetime.timedelta(seconds=999_999_999, microseconds=999999))
+    assert check(hour_to_second, datetime.timedelta(hours=999_999_999))
+    check(hour_to_second, datetime.timedelta(hours=1_000_000_000), "9 digits of hours")
+    check(
+        DayTimeIntervalType(DayTimeIntervalType.MINUTE),
+        datetime.timedelta(minutes=1_000_000_000),
+        "9 digits of minutes",
+    )
+    check(DayTimeIntervalType(), datetime.timedelta(days=999_999_999))
+    month = YearMonthIntervalType(YearMonthIntervalType.MONTH)
+    assert check(month, 999_999_999) == "+83333333-03"
+    check(month, 1_000_000_000, "9 digits of months")
+    check(month, -1_000_000_000, "9 digits of months")
+    check(YearMonthIntervalType(), 12 * 999_999_999)
+    check(YearMonthIntervalType(), 12 * 1_000_000_000, "9 digits of years")
+
+
+@requires_pyarrow
+def test_arrow_interval_range_depends_on_the_column_type():
+    schema = StructType(
+        [
+            StructField("D", DayTimeIntervalType(DayTimeIntervalType.SECOND)),
+            StructField("M", YearMonthIntervalType(YearMonthIntervalType.MONTH)),
+        ]
+    )
+    with pytest.raises(SnowparkDataframeReaderException, match="column D.*seconds"):
+        conversion.arrow_to_staged_table(
+            pa.table({"d": pa.array([10**9], pa.duration("s")), "m": [1]}),
+            FieldMatcher(schema),
+            0,
+        )
+    with pytest.raises(SnowparkDataframeReaderException, match="column M.*months"):
+        conversion.arrow_to_staged_table(
+            pa.table({"d": pa.array([1], pa.duration("s")), "m": [10**9]}),
+            FieldMatcher(schema),
+            0,
+        )
+
+
+def test_decimal_scale_is_at_most_37():
+    validate_schema(StructType([StructField("D", DecimalType(38, 37))]))
+    validate_schema(StructType([StructField("D", DecimalType(10, 10))]))
+    with pytest.raises(ValueError, match="scale"):
+        validate_schema(StructType([StructField("D", DecimalType(38, 38))]))
+
+
+def test_nested_field_names_that_differ_only_in_case_are_rejected():
+    inner = StructType([StructField("A", LongType()), StructField("a", LongType())])
+    for datatype in (inner, ArrayType(inner), MapType(StringType(), inner)):
+        with pytest.raises(ValueError, match="more than one field named A"):
+            validate_schema(StructType([StructField("S", datatype)]))
+    # quoted names are different fields
+    validate_schema(
+        StructType(
+            [
+                StructField(
+                    "S",
+                    StructType(
+                        [StructField("A", LongType()), StructField('"a"', LongType())]
+                    ),
+                )
+            ]
+        )
+    )
+
+
+def test_struct_fast_paths_are_equivalent_to_the_matching_rules():
+    schema = StructType(
+        [
+            StructField("Ab", LongType()),
+            StructField("c", StringType()),
+            StructField("D", ArrayType(StructType([StructField("x", LongType())]))),
+        ]
+    )
+    expected = {"Ab": 1, "c": "x", "D": [{"x": 2}]}
+    values = [
+        {"Ab": 1, "c": "x", "D": [{"x": 2}]},
+        {"D": [{"x": 2}], "c": "x", "Ab": 1},  # another order
+        {"ab": 1, "C": "x", "d": [{"X": 2}]},  # other cases
+        Row(Ab=1, c="x", D=[Row(x=2)]),
+        Row(ab=1, c="x", d=[{"x": 2}]),
+        (1, "x", [(2,)]),
+    ]
+    for value in values * 2:  # twice, for the caches
+        assert _struct_json(value, schema) == expected
+    # the fast paths don't hide missing, unknown and None values
+    assert _struct_json({"Ab": None, "c": "x", "D": None}, schema) == {
+        "Ab": None,
+        "c": "x",
+        "D": None,
+    }
+    assert _struct_json({"Ab": 1}, schema) == {"Ab": 1, "c": None, "D": None}
+    for bad in ({"Ab": 1, "c": "x", "D": None, "e": 1}, Row(Ab=1, c=2, zz=3)):
+        for _ in range(2):
+            with pytest.raises(ValueError):
+                _struct_json(bad, schema)
+
+
+@pytest.mark.parametrize(
+    "datatype",
+    [
+        DateType(),
+        TimeType(),
+        TimestampType(),
+        LongType(),
+        IntegerType(),
+        DecimalType(10, 2),
+        DoubleType(),
+        DayTimeIntervalType(),
+        YearMonthIntervalType(),
+    ],
+)
+def test_pandas_missing_value_markers_are_rejected(datatype):
+    pd = pytest.importorskip("pandas")
+    converters = [
+        conversion._value_converter(datatype),
+        conversion._udtf_converter(datatype),
+    ]
+    for converter in converters:
+        for marker in (pd.NaT, pd.NA):
+            with pytest.raises(ValueError, match="use None for NULL values"):
+                converter(marker)
+    # also through the rows of the UDTF, which name the column
+    schema = StructType([StructField("C", datatype)])
+    with pytest.raises(SnowparkDataframeReaderException, match="column C"):
+        convert_row((pd.NaT,), udtf_row_converters(schema), schema.fields, 0)
+
+
+def test_nan_and_infinity_are_written_to_semi_structured_columns():
+    # Snowflake's parse_json accepts them, like json.dumps writes them
+    converter = conversion._semi_structured_converter(ArrayType(DoubleType()))
+    assert (
+        converter([1.0, float("nan"), float("inf"), float("-inf")])
+        == "[1.0, NaN, Infinity, -Infinity]"
+    )
+    assert conversion._json_dumps({"a": float("nan")}) == '{"a": NaN}'
+    # next to decimals, which are written by another code path
+    assert (
+        conversion._semi_structured_converter(ArrayType())(
+            [decimal.Decimal(1), float("nan")]
+        )
+        == "[1, NaN]"
+    )
+
+
+def test_invalid_decimal_strings_are_reported_clearly():
+    schema = StructType([StructField("D", DecimalType(10, 2))])
+    for converter in (
+        conversion._value_converter(DecimalType(10, 2)),
+        conversion._udtf_converter(DecimalType(10, 2)),
+    ):
+        assert converter("1.5") == decimal.Decimal("1.50")
+        for bad in ("abc", "", "1,5"):
+            with pytest.raises(ValueError, match="is not a decimal number"):
+                converter(bad)
+    with pytest.raises(
+        SnowparkDataframeReaderException, match="column D.*not a decimal"
+    ):
+        convert_row(("abc",), udtf_row_converters(schema), schema.fields, 0)
+
+
+def test_pandas_timestamps_keep_nanoseconds_when_staged():
+    pd = pytest.importorskip("pandas")
+    assert (
+        conversion._to_timestamp_string(pd.Timestamp("2024-01-02 03:04:05.123456789"))
+        == "2024-01-02T03:04:05.123456789"
+    )
+    assert (
+        conversion._to_timestamp_string(
+            pd.Timestamp("2024-01-02 03:04:05.5", tz="Asia/Shanghai")
+        )
+        == "2024-01-02T03:04:05.500000000+08:00"
+    )
+
+
+def test_time_zone_offsets_with_seconds_are_rejected():
+    aware = datetime.datetime(
+        2024, 1, 1, tzinfo=datetime.timezone(datetime.timedelta(hours=1, seconds=30))
+    )
+    for value in (
+        aware,
+        "2024-01-01T00:00:00+01:00:30",
+        "2024-01-01 00:00:00.5-05:30:15",
+    ):
+        with pytest.raises(ValueError, match="offset with seconds"):
+            conversion._to_timestamp_string(value)
+    schema = StructType([StructField("T", TimestampType())])
+    with pytest.raises(
+        SnowparkDataframeReaderException, match="column T.*offset with seconds"
+    ):
+        convert_row((aware,), udtf_row_converters(schema), schema.fields, 0)
+    # whole-minute offsets are fine
+    assert (
+        conversion._to_timestamp_string(
+            datetime.datetime(
+                2024,
+                1,
+                1,
+                tzinfo=datetime.timezone(datetime.timedelta(hours=-5, minutes=-30)),
+            )
+        )
+        == "2024-01-01T00:00:00.000000000-05:30"
+    )
+
+
+@requires_pyarrow
+def test_arrow_timestamps_with_historic_offsets_with_seconds_are_rejected():
+    schema = StructType([StructField("T", TimestampType())])
+    # Shanghai's offset was +08:05:43 before 1901
+    column = pa.array(
+        [datetime.datetime(1900, 1, 1)], pa.timestamp("us", tz="Asia/Shanghai")
+    )
+    # some time zone databases give it +08:00
+    if column[0].as_py().utcoffset().seconds % 60 == 0:
+        pytest.skip("this time zone database has no offsets with seconds")
+    with pytest.raises(
+        SnowparkDataframeReaderException, match="column T.*offset with seconds"
+    ):
+        conversion.arrow_to_staged_table(
+            pa.table({"t": column}), FieldMatcher(schema), 0
+        )
+
+
+def test_numpy_datetime64_values_are_timestamps_and_dates():
+    np = pytest.importorskip("numpy")
+    ts = conversion._to_timestamp_string
+    assert (
+        ts(np.datetime64("2024-01-02T03:04:05.123456789"))
+        == "2024-01-02T03:04:05.123456789"
+    )
+    assert (
+        ts(np.datetime64("2024-01-02T03:04:05", "s")) == "2024-01-02T03:04:05.000000000"
+    )
+    assert ts(np.datetime64("2024-01-02", "D")) == "2024-01-02T00:00:00.000000000"
+    assert ts(np.datetime64(1500, "ms")) == "1970-01-01T00:00:01.500000000"
+    assert (
+        ts(np.datetime64("1969-12-31T23:59:59.999999999"))
+        == "1969-12-31T23:59:59.999999999"
+    )
+    with pytest.raises(ValueError, match="NaT"):
+        ts(np.datetime64("NaT"))
+    with pytest.raises(ValueError, match="is not a timestamp"):
+        ts(np.datetime64("12024-01-01"))
+    to_date = conversion._to_date
+    assert to_date(np.datetime64("2024-01-02T23:59:59.999999999")) == datetime.date(
+        2024, 1, 2
+    )
+    assert to_date(np.datetime64("1969-12-31T23:59:59.999999999")) == datetime.date(
+        1969, 12, 31
+    )
+    assert to_date(np.datetime64("2024-01-02", "D")) == datetime.date(2024, 1, 2)
+    with pytest.raises(ValueError, match="NaT"):
+        to_date(np.datetime64("NaT"))
+    assert to_date(np.datetime64("2024-01")) == datetime.date(2024, 1, 1)
+    # also through the UDTF converters
+    for datatype in (TimestampType(), DateType()):
+        assert (
+            conversion._udtf_converter(datatype)(np.datetime64("2024-01-02"))
+            is not None
+        )
+
+
+def test_numpy_datetime64_years_and_months_are_timestamps():
+    np = pytest.importorskip("numpy")
+    ts = conversion._to_timestamp_string
+    assert ts(np.datetime64("2024-05")) == "2024-05-01T00:00:00.000000000"
+    assert ts(np.datetime64("2024")) == "2024-01-01T00:00:00.000000000"
+    array = np.array(["2024-05-17"], dtype="datetime64[D]").astype("datetime64[M]")
+    assert ts(array[0]) == "2024-05-01T00:00:00.000000000"
+    assert conversion._to_date(np.datetime64("2024-05")) == datetime.date(2024, 5, 1)
+    # the units that are not points in time of fixed length
+    for value in (np.datetime64(5, "ps"), np.datetime64(5, "fs")):
+        with pytest.raises(ValueError, match="units from years to nanoseconds"):
+            ts(value)
+
+
+def test_year_0_and_negative_years_are_rejected():
+    np = pytest.importorskip("numpy")
+    for value in (
+        np.datetime64("0000-01-01"),
+        np.datetime64("0000"),
+        np.datetime64("-0001-01-01"),
+        np.datetime64("10000-01-01"),
+        "0000-01-01",
+        "0000-01-01 03:04:05+08:00",
+    ):
+        with pytest.raises(ValueError, match="between 0001-01-01 and 9999-12-31"):
+            conversion._to_timestamp_string(value)
+    assert conversion._to_timestamp_string("0001-01-01").startswith("0001-01-01T")
+    assert conversion._to_timestamp_string("9999-12-31").startswith("9999-12-31T")
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        (datetime.datetime(2024, 1, 2, 3, 4, 5, 6), "2024-01-02T03:04:05.000006000"),
+        (datetime.datetime(1, 1, 1), "0001-01-01T00:00:00.000000000"),
+        (
+            datetime.datetime(2024, 1, 2, tzinfo=datetime.timezone.utc),
+            "2024-01-02T00:00:00.000000000+00:00",
+        ),
+        (
+            datetime.datetime(
+                2024,
+                1,
+                2,
+                tzinfo=datetime.timezone(datetime.timedelta(hours=-5, minutes=-30)),
+            ),
+            "2024-01-02T00:00:00.000000000-05:30",
+        ),
+        (datetime.date(2024, 1, 2), "2024-01-02T00:00:00.000000000"),
+        ("2024-01-02t03:04", None),  # lowercase t is not accepted
+        (" 2024-01-02", None),
+        ("2024-01-02 ", None),
+        ("2024-01-02z", None),
+        ("2024-01-02Z", None),  # an offset needs a time
+        ("2024-01-02 03:04z", None),
+        ("2024-02-30", None),
+        ("2024-01-02 03:04:05.1234567890", None),
+    ],
+)
+def test_timestamp_conversion_fast_paths_and_strict_strings(value, expected):
+    if expected is None:
+        with pytest.raises(ValueError):
+            conversion._to_timestamp_string(value)
+    else:
+        assert conversion._to_timestamp_string(value) == expected
+
+
+def test_aware_datetimes_of_fixed_and_named_zones_keep_their_offsets():
+    zoneinfo = pytest.importorskip("zoneinfo")
+    value = datetime.datetime(2024, 7, 1, 12, tzinfo=zoneinfo.ZoneInfo("Asia/Kolkata"))
+    assert (
+        conversion._to_timestamp_string(value) == "2024-07-01T12:00:00.000000000+05:30"
+    )
+    # a tzinfo that has no offset for the value is naive
+
+    class NoOffset(datetime.tzinfo):
+        def utcoffset(self, dt):
+            return None
+
+    naive = datetime.datetime(2024, 1, 2, tzinfo=NoOffset())
+    assert conversion._to_timestamp_string(naive) == "2024-01-02T00:00:00.000000000"

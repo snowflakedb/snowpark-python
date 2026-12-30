@@ -1313,6 +1313,20 @@ DATA_TYPE_STRING_OBJECT_MAPPINGS["interval_year_month"] = YearMonthIntervalType
 DATA_TYPE_STRING_OBJECT_MAPPINGS["interval_day_to_second"] = DayTimeIntervalType
 DATA_TYPE_STRING_OBJECT_MAPPINGS["intervaldaytosecond"] = DayTimeIntervalType
 DATA_TYPE_STRING_OBJECT_MAPPINGS["interval_day_time"] = DayTimeIntervalType
+# the interval types with fields, written like "interval day to hour". Spaces are removed from
+# type strings before they are looked up.
+for _fields, _interval_type in (
+    (YearMonthIntervalType._FIELD_NAMES, YearMonthIntervalType),
+    (DayTimeIntervalType._FIELD_NAMES, DayTimeIntervalType),
+):
+    for _start, _start_name in _fields.items():
+        for _end, _end_name in _fields.items():
+            if _start <= _end:
+                DATA_TYPE_STRING_OBJECT_MAPPINGS[
+                    f"interval{_start_name}"
+                    if _start == _end
+                    else f"interval{_start_name}to{_end_name}"
+                ] = functools.partial(_interval_type, _start, _end)
 DATA_TYPE_STRING_OBJECT_MAPPINGS["str"] = StringType
 DATA_TYPE_STRING_OBJECT_MAPPINGS["varchar"] = StringType
 # CHAR and CHARACTER without a length are CHAR(1) in Snowflake
@@ -1324,6 +1338,11 @@ DECIMAL_RE = re.compile(
     r"(?i)^\s*(numeric|number|decimal|dec)\s*\(\s*(\s*)(\d*)\s*,\s*(\d*)\s*\)\s*$"
 )
 # support type string format like "  decimal  (  2  ,  1  )  "
+
+# a precision without a scale, which is 0, like in "  number  (  10  )  "
+DECIMAL_PRECISION_RE = re.compile(
+    r"(?i)^\s*(numeric|number|decimal|dec)\s*\(\s*(\d+)\s*\)\s*$"
+)
 
 STRING_RE = re.compile(
     r"(?i)^\s*(varchar|string|text|char|character)\s*\(\s*(\d*)\s*\)\s*$"
@@ -1938,6 +1957,9 @@ def type_string_to_type_object(type_str: str) -> DataType:
     precision_scale = get_number_precision_scale(type_str)
     if precision_scale:
         return DecimalType(*precision_scale)
+    precision_only = DECIMAL_PRECISION_RE.match(type_str)
+    if precision_only and 1 <= int(precision_only.group(2)) <= 38:
+        return DecimalType(int(precision_only.group(2)), 0)
     length = get_string_length(type_str)
     if length:
         return StringType(length)
