@@ -11,6 +11,9 @@ import subprocess
 from pathlib import Path
 from unittest.mock import Mock, patch
 from snowflake.snowpark._internal.data_source.drivers.base_driver import BaseDriver
+from snowflake.snowpark._internal.data_source.drivers.databricks_driver import (
+    DatabricksDriver,
+)
 from snowflake.snowpark._internal.data_source.datasource_reader import DataSourceReader
 from snowflake.snowpark._internal.data_source.jdbc import JDBC, _java_string_literal
 from snowflake.snowpark._internal.data_source.utils import (
@@ -141,6 +144,34 @@ def test_datasource_reader_close_error_handling(cursor_fails, conn_fails):
         mock_logger.debug.assert_called()
         args, kwargs = mock_logger.debug.call_args
         assert re.search(r"Failed to close", args[0])
+
+
+@pytest.mark.parametrize("close_fails", [False, True])
+@pytest.mark.parametrize("ending", ["all_rows_read", "stopped_early", "read_fails"])
+def test_databricks_udtf_closes_connection(ending, close_fails):
+    """The UDTF closes its connection however the read ends, and a failing close doesn't change the outcome."""
+    mock_conn = Mock()
+    mock_cursor = mock_conn.cursor.return_value
+    mock_cursor.fetchall.return_value = [("ID", "int", None)]
+    mock_cursor.fetchmany.side_effect = [
+        [(1,), (2,)],
+        Exception("Read failed") if ending == "read_fails" else [],
+    ]
+    if close_fails:
+        mock_conn.close.side_effect = Exception("Connection close failed")
+
+    driver = DatabricksDriver(lambda: mock_conn, DBMS_TYPE.DATABRICKS_DB)
+    rows = driver.udtf_class_builder()().process("SELECT ID FROM test")
+
+    if ending == "all_rows_read":
+        assert list(rows) == [(1,), (2,)]
+    elif ending == "stopped_early":
+        assert next(rows) == (1,)
+        rows.close()
+    else:
+        with pytest.raises(Exception, match="Read failed"):
+            list(rows)
+    mock_conn.close.assert_called_once_with()
 
 
 @pytest.mark.parametrize(

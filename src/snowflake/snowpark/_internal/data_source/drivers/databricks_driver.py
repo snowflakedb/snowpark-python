@@ -97,6 +97,16 @@ class DatabricksDriver(BaseDriver):
                     if connection_parameters
                     else create_connection()
                 )
+                try:
+                    yield from self._read(conn, query)
+                finally:
+                    # An open connection can deadlock in its __del__ when the garbage collector frees it
+                    try:
+                        conn.close()
+                    except Exception as exc:
+                        logger.debug(f"Failed to close connection: {exc!r}")
+
+            def _read(self, conn, query: str):
                 cursor = conn.cursor()
                 if session_init_statement is not None:
                     for statement in session_init_statement:
