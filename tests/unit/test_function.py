@@ -605,65 +605,39 @@ def test_sketch_functions_expression(func, args, expected_name, expected_childre
 
 
 @pytest.mark.parametrize(
-    "func, args, kwargs, expected_kinds, expected_ints",
+    "func, args, expected_ints",
     [
-        (approx_top_k, ("a",), {}, ["string_val"], []),
-        (
-            approx_top_k,
-            ("a",),
-            {"counters": 100, "k": 3},
-            ["string_val", "int64_val", "int64_val"],
-            [3, 100],
-        ),
-        (
-            approx_top_k_accumulate,
-            ("a",),
-            {"counters": 100},
-            ["string_val", "int64_val"],
-            [100],
-        ),
-        (
-            approx_top_k_combine,
-            ("a",),
-            {"counters": 50},
-            ["string_val", "int64_val"],
-            [50],
-        ),
-        (approx_top_k_estimate, ("a",), {"k": 3}, ["string_val", "int64_val"], [3]),
-        (datasketches_hll, ("a",), {}, ["string_val"], []),
-        (
-            datasketches_hll,
-            ("a",),
-            {"max_log_k": 10},
-            ["string_val", "int64_val"],
-            [10],
-        ),
-        (
-            datasketches_hll_accumulate,
-            ("a",),
-            {"max_log_k": 10},
-            ["string_val", "int64_val"],
-            [10],
-        ),
-        (
-            datasketches_hll_combine,
-            ("a",),
-            {"max_log_k": 10},
-            ["string_val", "int64_val"],
-            [10],
-        ),
-        (minhash, (5, "a", "b"), {}, ["int64_val", "string_val", "string_val"], [5]),
+        (approx_top_k, {}, []),
+        (approx_top_k, {"counters": 100, "k": 3}, [3, 100]),
+        (approx_top_k_accumulate, {"counters": 100}, [100]),
+        (approx_top_k_combine, {"counters": 50}, [50]),
+        (approx_top_k_estimate, {"k": 3}, [3]),
+        (datasketches_hll, {}, []),
+        (datasketches_hll, {"max_log_k": 10}, [10]),
+        (datasketches_hll_accumulate, {"max_log_k": 10}, [10]),
+        (datasketches_hll_combine, {"max_log_k": 10}, [10]),
     ],
 )
-def test_sketch_functions_ast(func, args, kwargs, expected_kinds, expected_ints):
+def test_sketch_functions_ast(func, args, expected_ints):
     """The integer arguments are recorded as passed, not as literal columns."""
-    # CI unit-test runs disable AST globally; force emission for this test.
-    column = func(*args, **kwargs, _emit_ast=True)
+    # Other tests disable AST globally; force emission, also for the column argument.
+    column = func(col("a", _emit_ast=True), **args, _emit_ast=True)
     pos, named = _ast_pos_and_named(column)
-    assert pos == expected_kinds
+    assert pos == ["apply_expr"] + ["int64_val"] * len(expected_ints)
     assert named == []
-    pos_args = column._ast.apply_expr.pos_args
-    assert [a.int64_val.v for a in pos_args if a.HasField("int64_val")] == expected_ints
+    int_args = column._ast.apply_expr.pos_args[1:]
+    assert [a.int64_val.v for a in int_args] == expected_ints
+
+
+def test_minhash_ast():
+    # Other tests disable AST globally; force emission, also for the column arguments.
+    column = minhash(
+        5, col("a", _emit_ast=True), col("b", _emit_ast=True), _emit_ast=True
+    )
+    pos, named = _ast_pos_and_named(column)
+    assert pos == ["int64_val", "apply_expr", "apply_expr"]
+    assert named == []
+    assert column._ast.apply_expr.pos_args[0].int64_val.v == 5
 
 
 def test_sketch_functions_negative():
