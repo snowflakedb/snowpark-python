@@ -315,10 +315,12 @@ Functions
     is_decimal
     is_double
     is_granted_to_invoker_role
+    is_instance_role_in_session
     is_integer
     is_null
     is_null_value
     is_object
+    is_organization_user_group_in_session
     is_real
     is_role_in_session
     is_time
@@ -547,6 +549,7 @@ Functions
     substring
     sum
     sum_distinct
+    sys_context
     sysdate
     systimestamp
     system_reference

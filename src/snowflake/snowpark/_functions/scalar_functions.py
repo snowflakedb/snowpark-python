@@ -495,6 +495,95 @@ def is_role_in_session(role: ColumnOrName, _emit_ast: bool = True) -> Column:
 
 
 @publicapi
+def is_instance_role_in_session(
+    instance_name: Union[str, Column],
+    instance_role_name: Union[str, Column],
+    _emit_ast: bool = True,
+) -> Column:
+    """
+    Returns True if the active primary or secondary roles of the session inherit the specified instance role,
+    otherwise False. It is an error, not False, if the instance does not exist, the roles have no privilege on
+    it, or its class does not define the instance role.
+
+    The arguments must be constants: Python strings (sent as string literals) or expressions such as
+    ``lit("user")``.
+
+    Args:
+        instance_name: The (qualified) name of the instance of a class.
+        instance_role_name: The name of an instance role that the class defines, for example ``user`` for
+            ``SNOWFLAKE.ML.ANOMALY_DETECTION``.
+
+    Example::
+
+        >>> df = session.create_dataframe([1])
+        >>> result = df.select(is_instance_role_in_session("my_db.my_schema.my_anomaly_detector", "user")).collect()  # doctest: +SKIP
+    """
+    return builtin("is_instance_role_in_session", _emit_ast=_emit_ast)(
+        instance_name, instance_role_name
+    )
+
+
+@publicapi
+def is_organization_user_group_in_session(
+    role: Union[str, Column], _emit_ast: bool = True
+) -> Column:
+    """
+    Returns True if the active primary or secondary roles of the session inherit the specified role and the
+    role is linked to an organization user group, otherwise False. The result is NULL in a shared object, such
+    as a secure view, in a data sharing consumer account.
+
+    Args:
+        role: The role name, in the case in which Snowflake stores it. It must be a constant: a Python string
+            (sent as a string literal) or an expression such as ``lit("ANALYST")``.
+
+    Example::
+
+        >>> df = session.create_dataframe([1])
+        >>> df.select(is_organization_user_group_in_session("PUBLIC").alias("r")).collect()
+        [Row(R=False)]
+    """
+    return builtin("is_organization_user_group_in_session", _emit_ast=_emit_ast)(role)
+
+
+@publicapi
+def sys_context(
+    namespace: Optional[Union[str, Column]],
+    property_or_function: Union[str, Column],
+    *args: Union[str, Column],
+    _emit_ast: bool = True,
+) -> Column:
+    """
+    Returns the value of a property, or with ``args`` the result of a function, in a ``SNOWFLAKE$...``
+    namespace such as ``SNOWFLAKE$SESSION`` or ``SNOWFLAKE$ENVIRONMENT``. It also reads the session attributes
+    and session variables that ``session.call("set_sys_context", namespace, key, value)`` sets.
+
+    The arguments must be constants: Python strings (sent as string literals) or expressions such as
+    ``lit("ROLE")``. Only some functions accept a column in ``args``, for example ``IS_ROLE_ACTIVATED`` of
+    ``SNOWFLAKE$CURRENT`` with a single role.
+
+    Most results are VARCHAR. Some, such as ``IS_ROLE_ACTIVATED`` and ``ID`` of ``SNOWFLAKE$SESSION``, are
+    BOOLEAN or NUMBER in accounts with the 2026_06 behavior change bundle. A cast such as ``.cast("boolean")``
+    works for both, but a NULL that already has that type can fail with "NULL result in a non-nullable column".
+
+    Args:
+        namespace: The namespace, or ``None`` to read a session variable that has no namespace prefix.
+        property_or_function: The name of the property, function, session attribute or session variable.
+        args: The arguments of the function.
+
+    Example::
+
+        >>> df = session.create_dataframe([1])
+        >>> df.select(sys_context("SNOWFLAKE$SESSION", "IS_ROLE_ACTIVATED", "PUBLIC").cast("boolean").alias("r")).collect()
+        [Row(R=True)]
+        >>> result = df.select(sys_context("SNOWFLAKE$ENVIRONMENT", "REGION")).collect()
+        >>> assert result[0][0] is not None
+    """
+    return builtin("sys_context", _emit_ast=_emit_ast)(
+        namespace, property_or_function, *args
+    )
+
+
+@publicapi
 def getvariable(name: str, _emit_ast: bool = True) -> Column:
     """
     Retrieves the value of a session variable by its name.

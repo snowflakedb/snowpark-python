@@ -3385,6 +3385,118 @@ def test_try_to_file_null_and_invalid(session, file_stage):
         session.range(1).select(to_file(f"@{file_stage}", "missing.pdf")).collect()
 
 
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="context functions are not supported in local testing",
+)
+def test_sys_context_functions(session):
+    from snowflake.snowpark.functions import (
+        getvariable,
+        is_instance_role_in_session,
+        is_organization_user_group_in_session,
+        sys_context,
+    )
+
+    df = session.create_dataframe([1])
+    # property, function with argument and cast
+    res = df.select(
+        sys_context("SNOWFLAKE$ENVIRONMENT", "REGION").alias("region"),
+        sys_context("SNOWFLAKE$SESSION", "IS_ROLE_ACTIVATED", "PUBLIC")
+        .cast("boolean")
+        .alias("public"),
+        sys_context("SNOWFLAKE$SESSION", "IS_ROLE_ACTIVATED", lit("NO_SUCH_ROLE_X"))
+        .cast("boolean")
+        .alias("missing"),
+    ).collect()
+    assert res[0]["REGION"]
+    assert res[0]["PUBLIC"] is True
+    assert res[0]["MISSING"] is False
+
+    # without a cast, the value and its type are exactly what Snowflake returns. The type is
+    # VARCHAR or BOOLEAN/NUMBER depending on the account's behavior change bundles
+    uncast = df.select(
+        sys_context("SNOWFLAKE$SESSION", "IS_ROLE_ACTIVATED", "PUBLIC"),
+        sys_context(lit("SNOWFLAKE$SESSION"), lit("ID")),
+    ).collect()[0]
+    expected = session.sql(
+        "select sys_context('SNOWFLAKE$SESSION', 'IS_ROLE_ACTIVATED', 'PUBLIC'),"
+        " sys_context('SNOWFLAKE$SESSION', 'ID')"
+    ).collect()[0]
+    assert [(type(v), v) for v in uncast] == [(type(v), v) for v in expected]
+    assert str(uncast[0]).upper() == "TRUE"
+
+    # a single role in SNOWFLAKE$CURRENT can be a column
+    roles = session.create_dataframe([["PUBLIC"], ["NO_SUCH_ROLE_X"]], schema=["r"])
+    activated = sys_context("SNOWFLAKE$CURRENT", "IS_ROLE_ACTIVATED", col("r")).cast(
+        "boolean"
+    )
+    Utils.check_answer(
+        roles.select("r", activated),
+        [Row("PUBLIC", True), Row("NO_SUCH_ROLE_X", False)],
+    )
+    Utils.check_answer(roles.filter(activated), [Row("PUBLIC")])
+
+    # session variables set by the SET_SYS_CONTEXT procedure
+    namespace = f"snowpark_ns_{Utils.random_alphanumeric_str(6)}"
+    assert df.select(sys_context(namespace, "k")).collect()[0][0] is None
+    session.call("set_sys_context", namespace, "k", "v1")
+    assert df.select(sys_context(namespace, "k")).collect()[0][0] == "v1"
+    assert df.select(getvariable(f"{namespace}.k")).collect()[0][0] == "v1"
+    assert df.select(sys_context(namespace, "K")).collect()[0][0] is None
+
+    # without a namespace, the key is the whole name of the session variable
+    variable = f"snowpark_var_{Utils.random_alphanumeric_str(6)}"
+    assert df.select(sys_context(None, variable)).collect()[0][0] is None
+    session.call("set_sys_context", None, variable, "v1")
+    assert df.select(sys_context(None, variable)).collect()[0][0] == "v1"
+
+    # session attributes
+    attributes = "SNOWFLAKE$SESSION_ATTRIBUTES"
+    attr = f"a_{Utils.random_alphanumeric_str(6)}"
+    session.call("set_sys_context", attributes, attr, "x")
+    assert df.select(sys_context(attributes, attr)).collect()[0][0] == "x"
+
+    for role in ("PUBLIC", lit("PUBLIC")):
+        group = df.select(is_organization_user_group_in_session(role)).collect()
+        assert group[0][0] is False
+
+    # strings are literals, not column names, and are escaped. An instance that does not
+    # exist is an error, which shows the call is generated correctly
+    for instance in ("no_db.no_schema.inst", lit("no_db.no_schema.inst")):
+        with pytest.raises(SnowparkSQLException, match="does not exist"):
+            df.select(is_instance_role_in_session(instance, "user")).collect()
+    query = df.select(is_instance_role_in_session("a'b", "user")).queries["queries"][-1]
+    assert "is_instance_role_in_session('a''b', 'user')" in query
+
+
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="context functions are not supported in local testing",
+)
+def test_is_instance_role_in_session_with_instance(session):
+    from snowflake.snowpark.functions import is_instance_role_in_session
+
+    df = session.create_dataframe([1])
+    class_name = "SNOWFLAKE.ML.TOP_INSIGHTS"
+    instance = (
+        f"{session.get_fully_qualified_current_schema()}"
+        f".SNOWPARK_INSTANCE_{Utils.random_alphanumeric_str(10).upper()}"
+    )
+    try:
+        session.sql(f"CREATE {class_name} {instance}()").collect()
+    except SnowparkSQLException as e:
+        pytest.skip(f"cannot create an instance of {class_name}: {e.message}")
+    try:
+        # the role that creates the instance inherits its instance roles
+        for args in ((instance, "mlconsumer"), (lit(instance), lit("MLCONSUMER"))):
+            assert df.select(is_instance_role_in_session(*args)).collect()[0][0] is True
+        # an instance role that the class does not define is an error, not False
+        with pytest.raises(SnowparkSQLException, match="does not have role"):
+            df.select(is_instance_role_in_session(instance, "no_such_role")).collect()
+    finally:
+        session.sql(f"DROP {class_name} {instance}").collect()
+
+
 @_NO_LOCAL_TESTING_FILE
 @pytest.mark.parametrize(
     "pages, expected",
