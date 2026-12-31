@@ -555,7 +555,7 @@ def sys_context(
     """
     Returns the value of a property, or with ``args`` the result of a function, in a ``SNOWFLAKE$...``
     namespace such as ``SNOWFLAKE$SESSION`` or ``SNOWFLAKE$ENVIRONMENT``. It also reads the session attributes
-    and session variables that :func:`set_sys_context` sets.
+    and session variables that ``session.call("set_sys_context", namespace, key, value)`` sets.
 
     The arguments must be constants: Python strings (sent as string literals) or expressions such as
     ``lit("ROLE")``. Only some functions accept a column in ``args``, for example ``IS_ROLE_ACTIVATED`` of
@@ -581,52 +581,6 @@ def sys_context(
     return builtin("sys_context", _emit_ast=_emit_ast)(
         namespace, property_or_function, *args
     )
-
-
-@publicapi
-def set_sys_context(
-    namespace: Optional[Union[str, Column]],
-    key: Union[str, Column],
-    value: Optional[Union[str, Column]],
-    _emit_ast: bool = True,
-) -> Column:
-    """
-    Sets a session attribute or a session variable, which :func:`sys_context` can read:
-
-    - In the ``SNOWFLAKE$SESSION_ATTRIBUTES`` namespace, it sets a session attribute and returns NULL. Setting
-      an existing attribute again is an error.
-    - In any other namespace, it sets the session variable ``<namespace>.<key>`` and returns the previous value
-      or NULL. Other namespaces that start with ``SNOWFLAKE$`` are reserved.
-
-    The arguments must be constant strings: Python strings (sent as string literals) or expressions such as
-    ``lit("v1")``. Columns, numbers and casts such as ``lit("v1").cast("string")`` are errors.
-
-    Args:
-        namespace: The namespace, or ``None`` for a session variable without a prefix. The prefix of a session
-            variable is case-sensitive.
-        key: The case-sensitive name of the attribute or variable.
-        value: The value, or ``None`` to set it to NULL.
-
-    Note:
-        This function has a side effect. Run it in its own query, for example
-        ``session.create_dataframe([1]).select(set_sys_context(...)).collect()``, and do not build further on
-        that DataFrame:
-
-        - If a later ``select`` drops the column, the call can be removed from the SQL and nothing is set.
-        - Snowflake sets the value when it compiles the query, even if no row evaluates it or only the schema is
-          read. Operations that read the schema first, such as
-          :meth:`~snowflake.snowpark.DataFrame.cache_result`, therefore fail for a session attribute, and can
-          return the new value as the previous one for a session variable.
-
-    Example::
-
-        >>> df = session.create_dataframe([1])
-        >>> df.select(set_sys_context("snowpark_doctest", "k", "v1")).collect()  # doctest: +SKIP
-        [Row(SET_SYS_CONTEXT('SNOWPARK_DOCTEST', 'K', 'V1')=None)]
-        >>> df.select(sys_context("snowpark_doctest", "k").alias("r")).collect()  # doctest: +SKIP
-        [Row(R='v1')]
-    """
-    return builtin("set_sys_context", _emit_ast=_emit_ast)(namespace, key, value)
 
 
 @publicapi

@@ -17,7 +17,6 @@
   - `strtok_split_to_table`
   - `ai_summarize`
   - `sys_context`
-  - `set_sys_context`
   - `is_instance_role_in_session`
   - `is_organization_user_group_in_session`
 - `to_file` now accepts an optional second argument `relative_path` for the `(stage_name, relative_path)` form, and a `dict` literal for the metadata-object form.

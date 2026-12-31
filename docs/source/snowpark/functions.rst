@@ -446,7 +446,6 @@ Functions
     seq8
     sequence
     service
-    set_sys_context
     sha1
     sha1_binary
     sha2

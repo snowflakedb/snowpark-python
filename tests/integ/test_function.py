@@ -3388,7 +3388,6 @@ def test_sys_context_functions(session):
         getvariable,
         is_instance_role_in_session,
         is_organization_user_group_in_session,
-        set_sys_context,
         sys_context,
     )
 
@@ -3431,43 +3430,25 @@ def test_sys_context_functions(session):
     )
     Utils.check_answer(roles.filter(activated), [Row("PUBLIC")])
 
-    # session variables return the previous value
+    # session variables set by the SET_SYS_CONTEXT procedure
     namespace = f"snowpark_ns_{Utils.random_alphanumeric_str(6)}"
-    first = df.select(set_sys_context(namespace, "k", "v1")).collect()
-    assert first[0][0] is None
-    second = df.select(set_sys_context(namespace, "k", lit("v2"))).collect()
-    assert second[0][0] == "v1"
-    assert df.select(sys_context(namespace, "k")).collect()[0][0] == "v2"
-    assert df.select(getvariable(f"{namespace}.k")).collect()[0][0] == "v2"
-    assert df.select(sys_context(namespace, "K")).collect()[0][0] is None
-    third = df.select(set_sys_context(namespace, "k", None)).collect()
-    assert third[0][0] == "v2"
     assert df.select(sys_context(namespace, "k")).collect()[0][0] is None
-    with pytest.raises(SnowparkSQLException, match="reserved"):
-        df.select(set_sys_context("SNOWFLAKE$NO_SUCH_NS", "k", "v")).collect()
+    session.call("set_sys_context", namespace, "k", "v1")
+    assert df.select(sys_context(namespace, "k")).collect()[0][0] == "v1"
+    assert df.select(getvariable(f"{namespace}.k")).collect()[0][0] == "v1"
+    assert df.select(sys_context(namespace, "K")).collect()[0][0] is None
 
     # without a namespace, the key is the whole name of the session variable
     variable = f"snowpark_var_{Utils.random_alphanumeric_str(6)}"
     assert df.select(sys_context(None, variable)).collect()[0][0] is None
-    first = df.select(set_sys_context(None, lit(variable), "v1")).collect()
-    assert first[0][0] is None
+    session.call("set_sys_context", None, variable, "v1")
     assert df.select(sys_context(None, variable)).collect()[0][0] == "v1"
-    assert df.select(getvariable(variable)).collect()[0][0] == "v1"
 
-    # immutable session attributes
+    # session attributes
+    attributes = "SNOWFLAKE$SESSION_ATTRIBUTES"
     attr = f"a_{Utils.random_alphanumeric_str(6)}"
-    assert (
-        df.select(set_sys_context("SNOWFLAKE$SESSION_ATTRIBUTES", attr, "x")).collect()[
-            0
-        ][0]
-        is None
-    )
-    assert (
-        df.select(sys_context("SNOWFLAKE$SESSION_ATTRIBUTES", attr)).collect()[0][0]
-        == "x"
-    )
-    with pytest.raises(SnowparkSQLException):
-        df.select(set_sys_context("SNOWFLAKE$SESSION_ATTRIBUTES", attr, "y")).collect()
+    session.call("set_sys_context", attributes, attr, "x")
+    assert df.select(sys_context(attributes, attr)).collect()[0][0] == "x"
 
     for role in ("PUBLIC", lit("PUBLIC")):
         group = df.select(is_organization_user_group_in_session(role)).collect()
@@ -3508,41 +3489,6 @@ def test_is_instance_role_in_session_with_instance(session):
             df.select(is_instance_role_in_session(instance, "no_such_role")).collect()
     finally:
         session.sql(f"DROP {class_name} {instance}").collect()
-
-
-@pytest.mark.skipif(
-    "config.getoption('local_testing_mode', default=False)",
-    reason="context functions are not supported in local testing",
-)
-def test_set_sys_context_pruning(session):
-    from snowflake.snowpark.functions import set_sys_context, sys_context
-
-    attributes = "SNOWFLAKE$SESSION_ATTRIBUTES"
-    prefix = f"a_{Utils.random_alphanumeric_str(6)}"
-    df = session.create_dataframe([[1], [2]], schema=["a"])
-
-    def set_call(key):
-        return set_sys_context(attributes, f"{prefix}_{key}", "v").alias("x")
-
-    def value_of(key):
-        return df.select(sys_context(attributes, f"{prefix}_{key}")).collect()[0][0]
-
-    # the SQL simplifier removes an unused column, and the call with it
-    assert df.select(set_call("unused"), "a").select("a").collect() == [Row(1), Row(2)]
-    assert value_of("unused") == (None if session.sql_simplifier_enabled else "v")
-
-    # Snowflake keeps the call if it is in the SQL, even if its result is not used
-    assert df.select(set_call("count")).count() == 2
-    assert value_of("count") == "v"
-    assert df.select(set_call("limit")).limit(0).collect() == []
-    assert value_of("limit") == "v"
-
-    # describing the query already sets the value, so running it afterwards fails
-    described = df.select(set_call("schema"))
-    assert described.schema.names == ["X"]
-    assert value_of("schema") == "v"
-    with pytest.raises(SnowparkSQLException, match="Cannot overwrite"):
-        described.collect()
 
 
 @_NO_LOCAL_TESTING_FILE
