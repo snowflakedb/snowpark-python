@@ -203,6 +203,23 @@ from snowflake.snowpark.functions import (
     vector_sum,
     vector_truncate,
     year,
+    approx_top_k,
+    approx_top_k_accumulate,
+    approx_top_k_combine,
+    approx_top_k_estimate,
+    approximate_jaccard_index,
+    approximate_similarity,
+    datasketches_hll,
+    datasketches_hll_accumulate,
+    datasketches_hll_combine,
+    datasketches_hll_estimate,
+    hll_accumulate,
+    hll_combine,
+    hll_estimate,
+    hll_export,
+    hll_import,
+    minhash,
+    minhash_combine,
 )
 import functools
 from snowflake.snowpark.functions import udf, vectorized
@@ -3251,6 +3268,168 @@ def test_try_to_decimal(session, local_testing_mode):
             df.select(try_to_decimal("a", 10, 2, fmt="99.99")).collect()
         with pytest.raises(NotImplementedError):
             df.select(try_to_decimal("a", 10, 2, fmt=col("f"))).collect()
+
+
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="sketch functions are not supported in local testing",
+)
+def test_approx_top_k_family(session):
+    df = session.create_dataframe([1, 1, 1, 2, 2, 3], schema=["a"])
+
+    def parse(c):
+        return json.loads(c) if isinstance(c, str) else c
+
+    assert parse(df.select(approx_top_k("a")).collect()[0][0]) == [[1, 3]]
+    assert parse(df.select(approx_top_k("a", 2)).collect()[0][0]) == [[1, 3], [2, 2]]
+    assert parse(df.select(approx_top_k("a", 2, 10)).collect()[0][0]) == [
+        [1, 3],
+        [2, 2],
+    ]
+    # two counters can track only two of the three distinct values
+    assert len(parse(df.select(approx_top_k("a", 3)).collect()[0][0])) == 3
+    assert len(parse(df.select(approx_top_k("a", 3, 2)).collect()[0][0])) == 2
+
+    # accumulate -> estimate equals approx_top_k
+    states = df.select(approx_top_k_accumulate("a", 10).as_("s"))
+    assert parse(states.select(approx_top_k_estimate("s", 2)).collect()[0][0]) == [
+        [1, 3],
+        [2, 2],
+    ]
+    states = df.select(approx_top_k_accumulate("a", 2).as_("s"))
+    assert len(parse(states.select(approx_top_k_estimate("s", 3)).collect()[0][0])) == 2
+
+    # accumulate over two halves -> combine -> estimate
+    df2 = session.create_dataframe([2, 2, 4], schema=["a"])
+    states = df.select(approx_top_k_accumulate("a", 10).as_("s")).union_all(
+        df2.select(approx_top_k_accumulate("a", 10).as_("s"))
+    )
+    combined = states.select(approx_top_k_combine("s").as_("s"))
+    assert parse(combined.select(approx_top_k_estimate("s", 2)).collect()[0][0]) == [
+        [2, 4],
+        [1, 3],
+    ]
+    # k defaults to 1
+    assert parse(combined.select(approx_top_k_estimate("s")).collect()[0][0]) == [
+        [2, 4]
+    ]
+    # the combined state tracks all four distinct values, or as many as `counters` allows
+    assert (
+        len(parse(combined.select(approx_top_k_estimate("s", 4)).collect()[0][0])) == 4
+    )
+    combined = states.select(approx_top_k_combine("s", 2).as_("s"))
+    assert (
+        len(parse(combined.select(approx_top_k_estimate("s", 4)).collect()[0][0])) == 2
+    )
+
+
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="sketch functions are not supported in local testing",
+)
+def test_hll_family(session):
+    df1 = session.create_dataframe([1, 1, 2, 3], schema=["a"])
+    df2 = session.create_dataframe([3, 4, 5], schema=["a"])
+
+    assert df1.select(hll_estimate(hll_accumulate("a"))).collect()[0][0] == 3
+
+    states = df1.select(hll_accumulate("a").as_("s")).union_all(
+        df2.select(hll_accumulate("a").as_("s"))
+    )
+    assert states.select(hll_estimate(hll_combine("s"))).collect()[0][0] == 5
+
+    # export / import round trip
+    one = df1.select(hll_accumulate("a").as_("s"))
+    assert one.select(hll_estimate(hll_import(hll_export("s")))).collect()[0][0] == 3
+
+    # multiple columns
+    df3 = session.create_dataframe([[1, 1], [1, 2], [1, 2]], schema=["a", "b"])
+    assert df3.select(hll_estimate(hll_accumulate("a", "b"))).collect()[0][0] == 2
+
+
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="sketch functions are not supported in local testing",
+)
+def test_datasketches_hll_family(session):
+    df1 = session.create_dataframe([1, 1, 2, 3], schema=["a"])
+    df2 = session.create_dataframe([3, 4, 5], schema=["a"])
+
+    assert df1.select(datasketches_hll("a")).collect()[0][0] == pytest.approx(
+        3, abs=0.01
+    )
+    assert df1.select(datasketches_hll("a", max_log_k=10)).collect()[0][
+        0
+    ] == pytest.approx(3, abs=0.01)
+
+    one = df1.select(datasketches_hll_accumulate("a", 10).as_("s"))
+    assert one.select(datasketches_hll_estimate("s")).collect()[0][0] == pytest.approx(
+        3, abs=0.01
+    )
+
+    for max_log_k in (None, 14):
+        states = df1.select(
+            datasketches_hll_accumulate("a", max_log_k).as_("s")
+        ).union_all(df2.select(datasketches_hll_accumulate("a", max_log_k).as_("s")))
+        combined = states.select(
+            datasketches_hll_combine("s", max_log_k=max_log_k).as_("s")
+        )
+        res = combined.select(datasketches_hll_estimate("s"))
+        assert res.collect()[0][0] == pytest.approx(5, abs=0.01)
+
+    # max_log_k must be between 4 and 21, so 22 fails only if it reaches the server
+    for invalid in (
+        df1.select(datasketches_hll("a", 22)),
+        df1.select(datasketches_hll_accumulate("a", 22)),
+        one.select(datasketches_hll_combine("s", 22)),
+    ):
+        with pytest.raises(SnowparkSQLException):
+            invalid.collect()
+
+
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="sketch functions are not supported in local testing",
+)
+def test_minhash_family(session):
+    def parse(c):
+        return json.loads(c) if isinstance(c, str) else c
+
+    df1 = session.create_dataframe([1, 2, 3, 4], schema=["a"])
+    df2 = session.create_dataframe([1, 2, 3, 4], schema=["a"])
+    df3 = session.create_dataframe([100, 200, 300, 400], schema=["a"])
+
+    same = df1.select(minhash(64, "a").as_("s")).union_all(
+        df2.select(minhash(64, "a").as_("s"))
+    )
+    assert same.select(approximate_similarity("s")).collect()[0][0] == 1.0
+    assert same.select(approximate_jaccard_index("s")).collect()[0][0] == 1.0
+
+    different = df1.select(minhash(64, "a").as_("s")).union_all(
+        df3.select(minhash(64, "a").as_("s"))
+    )
+    assert different.select(approximate_similarity("s")).collect()[0][0] < 0.5
+
+    # combining the states of two different sets gives the state of their union
+    combined = parse(different.select(minhash_combine("s")).collect()[0][0])
+    union = parse(df1.union_all(df3).select(minhash(64, "a")).collect()[0][0])
+    assert combined == union
+    for state in different.collect():
+        assert parse(state[0]) != union
+
+    # multiple columns
+    df4 = session.create_dataframe([[1, 2], [3, 4]], schema=["a", "b"])
+    one_column, two_columns = (
+        parse(c) for c in df4.select(minhash(8, "a"), minhash(8, "a", "b")).collect()[0]
+    )
+    assert two_columns != one_column
+
+    # states can only be compared if they were created with the same k
+    different_k = df1.select(minhash(64, "a").as_("s")).union_all(
+        df1.select(minhash(32, "a").as_("s"))
+    )
+    with pytest.raises(SnowparkSQLException):
+        different_k.select(approximate_similarity("s")).collect()
 
 
 def test_try_to_double_decfloat(session, local_testing_mode):

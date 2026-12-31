@@ -20,6 +20,23 @@
   - `get_stage_location`
   - `search`
   - `strtok_split_to_table`
+  - `approx_top_k`
+  - `approx_top_k_accumulate`
+  - `approx_top_k_combine`
+  - `approx_top_k_estimate`
+  - `approximate_jaccard_index`
+  - `approximate_similarity`
+  - `datasketches_hll`
+  - `datasketches_hll_accumulate`
+  - `datasketches_hll_combine`
+  - `datasketches_hll_estimate`
+  - `hll_accumulate`
+  - `hll_combine`
+  - `hll_estimate`
+  - `hll_export`
+  - `hll_import`
+  - `minhash`
+  - `minhash_combine`
   - `ai_summarize`
   - `sys_context`
   - `is_instance_role_in_session`

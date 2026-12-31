@@ -8,10 +8,13 @@ from typing import Union
 import pytest
 
 from snowflake.snowpark import Column
-from snowflake.snowpark._internal.analyzer.expression import Star
+from snowflake.snowpark._internal.analyzer.expression import Literal, Star
 from snowflake.snowpark._internal.analyzer.table_function import (
     NamedArgumentsTableFunction,
     PosArgumentsTableFunction,
+)
+from snowflake.snowpark._internal.select_projection_complexity_utils import (
+    has_invalid_projection_merge_functions,
 )
 from snowflake.snowpark.functions import (
     approx_percentile,
@@ -39,6 +42,23 @@ from snowflake.snowpark.functions import (
     vector_normalize,
     vector_sum,
     vector_truncate,
+    approx_top_k,
+    approx_top_k_accumulate,
+    approx_top_k_combine,
+    approx_top_k_estimate,
+    approximate_jaccard_index,
+    approximate_similarity,
+    datasketches_hll,
+    datasketches_hll_accumulate,
+    datasketches_hll_combine,
+    datasketches_hll_estimate,
+    hll_accumulate,
+    hll_combine,
+    hll_estimate,
+    hll_export,
+    hll_import,
+    minhash,
+    minhash_combine,
 )
 from snowflake.snowpark.table_function import _create_table_function_expression
 from snowflake.snowpark.functions import (
@@ -182,6 +202,11 @@ def _ast_pos_and_named(col):
     pos = [a.WhichOneof("variant") for a in ae.pos_args]
     named = [e._1 for e in ae.named_args]
     return pos, named
+
+
+def _ast_function_name(col):
+    """Return the name of the built-in function in a Column's ApplyExpr AST."""
+    return col._ast.apply_expr.fn.builtin_fn.name.name.name_flat.name
 
 
 def test_ai_functions_ast_optional_args_use_named_args():
@@ -544,6 +569,127 @@ def test_to_file_try_to_file_fl_filter_pages_sql_generation():
         fl_filter_pages(1, "p")
     with pytest.raises(TypeError):
         fl_filter_pages("f", 1)
+
+
+@pytest.mark.parametrize(
+    "func, args, expected_name, expected_children",
+    [
+        (approx_top_k, ("a",), "approx_top_k", ['"A"']),
+        (approx_top_k, ("a", 3), "approx_top_k", ['"A"', 3]),
+        (approx_top_k, ("a", 3, 100), "approx_top_k", ['"A"', 3, 100]),
+        # 0 is passed on for the server to reject, not treated as omitted
+        (approx_top_k, ("a", 0), "approx_top_k", ['"A"', 0]),
+        (approx_top_k, ("a", 0, 0), "approx_top_k", ['"A"', 0, 0]),
+        (approx_top_k_accumulate, ("a", 100), "approx_top_k_accumulate", ['"A"', 100]),
+        (approx_top_k_combine, ("a",), "approx_top_k_combine", ['"A"']),
+        (approx_top_k_combine, ("a", 50), "approx_top_k_combine", ['"A"', 50]),
+        (approx_top_k_combine, ("a", 0), "approx_top_k_combine", ['"A"', 0]),
+        (approx_top_k_estimate, ("a",), "approx_top_k_estimate", ['"A"']),
+        (approx_top_k_estimate, ("a", 3), "approx_top_k_estimate", ['"A"', 3]),
+        (approx_top_k_estimate, ("a", 0), "approx_top_k_estimate", ['"A"', 0]),
+        (hll_accumulate, ("a",), "hll_accumulate", ['"A"']),
+        (hll_accumulate, ("a", "b"), "hll_accumulate", ['"A"', '"B"']),
+        (hll_combine, ("a",), "hll_combine", ['"A"']),
+        (hll_estimate, ("a",), "hll_estimate", ['"A"']),
+        (hll_export, ("a",), "hll_export", ['"A"']),
+        (hll_import, ("a",), "hll_import", ['"A"']),
+        (datasketches_hll, ("a",), "datasketches_hll", ['"A"']),
+        (datasketches_hll, ("a", 10), "datasketches_hll", ['"A"', 10]),
+        (datasketches_hll, ("a", 0), "datasketches_hll", ['"A"', 0]),
+        (
+            datasketches_hll_accumulate,
+            ("a", 10),
+            "datasketches_hll_accumulate",
+            ['"A"', 10],
+        ),
+        (datasketches_hll_combine, ("a",), "datasketches_hll_combine", ['"A"']),
+        (datasketches_hll_combine, ("a", 10), "datasketches_hll_combine", ['"A"', 10]),
+        (datasketches_hll_estimate, ("a",), "datasketches_hll_estimate", ['"A"']),
+        (minhash, (5, "a", "b"), "minhash", [5, '"A"', '"B"']),
+        (minhash_combine, ("a",), "minhash_combine", ['"A"']),
+        (approximate_similarity, ("a",), "approximate_similarity", ['"A"']),
+        (approximate_jaccard_index, ("a",), "approximate_similarity", ['"A"']),
+    ],
+)
+def test_sketch_functions_expression(func, args, expected_name, expected_children):
+    expr = func(*args)._expression
+    assert expr.name == expected_name
+    children = [c.value if isinstance(c, Literal) else c.name for c in expr.children]
+    assert children == expected_children
+
+
+@pytest.mark.parametrize(
+    "func, args, expected_ints",
+    [
+        (approx_top_k, {}, []),
+        (approx_top_k, {"counters": 100, "k": 3}, [3, 100]),
+        (approx_top_k_accumulate, {"counters": 100}, [100]),
+        (approx_top_k_combine, {"counters": 50}, [50]),
+        (approx_top_k_estimate, {"k": 3}, [3]),
+        (datasketches_hll, {}, []),
+        (datasketches_hll, {"max_log_k": 10}, [10]),
+        (datasketches_hll_accumulate, {"max_log_k": 10}, [10]),
+        (datasketches_hll_combine, {"max_log_k": 10}, [10]),
+    ],
+)
+def test_sketch_functions_ast(func, args, expected_ints):
+    """The function name is recorded, and the integer arguments are recorded as passed,
+    not as literal columns."""
+    # Other tests disable AST globally; force emission, also for the column argument.
+    column = func(col("a", _emit_ast=True), **args, _emit_ast=True)
+    pos, named = _ast_pos_and_named(column)
+    assert _ast_function_name(column) == func.__name__
+    assert pos == ["apply_expr"] + ["int64_val"] * len(expected_ints)
+    assert named == []
+    int_args = column._ast.apply_expr.pos_args[1:]
+    assert [a.int64_val.v for a in int_args] == expected_ints
+
+
+def test_minhash_ast():
+    # Other tests disable AST globally; force emission, also for the column arguments.
+    column = minhash(
+        5, col("a", _emit_ast=True), col("b", _emit_ast=True), _emit_ast=True
+    )
+    pos, named = _ast_pos_and_named(column)
+    assert _ast_function_name(column) == "minhash"
+    assert pos == ["int64_val", "apply_expr", "apply_expr"]
+    assert named == []
+    assert column._ast.apply_expr.pos_args[0].int64_val.v == 5
+
+
+def test_sketch_functions_projection_merge():
+    # The scalar functions don't block merging nested projections; the aggregates do.
+    for column in (
+        approx_top_k_estimate("a", 3),
+        datasketches_hll_estimate("a"),
+        hll_estimate("a"),
+        hll_export("a"),
+        hll_import("a"),
+    ):
+        assert not has_invalid_projection_merge_functions([column._expression])
+    for column in (
+        approx_top_k("a"),
+        approx_top_k_accumulate("a", 10),
+        approx_top_k_combine("a"),
+        approximate_similarity("a"),
+        datasketches_hll("a"),
+        datasketches_hll_accumulate("a"),
+        datasketches_hll_combine("a"),
+        hll_accumulate("a"),
+        hll_combine("a"),
+        minhash(5, "a"),
+        minhash_combine("a"),
+    ):
+        assert has_invalid_projection_merge_functions([column._expression])
+
+
+def test_sketch_functions_negative():
+    with pytest.raises(ValueError, match="`k` must be specified"):
+        approx_top_k("a", counters=10)
+    with pytest.raises(TypeError, match="'HLL_ESTIMATE' expected Column or str"):
+        hll_estimate(1)
+    with pytest.raises(TypeError, match="'MINHASH' expected Column or str"):
+        minhash(5, 1)
 
 
 @pytest.mark.parametrize("func", [to_uuid, try_to_uuid])
