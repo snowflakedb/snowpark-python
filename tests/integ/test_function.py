@@ -3157,6 +3157,143 @@ def test_try_to_date_time(session, local_testing_mode):
         )
 
 
+_NO_LOCAL_TESTING_IP = pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="IPADDRESS functions are not supported in local testing",
+)
+
+
+@_NO_LOCAL_TESTING_IP
+def test_to_ipaddress_and_try_to_ipaddress(session):
+    import pandas as pd
+
+    from snowflake.snowpark.functions import to_ipaddress, try_to_ipaddress
+
+    df = session.create_dataframe(
+        [["192.0.2.1"], ["2001:0db8:0000:0000:0000:0000:0000:0001"], [None]],
+        schema=["a"],
+    )
+    rows = df.select(to_ipaddress("a"), try_to_ipaddress(col("a"))).collect()
+    assert [tuple(r) for r in rows] == [
+        ("192.0.2.1", "192.0.2.1"),
+        ("2001:db8::1", "2001:db8::1"),
+        (None, None),
+    ]
+
+    bad = session.create_dataframe([["not an ip"], ["1.2.3.456"]], schema=["a"])
+    assert [r[0] for r in bad.select(try_to_ipaddress("a")).collect()] == [None, None]
+    with pytest.raises(SnowparkSQLException):
+        bad.select(to_ipaddress("a")).collect()
+
+    # The connector reports IPADDRESS as text: values are str in collect and to_pandas.
+    result = df.select(to_ipaddress("a").alias("ip"))
+    assert isinstance(result.collect()[0][0], str)
+    pdf = result.to_pandas()
+    ips = list(pdf["IP"])
+    assert ips[:2] == ["192.0.2.1", "2001:db8::1"]
+    assert pd.isna(ips[2])
+
+
+@_NO_LOCAL_TESTING_IP
+def test_ipaddress_trunc(session):
+    from snowflake.snowpark.functions import ipaddress_trunc, to_ipaddress
+
+    df = session.create_dataframe(
+        [["192.168.129.255", 17], ["2001:db8:abcd:1234::1", 49], [None, 8]],
+        schema=["a", "n"],
+    )
+    ip = to_ipaddress("a")
+    rows = df.select(ipaddress_trunc(ip, "n"), ipaddress_trunc(ip, col("n"))).collect()
+    expected = [("192.168.128.0",) * 2, ("2001:db8:abcd::",) * 2, (None, None)]
+    assert [tuple(r) for r in rows] == expected
+    assert [r[0] for r in df.select(ipaddress_trunc(ip, 16)).collect()] == [
+        "192.168.0.0",
+        "2001::",
+        None,
+    ]
+    with pytest.raises(SnowparkSQLException, match="Invalid prefix length"):
+        df.select(ipaddress_trunc(ip, 40)).collect()
+
+
+@_NO_LOCAL_TESTING_IP
+def test_parse_ip(session):
+    from snowflake.snowpark.functions import parse_ip
+
+    df = session.create_dataframe(
+        [["192.168.1.0/24"], ["fe80::20c:29ff:fe2c:429/64"], ["bad"]], schema=["a"]
+    )
+    rows = [json.loads(r[0]) for r in df.select(parse_ip("a", "inet", True)).collect()]
+    assert rows[0]["family"] == 4 and rows[0]["ipv4_range_start"] == 3232235776
+    assert rows[1]["family"] == 6 and rows[1]["hex_ipv6"].startswith("FE80")
+    assert list(rows[2]) == ["error"]
+    cidr = df.limit(1).select(parse_ip("a", "CIDR", 0)).collect()
+    assert json.loads(cidr[0][0])["ip_type"] == "cidr"
+    with pytest.raises(SnowparkSQLException):
+        df.select(parse_ip("a", "inet")).collect()
+
+
+@_NO_LOCAL_TESTING_IP
+def test_search_ip(session):
+    from snowflake.snowpark.functions import search_ip
+
+    df = session.create_dataframe(
+        [["192.0.2.146", "x"], ["198.51.100.7", "y"], ["2001:db8::1", None]],
+        schema=["src", "dst"],
+    )
+    rows = df.select(
+        search_ip("src", "192.0.2.146"),
+        search_ip(["src", "dst"], "198.51.100.0/24"),
+        search_ip((col("src"), "dst"), "2001:db8::1"),
+    ).collect()
+    assert [tuple(r) for r in rows] == [
+        (True, False, False),
+        (False, True, False),
+        (False, None, True),
+    ]
+    with pytest.raises(SnowparkSQLException):
+        df.select(search_ip("src", "1925.0.2.146")).collect()
+
+
+@_NO_LOCAL_TESTING_IP
+def test_search_ip_wildcard_and_empty(session):
+    from snowflake.snowpark.functions import search_ip
+
+    # The numeric column does not qualify for the search and is skipped by the server.
+    df = session.create_dataframe(
+        [["192.0.2.146", "x", 1], ["y", "198.51.100.7", 2], ["z", "w", 3]],
+        schema=["src", "dst", "n"],
+    )
+    for data in ("*", col("*"), ["*"], df["*"], [df["*"]]):
+        rows = df.select(search_ip(data, "198.51.100.0/24")).collect()
+        assert [r[0] for r in rows] == [False, True, False]
+    assert df.filter(search_ip("*", "192.0.2.146")).select("n").collect() == [Row(1)]
+
+    for empty in ([], ()):
+        with pytest.raises(ValueError, match="at least one column"):
+            search_ip(empty, "192.0.2.146")
+
+
+@_NO_LOCAL_TESTING_IP
+def test_search_ip_df_star_after_removing_columns(session):
+    from snowflake.snowpark.functions import search_ip
+
+    # df["*"] searches only the current columns. The removed column "c" has the address in
+    # the row where "a" doesn't, so searching it as well would change both results.
+    table_name = Utils.random_table_name()
+    session.create_dataframe(
+        [["192.0.2.1", "198.51.100.7"], ["198.51.100.7", "x"]], schema=["a", "c"]
+    ).write.save_as_table(table_name, table_type="temporary")
+    table = session.table(table_name)
+    for df in (table.select("a"), table.drop("c")):
+        found = search_ip(df["*"], "198.51.100.7")
+        assert df.filter(found).collect() == [Row("198.51.100.7")]
+        assert df.sort(found.desc()).collect() == [
+            Row("198.51.100.7"),
+            Row("192.0.2.1"),
+        ]
+        assert df.sort(found).collect() == [Row("192.0.2.1"), Row("198.51.100.7")]
+
+
 def test_try_to_timestamp(session, local_testing_mode):
     df = _str_df(session, [["2024-01-15 10:30:45"], ["garbage"], [None]], "a")
     ntz = datetime.datetime(2024, 1, 15, 10, 30, 45)

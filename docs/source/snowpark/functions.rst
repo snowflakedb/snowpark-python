@@ -319,6 +319,7 @@ Functions
     interval_year_month_from_parts
     invoker_role
     invoker_share
+    ipaddress_trunc
     is_application_role_in_session
     is_array
     is_binary
@@ -418,6 +419,7 @@ Functions
     octet_length
     pandas_udf
     pandas_udtf
+    parse_ip
     parse_json
     parse_url
     parse_xml
@@ -461,6 +463,7 @@ Functions
     rtrim
     rtrimmed_length
     search
+    search_ip
     second
     seq1
     seq2
@@ -587,6 +590,7 @@ Functions
     to_file
     to_geography
     to_geometry
+    to_ipaddress
     to_json
     to_object
     to_time
@@ -609,6 +613,7 @@ Functions
     try_to_decimal
     try_to_double
     try_to_file
+    try_to_ipaddress
     try_to_number
     try_to_numeric
     try_to_time

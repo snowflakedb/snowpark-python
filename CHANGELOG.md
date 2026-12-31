@@ -11,6 +11,11 @@
   - `try_to_file`
   - `to_uuid`
   - `try_to_uuid`
+  - `to_ipaddress`
+  - `try_to_ipaddress`
+  - `ipaddress_trunc`
+  - `parse_ip`
+  - `search_ip`
   - `fl_filter_pages`
   - `format_string_template`
   - `build_scoped_file_url`
