@@ -1501,9 +1501,6 @@ class Analyzer:
                 if logical_plan.format_type_options
                 else {}
             )
-            format_name = (logical_plan.cur_options or {}).get("FORMAT_NAME")
-            if format_name is not None:
-                format_type_options["FORMAT_NAME"] = format_name
             assert logical_plan.file_format is not None
             iceberg_config = self._process_partition_by_in_iceberg_config(
                 logical_plan.iceberg_config, df_aliased_col_name_to_real_col_name

@@ -198,7 +198,26 @@ COPY_INTO_TABLE_COPY_OPTIONS = {
     "FORCE",
     "LOAD_UNCERTAIN_FILES",
     "INCLUDE_METADATA",
+    "LOAD_MODE",
+    "INFER_NESTED_TYPES",
+    "CLUSTER_AT_INGEST_TIME",
 }
+
+# Copy options of the reader that are ignored with a SELECT or a column list, as
+# COPY INTO <table> rejects them there.
+COPY_INTO_TABLE_READER_OPTIONS_IGNORED_WITH_SELECT = (
+    "MATCH_BY_COLUMN_NAME",
+    "INFER_NESTED_TYPES",
+)
+
+# Pairs of options that COPY INTO <table> rejects together, and whether it does so only
+# if both are turned on. The other pairs set the same thing, so any two values conflict.
+COPY_INTO_TABLE_CONFLICTING_OPTIONS = (
+    ("SKIP_HEADER", "PARSE_HEADER", True),
+    ("IGNORE_UTF8_ERRORS", "REPLACE_INVALID_CHARACTERS", True),
+    ("COMPRESSION", "SNAPPY_COMPRESSION", False),
+    ("TRUNCATECOLUMNS", "ENFORCE_LENGTH", False),
+)
 
 COPY_INTO_LOCATION_COPY_OPTIONS = {
     "OVERWRITE",
@@ -1554,6 +1573,72 @@ def get_copy_into_table_options(
     format type options and copy options.
     """
     return _get_options(options, COPY_INTO_TABLE_COPY_OPTIONS)
+
+
+def merge_copy_into_table_options(
+    reader_options: Dict[str, Any],
+    format_type_options: Optional[Dict[str, Any]],
+    copy_options: Dict[str, Any],
+    has_select_or_column_list: bool,
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Merges the options of a DataFrameReader with the ``format_type_options`` and
+    ``copy_options`` arguments of ``DataFrame.copy_into_table``, and returns the merged
+    format type options and copy options.
+
+    An argument replaces the same option of the reader, ignoring the case of the keys, and
+    the option that conflicts with it. An argument that is None counts as not given.
+    Raises ValueError if an argument is given twice, in different cases, with two values.
+    """
+
+    def normalize(options: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        return {k.upper(): v for k, v in (options or {}).items() if v is not None}
+
+    def normalize_arguments(arguments: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        normalized = normalize(arguments)
+        for key, value in (arguments or {}).items():
+            if value is not None and value != normalized[key.upper()]:
+                raise ValueError(f"Conflicting values are given for {key.upper()}.")
+        return normalized
+
+    def remove_replaced(options: Dict[str, Any], arguments: Dict[str, Any]) -> None:
+        replaced = set(arguments)
+        for first, second, only_if_on in COPY_INTO_TABLE_CONFLICTING_OPTIONS:
+            for given, other in ((first, second), (second, first)):
+                if given in arguments and (arguments[given] or not only_if_on):
+                    replaced.add(other)
+        for key in replaced:
+            options.pop(key, None)
+
+    reader_format, reader_copy = get_copy_into_table_options(reader_options)
+    merged_format, merged_copy = normalize(reader_format), normalize(reader_copy)
+    format_arguments = normalize_arguments(format_type_options)
+    copy_arguments = normalize_arguments(copy_options)
+    remove_replaced(merged_format, format_arguments)
+    remove_replaced(merged_copy, copy_arguments)
+
+    if has_select_or_column_list:
+        for key in COPY_INTO_TABLE_READER_OPTIONS_IGNORED_WITH_SELECT:
+            merged_copy.pop(key, None)
+        # PARSE_HEADER is not allowed either, so only skip the header line, like read_file.
+        # Other values, and a SKIP_HEADER next to it, are left for the server to reject
+        parse_header = str(merged_format.get("PARSE_HEADER")).lower()
+        if parse_header == "false":
+            del merged_format["PARSE_HEADER"]
+        elif parse_header == "true" and str(merged_format.get("SKIP_HEADER", 0)) == "0":
+            del merged_format["PARSE_HEADER"]
+            merged_format["SKIP_HEADER"] = 1
+
+    merged_format.update(format_arguments)
+    merged_copy.update(copy_arguments)
+
+    # A named file format is used instead of the other format type options
+    if "FORMAT_NAME" in format_arguments:
+        # Not normalized: Snowflake combines a lower case format_name, which is sent like
+        # any other option, with the other options in the argument
+        merged_format = dict(format_type_options)
+    elif reader_options.get("FORMAT_NAME") is not None:
+        merged_format["FORMAT_NAME"] = reader_options["FORMAT_NAME"]
+    return merged_format, merged_copy
 
 
 def get_copy_into_location_options(

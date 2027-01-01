@@ -171,11 +171,11 @@ from snowflake.snowpark._internal.utils import (
     escape_quotes,
     experimental,
     generate_random_alphanumeric,
-    get_copy_into_table_options,
     is_in_stored_procedure,
     is_snowflake_quoted_id_case_insensitive,
     is_snowflake_unquoted_suffix_case_insensitive,
     is_sql_select_statement,
+    merge_copy_into_table_options,
     parse_positional_args_to_list,
     parse_positional_args_to_list_variadic,
     parse_table_name,
@@ -5073,6 +5073,13 @@ class DataFrame:
             ---------------------------------
             <BLANKLINE>
 
+        Options set with ``session.read.option(...)`` are merged with ``format_type_options`` and ``copy_options``,
+        and an argument wins over the same option or a conflicting option of the reader. When the data is loaded with
+        ``transformations``, ``target_columns`` or an inferred schema, the reader's ``MATCH_BY_COLUMN_NAME`` and
+        ``INFER_NESTED_TYPES`` are ignored, and ``INCLUDE_METADATA``, set on the reader or passed as an argument,
+        raises a ``ValueError``. If the reader has a ``FORMAT_NAME``, all other format type options are ignored,
+        unless ``format_type_options`` has its own ``FORMAT_NAME``.
+
         The arguments of this function match the optional parameters of the `COPY INTO <table> <https://docs.snowflake.com/en/sql-reference/sql/copy-into-table.html#optional-parameters>`__.
 
         Args:
@@ -5201,10 +5208,6 @@ class DataFrame:
             parse_table_name(table_name) if isinstance(table_name, str) else table_name
         )
         pattern = pattern or self._reader._cur_options.get("PATTERN")
-        reader_format_type_options, reader_copy_options = get_copy_into_table_options(
-            self._reader._cur_options
-        )
-        format_type_options = format_type_options or reader_format_type_options
         target_columns = target_columns or self._reader._cur_options.get(
             "TARGET_COLUMNS"
         )
@@ -5224,8 +5227,17 @@ class DataFrame:
             if transformations
             else None
         )
-        copy_options = copy_options or reader_copy_options
+        format_type_options, copy_options = merge_copy_into_table_options(
+            self._reader._cur_options,
+            format_type_options,
+            copy_options,
+            has_select_or_column_list=bool(transformations or target_columns),
+        )
 
+        if "INCLUDE_METADATA" in copy_options and (transformations or target_columns):
+            raise ValueError(
+                "INCLUDE_METADATA can't be used with transformations, target_columns or an inferred schema."
+            )
         if copy_options.get("INCLUDE_METADATA", None) is not None:
             for metadata_col in copy_options["INCLUDE_METADATA"].values():
                 if quote_name(metadata_col.upper()) not in METADATA_COLUMN_TYPES:
@@ -5236,10 +5248,12 @@ class DataFrame:
                 raise ValueError(
                     "INCLUDE_METADATA can only be used with the MATCH_BY_COLUMN_NAME copy option."
                 )
-            if self._reader._file_type and self._reader._file_type.upper() == "CSV":
-                format_type_options = (
-                    format_type_options.copy() if format_type_options else {}
-                )
+            if (
+                self._reader._file_type
+                and self._reader._file_type.upper() == "CSV"
+                # format type options are not sent with a named file format
+                and "FORMAT_NAME" not in format_type_options
+            ):
                 if format_type_options.get("ERROR_ON_COLUMN_COUNT_MISMATCH", False):
                     raise ValueError(
                         "ERROR_ON_COLUMN_COUNT_MISMATCH must be False when INCLUDE_METADATA is used with CSV files."
@@ -5276,7 +5290,6 @@ class DataFrame:
                 format_type_options=format_type_options,
                 validation_mode=validation_mode,
                 user_schema=self._reader._user_schema,
-                cur_options=self._reader._cur_options,
                 create_table_from_infer_schema=create_table_from_infer_schema,
                 iceberg_config=iceberg_config,
             ),

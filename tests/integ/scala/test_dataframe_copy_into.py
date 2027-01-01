@@ -5,6 +5,7 @@
 import datetime
 import json
 from decimal import Decimal
+from io import BytesIO
 from textwrap import dedent
 
 import pytest
@@ -54,6 +55,7 @@ test_file_with_special_characters_parquet = "test_file_with_special_characters.p
 test_file_orc = "test.orc"
 test_file_xml = "test.xml"
 test_broken_csv = "broken.csv"
+test_file_csv_header = "testCSVheader.csv"
 
 user_fields = [
     StructField("A", LongType()),
@@ -193,6 +195,9 @@ def upload_files(session, tmp_stage_name1, tmp_stage_name2, resources_path):
     )
     Utils.upload_to_stage(
         session, "@" + tmp_stage_name1, test_files.test_file_orc, compress=False
+    )
+    Utils.upload_to_stage(
+        session, "@" + tmp_stage_name1, test_files.test_file_csv_header, compress=False
     )
     Utils.upload_to_stage(
         session, "@" + tmp_stage_name1, test_files.test_file_xml, compress=False
@@ -1525,5 +1530,525 @@ def test_copy_into_table_include_metadata_csv(session, tmp_stage_name1):
             assert len(row) == 6
             assert row["FILENAME_COL"] == test_file_csv_special_format
             assert row["ROW_NUM_COL"] == i + 1
+    finally:
+        Utils.drop_table(session, table_name)
+
+
+def test_copy_into_table_merges_reader_and_kwarg_options(session, tmp_stage_name1):
+    test_file_on_stage = f"@{tmp_stage_name1}/{test_file_csv}"
+    table_name = Utils.random_name_for_temp_object(TempObjectType.TABLE)
+    Utils.create_table(session, table_name, "a int, b int, c double")
+    try:
+        # reader copy option ON_ERROR must survive a copy option kwarg; with it,
+        # the rows with a non-numeric "b" are skipped instead of failing the load.
+        # reader format option SKIP_HEADER must survive format_type_options.
+        df = (
+            session.read.schema(user_schema)
+            .option("on_error", "CONTINUE")
+            .option("SKIP_HEADER", 1)
+            .csv(test_file_on_stage)
+        )
+        df.copy_into_table(
+            table_name, format_type_options={"TRIM_SPACE": True}, FORCE=True
+        )
+        assert session.table(table_name).count() == 0
+
+        # SKIP_HEADER from the reader is kept next to the format_type_options kwarg
+        Utils.drop_table(session, table_name)
+        Utils.create_table(session, table_name, "a int, b string, c double")
+        df.copy_into_table(
+            table_name, format_type_options={"TRIM_SPACE": True}, FORCE=True
+        )
+        assert session.table(table_name).count() == 1
+    finally:
+        Utils.drop_table(session, table_name)
+
+
+def test_copy_into_table_kwargs_override_reader_options_case_insensitive(
+    session, tmp_stage_name1
+):
+    test_file_on_stage = f"@{tmp_stage_name1}/{test_file_csv}"
+    table_name = Utils.random_name_for_temp_object(TempObjectType.TABLE)
+    try:
+        df = (
+            session.read.schema(user_schema)
+            .option("SKIP_HEADER", 1)
+            .csv(test_file_on_stage)
+        )
+        df.copy_into_table(
+            table_name, format_type_options={"skip_header": 0}, force=True
+        )
+        assert session.table(table_name).count() == 2
+    finally:
+        Utils.drop_table(session, table_name)
+
+
+@pytest.mark.parametrize(
+    "option", ["LOAD_MODE", "INFER_NESTED_TYPES", "CLUSTER_AT_INGEST_TIME"]
+)
+def test_copy_into_table_reader_copy_options_not_in_file_format(
+    session, tmp_stage_name1, option
+):
+    from snowflake.snowpark._internal.utils import get_copy_into_table_options
+
+    format_options, copy_options = get_copy_into_table_options({option: "X"})
+    assert copy_options == {option: "X"}
+    assert format_options == {}
+
+
+def test_copy_into_table_reader_load_mode(session, tmp_stage_name1):
+    test_file_on_stage = f"@{tmp_stage_name1}/{test_file_csv}"
+    table_name = Utils.random_name_for_temp_object(TempObjectType.TABLE)
+    Utils.create_table(session, table_name, "a int, b string, c double")
+    try:
+        df = (
+            session.read.schema(user_schema)
+            .option("LOAD_MODE", "FULL_INGEST")
+            .csv(test_file_on_stage)
+        )
+        df.copy_into_table(table_name, force=True)
+        assert session.table(table_name).count() == 2
+    finally:
+        Utils.drop_table(session, table_name)
+
+
+def test_copy_into_table_include_metadata_kwarg_case_insensitive(
+    session, tmp_stage_name1
+):
+    test_file_on_stage = f"@{tmp_stage_name1}/{test_file_csv}"
+    table_name = Utils.random_name_for_temp_object(TempObjectType.TABLE)
+    df = session.read.schema(user_schema).csv(test_file_on_stage)
+    with pytest.raises(
+        ValueError,
+        match="INCLUDE_METADATA can only be used with the MATCH_BY_COLUMN_NAME copy option.",
+    ):
+        df.copy_into_table(
+            table_name, include_metadata={"filename_col": "METADATA$FILENAME"}
+        )
+    with pytest.raises(
+        ValueError,
+        match="ERROR_ON_COLUMN_COUNT_MISMATCH must be False when INCLUDE_METADATA is used with CSV files",
+    ):
+        df.copy_into_table(
+            table_name,
+            format_type_options={"error_on_column_count_mismatch": True},
+            include_metadata={"filename_col": "METADATA$FILENAME"},
+            match_by_column_name="CASE_INSENSITIVE",
+        )
+
+
+@pytest.mark.parametrize(
+    "reader_options, kwargs",
+    [
+        (
+            {"PARSE_HEADER": True},
+            {"format_type_options": {"skip_header": 1}},
+        ),
+        (
+            {"SKIP_HEADER": 1},
+            {
+                "format_type_options": {"PARSE_HEADER": True},
+                "match_by_column_name": "CASE_INSENSITIVE",
+            },
+        ),
+    ],
+)
+def test_copy_into_table_header_kwarg_overrides_conflicting_reader_option(
+    session, tmp_stage_name1, reader_options, kwargs
+):
+    stage_file = f"@{tmp_stage_name1}/{test_file_csv_header}"
+    table_name = Utils.random_name_for_temp_object(TempObjectType.TABLE)
+    Utils.create_table(session, table_name, "id int, name string, rating double")
+    try:
+        df = session.read.schema(user_schema).options(reader_options).csv(stage_file)
+        df.copy_into_table(table_name, force=True, **kwargs)
+        Utils.check_answer(
+            session.table(table_name), [Row(1, "one", 1.2), Row(2, "two", 2.2)]
+        )
+    finally:
+        Utils.drop_table(session, table_name)
+
+
+@pytest.mark.parametrize(
+    "header, skip_header, loaded_rows",
+    [
+        (False, None, 3),
+        ("false", None, 3),
+        ("FALSE", None, 3),
+        ("true", None, 2),
+        ("TRUE", None, 2),
+        (True, 0, 2),
+        (True, "0", 2),
+        (False, 2, 1),
+    ],
+)
+def test_copy_into_table_select_reader_header_values(
+    session, tmp_stage_name1, header, skip_header, loaded_rows
+):
+    stage_file = f"@{tmp_stage_name1}/{test_file_csv_header}"
+    table_name = Utils.random_name_for_temp_object(TempObjectType.TABLE)
+    Utils.create_table(session, table_name, "a string, b string, c string")
+    try:
+        reader = session.read.schema(user_schema).option("header", header)
+        if skip_header is not None:
+            reader = reader.option("SKIP_HEADER", skip_header)
+        reader.csv(stage_file).copy_into_table(
+            table_name, transformations=[col("$1"), col("$2"), col("$3")]
+        )
+        lines = [("id", "name", "rating"), ("1", "one", "1.2"), ("2", "two", "2.2")]
+        Utils.check_answer(
+            session.table(table_name), [Row(*line) for line in lines[-loaded_rows:]]
+        )
+    finally:
+        Utils.drop_table(session, table_name)
+
+
+@pytest.mark.parametrize(
+    "options_in_reader, kwargs, error",
+    [
+        (
+            {"PARSE_HEADER": True, "SKIP_HEADER": 1},
+            {},
+            "SKIP_HEADER and PARSE_HEADER are not compatible",
+        ),
+        (
+            {},
+            {"format_type_options": {"PARSE_HEADER": True, "SKIP_HEADER": 1}},
+            "SKIP_HEADER and PARSE_HEADER are not compatible",
+        ),
+        (
+            {"PARSE_HEADER": True, "SKIP_HEADER": 3},
+            {"transformations": [col("$1"), col("$2"), col("$3")]},
+            "SKIP_HEADER and PARSE_HEADER are not compatible",
+        ),
+        (
+            {"PARSE_HEADER": "yes"},
+            {"transformations": [col("$1"), col("$2"), col("$3")]},
+            "PARSE_HEADER",
+        ),
+    ],
+)
+def test_copy_into_table_header_options_left_for_server_to_reject(
+    session, tmp_stage_name1, options_in_reader, kwargs, error
+):
+    stage_file = f"@{tmp_stage_name1}/{test_file_csv_header}"
+    table_name = Utils.random_name_for_temp_object(TempObjectType.TABLE)
+    Utils.create_table(session, table_name, "a int, b string, c double")
+    try:
+        reader = session.read.schema(user_schema)
+        for key, value in options_in_reader.items():
+            reader = reader.option(key, value)
+        with pytest.raises(SnowparkSQLException, match=error):
+            reader.csv(stage_file).copy_into_table(table_name, **kwargs)
+        assert session.table(table_name).count() == 0
+    finally:
+        Utils.drop_table(session, table_name)
+
+
+@pytest.mark.parametrize(
+    "reader_options",
+    [
+        {},
+        {"MATCH_BY_COLUMN_NAME": "CASE_INSENSITIVE", "INFER_NESTED_TYPES": True},
+        {"INFER_NESTED_TYPES": False},
+    ],
+)
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {},  # the SELECT is generated by schema inference
+        {"force": True},
+        {"format_type_options": {"TRIM_SPACE": True}},
+        {"transformations": [col("$1"), col("$2"), col("$3")]},
+        {"target_columns": ['"id"', '"name"', '"rating"'], "force": True},
+    ],
+)
+def test_copy_into_table_select_ignores_reader_options(
+    session, tmp_stage_name1, reader_options, kwargs
+):
+    stage_file = f"@{tmp_stage_name1}/{test_file_csv_header}"
+    table_name = Utils.random_name_for_temp_object(TempObjectType.TABLE)
+    Utils.create_table(session, table_name, '"id" int, "name" string, "rating" double')
+    try:
+        df = session.read.options({"header": True, **reader_options}).csv(stage_file)
+        df.copy_into_table(table_name, **kwargs)
+        Utils.check_answer(
+            session.table(table_name), [Row(1, "one", 1.2), Row(2, "two", 2.2)]
+        )
+    finally:
+        Utils.drop_table(session, table_name)
+
+
+@pytest.mark.parametrize("in_reader", [True, False])
+@pytest.mark.parametrize(
+    "infer_schema, kwargs",
+    [
+        (True, {}),
+        (True, {"force": True}),
+        (False, {"transformations": [col("$1"), col("$2")], "force": True}),
+        (False, {"target_columns": ['"id"', '"name"']}),
+    ],
+)
+def test_copy_into_table_include_metadata_with_select_or_column_list(
+    session, tmp_stage_name1, in_reader, infer_schema, kwargs
+):
+    stage_file = f"@{tmp_stage_name1}/{test_file_csv_header}"
+    table_name = Utils.random_name_for_temp_object(TempObjectType.TABLE)
+    Utils.create_table(session, table_name, '"id" int, "name" string, file string')
+    options = {
+        "MATCH_BY_COLUMN_NAME": "CASE_INSENSITIVE",
+        "INCLUDE_METADATA": {"file": "METADATA$FILENAME"},
+    }
+    try:
+        reader = session.read.option("PARSE_HEADER", True)
+        if not infer_schema:
+            reader = reader.schema(user_schema)
+        if in_reader:
+            reader = reader.options(options)
+        else:
+            kwargs = {**kwargs, **options}
+        df = reader.csv(stage_file)
+        # fails before loading, instead of loading NULL into the metadata column
+        with pytest.raises(
+            ValueError,
+            match="INCLUDE_METADATA can't be used with transformations, target_columns or an inferred schema",
+        ):
+            df.copy_into_table(table_name, **kwargs)
+        assert session.table(table_name).count() == 0
+    finally:
+        Utils.drop_table(session, table_name)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"force": True, "FORCE": False},
+        {"format_type_options": {"SKIP_HEADER": 1, "skip_header": 0}},
+    ],
+)
+def test_copy_into_table_conflicting_duplicate_arguments(
+    session, tmp_stage_name1, kwargs
+):
+    table_name = Utils.random_name_for_temp_object(TempObjectType.TABLE)
+    df = session.read.schema(user_schema).csv(f"@{tmp_stage_name1}/{test_file_csv}")
+    with pytest.raises(ValueError, match="Conflicting values are given for"):
+        df.copy_into_table(table_name, **kwargs)
+
+
+def test_copy_into_table_equal_duplicate_arguments(session, tmp_stage_name1):
+    table_name = Utils.random_name_for_temp_object(TempObjectType.TABLE)
+    Utils.create_table(session, table_name, "a int, b string, c double")
+    try:
+        df = session.read.schema(user_schema).csv(f"@{tmp_stage_name1}/{test_file_csv}")
+        df.copy_into_table(
+            table_name,
+            format_type_options={"SKIP_HEADER": 1, "skip_header": 1},
+            force=True,
+            FORCE=True,
+            Force=None,
+        )
+        Utils.check_answer(session.table(table_name), [Row(2, "two", 2.2)])
+    finally:
+        Utils.drop_table(session, table_name)
+
+
+def test_copy_into_table_match_by_column_name_argument_with_transformations(
+    session, tmp_stage_name1
+):
+    stage_file = f"@{tmp_stage_name1}/{test_file_csv}"
+    table_name = Utils.random_name_for_temp_object(TempObjectType.TABLE)
+    Utils.create_table(session, table_name, "a int, b string, c double")
+    try:
+        df = session.read.schema(user_schema).csv(stage_file)
+        with pytest.raises(
+            SnowparkSQLException,
+            match="match_by_column_name is not supported with copy transform",
+        ):
+            df.copy_into_table(
+                table_name,
+                transformations=[col("$1"), col("$2"), col("$3")],
+                match_by_column_name="CASE_INSENSITIVE",
+            )
+    finally:
+        Utils.drop_table(session, table_name)
+
+
+@pytest.mark.parametrize(
+    "reader_option, value, kwargs, truncated",
+    [
+        ("TRUNCATECOLUMNS", True, {"enforce_length": True}, False),
+        ("TRUNCATECOLUMNS", False, {"ENFORCE_LENGTH": False}, True),
+        ("ENFORCE_LENGTH", True, {"truncatecolumns": True}, True),
+        ("ENFORCE_LENGTH", False, {"TRUNCATECOLUMNS": False}, False),
+        # None counts as not given
+        ("ENFORCE_LENGTH", False, {"TRUNCATECOLUMNS": None}, True),
+        ("ENFORCE_LENGTH", False, {"ENFORCE_LENGTH": None}, True),
+    ],
+)
+def test_copy_into_table_length_option_kwarg_overrides_reader_option(
+    session, tmp_stage_name1, reader_option, value, kwargs, truncated
+):
+    stage_file = f"@{tmp_stage_name1}/{test_file_csv}"
+    table_name = Utils.random_name_for_temp_object(TempObjectType.TABLE)
+    Utils.create_table(session, table_name, "a int, b string(2), c double")
+    try:
+        df = (
+            session.read.schema(user_schema)
+            .option(reader_option, value)
+            .csv(stage_file)
+        )
+        if truncated:
+            df.copy_into_table(table_name, **kwargs)
+            Utils.check_answer(
+                session.table(table_name), [Row(1, "on", 1.2), Row(2, "tw", 2.2)]
+            )
+        else:
+            with pytest.raises(SnowparkSQLException, match="exceeded by string"):
+                df.copy_into_table(table_name, **kwargs)
+            assert session.table(table_name).count() == 0
+    finally:
+        Utils.drop_table(session, table_name)
+
+
+@pytest.mark.parametrize(
+    "reader_option, value, format_type_options",
+    [
+        ("IGNORE_UTF8_ERRORS", True, {"replace_invalid_characters": True}),
+        ("REPLACE_INVALID_CHARACTERS", True, {"IGNORE_UTF8_ERRORS": True}),
+        # an option that is turned off doesn't conflict, so the reader option is kept
+        ("IGNORE_UTF8_ERRORS", True, {"REPLACE_INVALID_CHARACTERS": False}),
+        ("REPLACE_INVALID_CHARACTERS", True, {"IGNORE_UTF8_ERRORS": False}),
+    ],
+)
+def test_copy_into_table_invalid_utf8_argument_overrides_reader_option(
+    session, tmp_stage_name1, reader_option, value, format_type_options
+):
+    stage_file = f"@{tmp_stage_name1}/invalid_utf8/data.json"
+    session.file.put_stream(
+        BytesIO(b'{"a": "x\xff"}'), stage_file, auto_compress=False, overwrite=True
+    )
+    table_name = Utils.random_name_for_temp_object(TempObjectType.TABLE)
+    Utils.create_table(session, table_name, "v variant")
+    try:
+        df = session.read.option(reader_option, value).json(stage_file)
+        df.copy_into_table(table_name, format_type_options=format_type_options)
+        Utils.check_answer(
+            session.table(table_name).select(col("v")["a"].cast("string")),
+            [Row("x\ufffd")],
+        )
+    finally:
+        Utils.drop_table(session, table_name)
+
+
+@pytest.mark.parametrize(
+    "reader_option, value, format_type_options",
+    [
+        ("SNAPPY_COMPRESSION", True, {"compression": "AUTO"}),
+        ("COMPRESSION", "SNAPPY", {"SNAPPY_COMPRESSION": False}),
+    ],
+)
+def test_copy_into_table_compression_argument_overrides_reader_option(
+    session, tmp_stage_name1, reader_option, value, format_type_options
+):
+    stage_file = f"@{tmp_stage_name1}/{test_file_parquet}"
+    table_name = Utils.random_name_for_temp_object(TempObjectType.TABLE)
+    Utils.create_table(session, table_name, '"str" string, "num" int')
+    try:
+        df = session.read.option(reader_option, value).parquet(stage_file)
+        df.copy_into_table(table_name, format_type_options=format_type_options)
+        Utils.check_answer(session.table(table_name), [Row("str1", 1), Row("str2", 2)])
+    finally:
+        Utils.drop_table(session, table_name)
+
+
+@pytest.mark.parametrize("key", ["FORMAT_NAME", "format_name"])
+def test_copy_into_table_format_name(session, tmp_stage_name1, key):
+    stage_file = f"@{tmp_stage_name1}/{test_file_csv}"
+    table_name = Utils.random_name_for_temp_object(TempObjectType.TABLE)
+    all_rows, skip_first = (
+        Utils.random_name_for_temp_object(TempObjectType.FILE_FORMAT) for _ in range(2)
+    )
+    session.sql(f"create temp file format {all_rows} type = csv").collect()
+    session.sql(
+        f"create temp file format {skip_first} type = csv skip_header = 1"
+    ).collect()
+    one, two = Row(1, "one", 1.2), Row(2, "two", 2.2)
+    # unlike FORMAT_NAME, a lower case format_name is combined with other options
+    combined = (
+        [({}, {key: all_rows, "skip_header": 1}, [two])] if key == "format_name" else []
+    )
+    try:
+        for reader_options, format_type_options, expected in combined + [
+            # the argument wins over the named file format and the options of the reader
+            ({key: all_rows}, {key: skip_first}, [two]),
+            ({"SKIP_HEADER": 1}, {key: all_rows}, [one, two]),
+            # the named file format of the reader ignores other format options
+            ({key: all_rows}, {"SKIP_HEADER": 1}, [one, two]),
+        ]:
+            Utils.create_table(session, table_name, "a int, b string, c double")
+            df = session.read.schema(user_schema).options(reader_options)
+            df.csv(stage_file).copy_into_table(
+                table_name, format_type_options=format_type_options, force=True
+            )
+            Utils.check_answer(session.table(table_name), expected)
+    finally:
+        Utils.drop_table(session, table_name)
+
+
+@pytest.mark.parametrize("format_name_in_reader", [True, False])
+def test_copy_into_table_include_metadata_with_format_name(
+    session, tmp_stage_name1, format_name_in_reader
+):
+    table_name = Utils.random_name_for_temp_object(TempObjectType.TABLE)
+    format_name = Utils.random_name_for_temp_object(TempObjectType.FILE_FORMAT)
+    session.sql(
+        f"create temp file format {format_name} type = csv parse_header = true "
+        "error_on_column_count_mismatch = false"
+    ).collect()
+    Utils.create_table(session, table_name, "id int, name string, row_num int")
+    try:
+        # the reader option isn't sent with a named file format, so it must not raise
+        reader = session.read.schema(user_schema).option(
+            "ERROR_ON_COLUMN_COUNT_MISMATCH", True
+        )
+        format_type_options = {"FORMAT_NAME": format_name}
+        if format_name_in_reader:
+            reader = reader.options(format_type_options)
+            format_type_options = None
+        df = reader.csv(f"@{tmp_stage_name1}/{test_file_csv_header}")
+        df.copy_into_table(
+            table_name,
+            format_type_options=format_type_options,
+            match_by_column_name="CASE_INSENSITIVE",
+            include_metadata={"row_num": "METADATA$FILE_ROW_NUMBER"},
+        )
+        Utils.check_answer(
+            session.table(table_name).select("id", "name"),
+            [Row(1, "one"), Row(2, "two")],
+        )
+        assert session.table(table_name).where(col("row_num").is_null()).count() == 0
+    finally:
+        Utils.drop_table(session, table_name)
+
+
+def test_copy_into_table_reader_force_and_purge_with_copy_option_argument(
+    session, tmp_stage_name1
+):
+    path = f"@{tmp_stage_name1}/force_purge/"
+    session.file.put_stream(
+        BytesIO(b"1,one,1.2"), f"{path}data.csv", auto_compress=False
+    )
+    table_name = Utils.random_name_for_temp_object(TempObjectType.TABLE)
+    Utils.create_table(session, table_name, "a int, b string, c double")
+    try:
+        df = session.read.schema(user_schema).option("FORCE", True).csv(path)
+        df.copy_into_table(table_name, on_error="CONTINUE")
+        df.copy_into_table(table_name, on_error="CONTINUE")
+        assert session.table(table_name).count() == 2
+
+        df = session.read.schema(user_schema).option("PURGE", True).csv(path)
+        df.copy_into_table(table_name, force=True)
+        assert session.table(table_name).count() == 3
+        assert session.sql(f"ls {path}").collect() == []
     finally:
         Utils.drop_table(session, table_name)
