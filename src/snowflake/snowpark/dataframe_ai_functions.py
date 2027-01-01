@@ -1354,6 +1354,10 @@ class DataFrameAIFunctions:
             A new DataFrame with an appended JSON object containing the extracted fields
             under ``response``.
 
+        Note:
+            See :func:`~snowflake.snowpark.functions.ai_extract` for supported file formats and
+            page and output token limits.
+
         Examples::
 
             >>> # Extract from text string
@@ -1363,7 +1367,7 @@ class DataFrameAIFunctions:
             ... ], schema=["text"])
             >>> result_df = df.ai.extract(
             ...     input_column="text",
-            ...     response_format={'name': 'What is the first name of the employee?', 'city': 'What is the address of the employee?'},
+            ...     response_format={'name': 'What is the first name of the employee?', 'city': 'What city does the employee live in?'},
             ...     output_column="extracted",
             ... )
             >>> result_df.select("EXTRACTED").show()
