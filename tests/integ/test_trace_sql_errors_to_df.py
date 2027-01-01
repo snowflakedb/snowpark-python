@@ -30,7 +30,7 @@ from snowflake.snowpark.functions import (
     when,
     when_matched,
 )
-from snowflake.snowpark.types import IntegerType
+from snowflake.snowpark.types import IntegerType, StructField, StructType
 from snowflake.snowpark.window import Window
 from tests.integ.df_trace_utils import mapped_source_locations, src
 from tests.utils import Utils
@@ -193,6 +193,123 @@ def test_builder_child_error_at_execution(
         session.sql_simplifier_enabled = original_simplifier
         session.reduce_describe_query_enabled = original_reduce
         session.conf.set("use_simplified_query_generation", original_sample)
+
+
+@pytest.mark.parametrize("simplifier", [False, True])
+@pytest.mark.parametrize("cte", [False, True])
+@pytest.mark.parametrize("emit_ast", [False, True])
+@pytest.mark.parametrize("operation", ["dynamic_table", "copy_table"])
+def test_dynamic_and_copy_action_attribution(
+    session, multiline, simplifier, cte, emit_ast, operation
+):
+    original_ast = is_ast_enabled()
+    original_tracing = context._enable_trace_sql_errors_to_dataframe
+    original_cte = session._cte_optimization_enabled
+    original_simplifier = session.sql_simplifier_enabled
+    source = Utils.random_name_for_temp_object(TempObjectType.TABLE)
+    target = Utils.random_name_for_temp_object(TempObjectType.TABLE)
+    stage = Utils.random_name_for_temp_object(TempObjectType.STAGE)
+    try:
+        set_ast_state(AstFlagSource.TEST, emit_ast)
+        session._cte_optimization_enabled = cte
+        session.sql_simplifier_enabled = simplifier
+        if operation == "dynamic_table":
+            # Dynamic tables need a real, non-temporary source table.
+            session.sql(f"CREATE TABLE {source} (A INT)").collect()
+            session.sql(f"INSERT INTO {source} VALUES (1)").collect()
+        else:
+            session.sql(f"CREATE TEMP TABLE {target} (A INT)").collect()
+            session.sql(f"CREATE TEMP STAGE {stage}").collect()
+            session.sql(
+                f"COPY INTO @{stage} FROM (SELECT 1) "
+                "FILE_FORMAT=(TYPE=CSV COMPRESSION=NONE) SINGLE=TRUE"
+            ).collect()
+        failed_sql, valid_sql, results = [], [], []
+        for tracing in (False, True):
+            context.configure_development_features(
+                enable_trace_sql_errors_to_dataframe=tracing
+            )
+            if operation == "dynamic_table":
+                upstream = session.table(source)
+                bad = upstream.select((array_construct(col("A")) + lit(5)).alias("Z"))
+                culprit = src(
+                    'upstream.select((array_construct(col("A")) + lit(5)).alias("Z"))'
+                ).line
+            else:
+                reader = session.read.schema(
+                    StructType([StructField("A", IntegerType())])
+                ).csv("@" + stage)
+                # COPY transformations belong to this action, not to the reader SQL.
+                transformation = array_construct(col("$1")) + lit(5)
+                culprit = src(
+                    "reader.copy_into_table(target, transformations=[transformation])"
+                ).line
+            with session.query_history(
+                include_describe=True, include_error=True
+            ) as history:
+                with pytest.raises(SnowparkSQLException) as ex:
+                    if operation == "dynamic_table":
+                        bad.create_or_replace_dynamic_table(
+                            target,
+                            warehouse=session.get_current_warehouse(),
+                            lag="1 minute",
+                        )
+                    else:
+                        reader.copy_into_table(target, transformations=[transformation])
+            submitted = [
+                query for query in history.queries if query.query_id == ex.value.sfqid
+            ]
+            assert len(submitted) == 1
+            assert not submitted[0].is_describe
+            assert submitted[0].sql_text == ex.value.query
+            statement = " ".join(ex.value.query.upper().split())
+            assert statement.startswith(
+                "CREATE OR REPLACE DYNAMIC TABLE"
+                if operation == "dynamic_table"
+                else "COPY INTO"
+            )
+            assert "Invalid argument types for function '+'" in str(ex.value)
+            assert mapped_source_locations(ex.value.debug_context) == (
+                [(__file__, culprit, culprit)] if tracing else []
+            )
+            failed_sql.append(ex.value.query)
+            with session.query_history(include_describe=True) as history:
+                if operation == "dynamic_table":
+                    upstream.create_or_replace_dynamic_table(
+                        target,
+                        warehouse=session.get_current_warehouse(),
+                        lag="1 minute",
+                    )
+                else:
+                    reader.copy_into_table(
+                        target, transformations=[col("$1")], force=True
+                    )
+            valid_sql.append(
+                [query.sql_text for query in history.queries if not query.is_describe]
+            )
+            results.append(session.table(target).collect())
+            assert results[-1] == [Row(A=1)]
+            if operation == "dynamic_table":
+                session.sql(f"DROP DYNAMIC TABLE {target}").collect()
+            else:
+                session.sql(f"TRUNCATE TABLE {target}").collect()
+            assert is_ast_enabled() == emit_ast
+        assert failed_sql[0] == failed_sql[1]
+        assert valid_sql[0] == valid_sql[1]
+        assert results[0] == results[1]
+    finally:
+        context.configure_development_features(
+            enable_trace_sql_errors_to_dataframe=original_tracing
+        )
+        set_ast_state(AstFlagSource.TEST, original_ast)
+        if operation == "dynamic_table":
+            session.sql(f"DROP DYNAMIC TABLE IF EXISTS {target}").collect()
+            session.sql(f"DROP TABLE IF EXISTS {source}").collect()
+        else:
+            session.sql(f"DROP TABLE IF EXISTS {target}").collect()
+            session.sql(f"DROP STAGE IF EXISTS {stage}").collect()
+        session._cte_optimization_enabled = original_cte
+        session.sql_simplifier_enabled = original_simplifier
 
 
 @pytest.mark.parametrize("simplifier", [False, True])
