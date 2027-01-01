@@ -9,6 +9,7 @@ import os
 import sys
 import types
 import weakref
+from types import SimpleNamespace
 from typing import Optional
 from unittest import mock
 from unittest.mock import MagicMock
@@ -17,6 +18,7 @@ import pytest
 
 import snowflake.snowpark.session
 from snowflake.connector import ProgrammingError, SnowflakeConnection
+from snowflake.connector.cursor import ResultMetadata
 from snowflake.snowpark.version import VERSION as snowpark_version
 
 try:
@@ -26,12 +28,13 @@ try:
 except ImportError:
     is_pandas_available = False
 
-from snowflake.snowpark import Session
+from snowflake.snowpark import DataFrame, Row, Session
 from snowflake.snowpark._internal.server_connection import ServerConnection
 from snowflake.snowpark._internal.utils import parse_table_name
 from snowflake.snowpark.exceptions import (
     SnowparkInvalidObjectNameException,
     SnowparkSessionException,
+    SnowparkSQLException,
 )
 from snowflake.snowpark.session import _PYTHON_SNOWPARK_USE_SCOPED_TEMP_OBJECTS_STRING
 from snowflake.snowpark.context import (
@@ -1261,3 +1264,132 @@ def test_redirect_is_noop(
         result = session._redirect_inherited_stage_imports(import_paths)
 
     assert result == import_paths
+
+
+@pytest.mark.parametrize(
+    "columns, row_count, kinds, is_scalar, looks_up, warns",
+    [
+        (["MY_SP"], 1, ["N"], True, True, False),
+        (["MY_SP"], 1, ["Y"], False, True, False),
+        (["MY_SP"], 1, ["Y", "N"], True, True, True),
+        (["MY_SP"], 1, [], True, True, True),
+        (["MY_SP"], 1, ProgrammingError("no access"), True, True, True),
+        (["MY_SP"], 0, [], False, False, False),
+        (["MY_SP"], 2, [], False, False, False),
+        (["X"], 1, [], False, False, False),
+        (["MY_SP", "X"], 1, [], False, False, False),
+    ],
+)
+def test_is_scalar_sproc_result(
+    columns, row_count, kinds, is_scalar, looks_up, warns, caplog
+):
+    session = MagicMock()
+    collect = session.sql.return_value._internal_collect_with_tag_no_telemetry
+    if isinstance(kinds, Exception):
+        collect.side_effect = kinds
+    else:
+        collect.return_value = [
+            {"name": "MY_SP", "is_table_function": kind} for kind in kinds
+        ]
+    meta = []
+    for column in columns:
+        column_meta = MagicMock()
+        column_meta.name = column
+        meta.append(column_meta)
+
+    with caplog.at_level(logging.WARNING):
+        result = Session._is_scalar_sproc_result(
+            session, "db.sch.my_sp", meta, row_count
+        )
+
+    assert result is is_scalar
+    if looks_up:
+        session.sql.assert_called_once_with(
+            "show procedures like 'MY_SP' in schema db.sch", _emit_ast=False
+        )
+    else:
+        session.sql.assert_not_called()
+    assert ("Set return_dataframe=True" in caplog.text) is warns
+
+
+@pytest.mark.parametrize(
+    "sproc_name, column, query",
+    [
+        ("my_sp", "MY_SP", "show procedures like 'MY_SP'"),
+        ("sch.my_sp", "MY_SP", "show procedures like 'MY_SP' in schema sch"),
+        ("db..my_sp", "MY_SP", "show procedures like 'MY_SP' in schema db.PUBLIC"),
+        ('"it\'s\\"', "it's\\", r"show procedures like 'it''s\\\\'"),
+    ],
+)
+def test_is_scalar_sproc_result_lookup_query(sproc_name, column, query):
+    session = MagicMock()
+    session.sql.return_value._internal_collect_with_tag_no_telemetry.return_value = [
+        {"name": column, "is_table_function": "Y"}
+    ]
+    meta = [SimpleNamespace(name=column)]
+    assert not Session._is_scalar_sproc_result(session, sproc_name, meta, 1)
+    session.sql.assert_called_once_with(query, _emit_ast=False)
+
+
+@pytest.mark.parametrize("block", [True, False])
+@pytest.mark.parametrize(
+    "columns, rows, is_scalar",
+    [
+        (["SYSTEM$MY_SP"], [("value",)], True),
+        (["A"], [("value",)], False),
+        (["A", "B"], [], False),
+        (["A", "B"], [("a", "b")], False),
+        (["A", "B"], [("a", "b"), ("c", "d")], False),
+    ],
+)
+def test_named_call_of_system_sproc(
+    mock_server_connection, columns, rows, is_scalar, block
+):
+    session = Session(mock_server_connection)
+    cursor = mock_server_connection._cursor
+    cursor.execute.reset_mock()
+    cursor.execute.return_value = cursor
+    cursor.execute_async.return_value = {"queryId": "qid"}
+    cursor.sfqid = "qid"
+    cursor.query = "query"
+    cursor.request_id = cursor._request_id = "request"
+    cursor.description = [
+        ResultMetadata(c, 2, None, None, None, None, True) for c in columns
+    ]
+    cursor.rowcount = len(rows)
+    cursor.fetchall.return_value = rows
+
+    statement_params = {"QUERY_TAG": "tag"}
+    result = session.call(
+        "SYSTEM$MY_SP",
+        a=1,
+        block=block,
+        statement_params=statement_params,
+        _emit_ast=False,
+    )
+    if not block:
+        result = result.result()
+
+    if is_scalar:
+        assert result == "value"
+    elif block:
+        assert isinstance(result, DataFrame)
+        assert "RESULT_SCAN('qid')" in result.queries["queries"][0]
+    else:
+        assert result == [Row(**dict(zip(columns, row))) for row in rows]
+    # The procedure runs once, and nothing is looked up.
+    calls = cursor.execute.call_args_list + cursor.execute_async.call_args_list
+    assert [call.args[0] for call in calls] == ["CALL SYSTEM$MY_SP(a => 1)"]
+    assert calls[0].kwargs["_statement_params"] == statement_params
+
+
+@pytest.mark.parametrize("args, kwargs", [((1,), {}), ((), {"a": 1})])
+def test_call_translates_connector_errors(mock_server_connection, args, kwargs):
+    session = Session(mock_server_connection)
+    mock_server_connection._cursor.execute.side_effect = ProgrammingError("bad call")
+    with pytest.raises(SnowparkSQLException, match="bad call"):
+        session.call("my_sp", *args, **kwargs, _emit_ast=False)
+
+    mock_server_connection._conn.is_closed.return_value = True
+    with pytest.raises(SnowparkSessionException, match="session has been closed"):
+        session.call("my_sp", *args, **kwargs, _emit_ast=False)

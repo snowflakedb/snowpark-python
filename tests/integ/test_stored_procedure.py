@@ -3,6 +3,7 @@
 # Copyright (c) 2012-2025 Snowflake Computing Inc. All rights reserved.
 #
 
+import base64
 import datetime
 import importlib.metadata
 import logging
@@ -28,6 +29,7 @@ try:
 except ImportError:
     is_pandas_available = False
 
+import snowflake.snowpark._internal.proto.generated.ast_pb2 as proto
 import snowflake.snowpark.session as _session_module
 from snowflake.snowpark import Session, AsyncJob
 from snowflake.snowpark.context import _DEFAULT_ARTIFACT_REPOSITORY
@@ -2944,3 +2946,279 @@ def test_nested_udtf_import_rewritten_to_session_stage_fix_vs_bug(
             session.conf.set("restage_stored_procedure_imports", True)
     finally:
         session._import_paths.pop(abs_stage_path, None)
+
+
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="Named arguments are not supported in local testing mode",
+)
+@pytest.mark.skipif(
+    "config.getoption('enable_ast', default=False)",
+    reason="Session.call doesn't support named arguments when AST is enabled",
+)
+def test_call_with_named_arguments(session):
+    sproc_name = f"test_named_args_{Utils.random_alphanumeric_str(5)}"
+    session.sql(
+        f"create temp procedure {sproc_name}(a int default 1, b int default 2, c int default 3) "
+        "returns string language sql as 'begin return a || ''-'' || b || ''-'' || c; end'"
+    ).collect()
+
+    assert session.call(sproc_name) == "1-2-3"
+    assert session.call(sproc_name, 10, 20, 30) == "10-20-30"
+    assert session.call(sproc_name, a=10, c=30) == "10-2-30"
+    assert session.call(sproc_name, c=30, a=10) == "10-2-30"
+    assert session.call(sproc_name, A=10) == "10-2-3"
+    assert session.call(sproc_name, **{'"A"': 10}) == "10-2-3"
+    assert session.call_nowait(sproc_name, b=5).result() == "1-5-3"
+
+    # an argument with the name of a session.call parameter needs a different letter case
+    block_name = f"test_named_block_{Utils.random_alphanumeric_str(5)}"
+    session.sql(
+        f"create temp procedure {block_name}(block int) returns int language sql as "
+        "'begin return block; end'"
+    ).collect()
+    assert session.call(block_name, BLOCK=5) == 5
+    assert session.call_nowait(block_name, BLOCK=5).result() == 5
+
+    with pytest.raises(ValueError, match="cannot be mixed"):
+        session.call(sproc_name, 10, c=30)
+    with pytest.raises(ValueError, match="Invalid stored procedure argument name"):
+        session.call(sproc_name, **{"a => 1); drop table t; --": 1})
+    with pytest.raises(ValueError, match="Duplicate"):
+        session.call(sproc_name, **{"a": 1, "A": 2})
+    with pytest.raises(SnowparkSQLException, match="do not match any"):
+        session.call(sproc_name, zz=1)
+
+
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="Named arguments are not supported in local testing mode",
+)
+@pytest.mark.parametrize("anonymous", [True, False])
+def test_stored_procedure_call_with_named_arguments(session, anonymous):
+    def combine(session_: Session, a: int = 1, b: int = 2, c: int = 3) -> int:
+        return a * 100 + b * 10 + c
+
+    combine_sp = sproc(
+        combine,
+        return_type=IntegerType(),
+        anonymous=anonymous,
+        preserve_parameter_names=True,
+    )
+    assert combine_sp(5, 6, 7) == 567
+    assert combine_sp(c=7, a=5, b=6) == 567
+    assert combine_sp(session, c=7, a=5, b=6) == 567
+    if not anonymous:
+        # anonymous procedures (WITH ... AS PROCEDURE) don't carry argument defaults
+        assert combine_sp(a=5, c=7) == 527
+    # without preserve_parameter_names, arguments are named arg1..argN
+    default_names_sp = sproc(combine, return_type=IntegerType(), anonymous=anonymous)
+    assert default_names_sp(arg3=7, arg1=5, arg2=6) == 567
+    with pytest.raises(ValueError, match="cannot be mixed"):
+        combine_sp(5, c=7)
+    with pytest.raises(ValueError, match="Incorrect number of arguments"):
+        combine_sp(a=1, b=2, c=3, d=4)
+
+
+def test_named_arguments_not_supported_in_local_testing(session, local_testing_mode):
+    if not local_testing_mode:
+        pytest.skip("Local testing only")
+    sproc_name = f"test_named_local_{Utils.random_alphanumeric_str(5)}"
+    add_sp = sproc(
+        lambda session_, x, y: x + y,
+        return_type=IntegerType(),
+        input_types=[IntegerType(), IntegerType()],
+        name=sproc_name,
+    )
+    with pytest.raises(NotImplementedError, match="local testing"):
+        session.call(sproc_name, x=1, y=2)
+    with pytest.raises(NotImplementedError, match="local testing"):
+        add_sp(x=1, y=2)
+    assert add_sp(1, 2, block=True) == 3
+    with pytest.raises(NotImplementedError, match="`block=False` isn't supported"):
+        add_sp(1, 2, block=False)
+
+
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="Named arguments are not supported in local testing mode",
+)
+def test_named_arguments_not_supported_with_ast(session):
+    original = session.ast_enabled
+    try:
+        session.ast_enabled = True
+        with pytest.raises(NotImplementedError, match="AST"):
+            session.call("any_sp", a=1)
+    finally:
+        session.ast_enabled = original
+
+
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="Named arguments are not supported in local testing mode",
+)
+@pytest.mark.skipif(
+    "config.getoption('enable_ast', default=False)",
+    reason="Session.call doesn't support named arguments when AST is enabled",
+)
+def test_call_table_procedure_with_named_arguments(session, caplog):
+    suffix = Utils.random_alphanumeric_str(5)
+    sproc_name = f"test_named_table_{suffix}"
+    session.sql(
+        f"create temp procedure {sproc_name}(a int default 1, b int default 2) "
+        "returns table(x int, y int) language sql as "
+        "'declare r resultset default (select :a x, :b y union all select :b, :a); "
+        "begin return table(r); end'"
+    ).collect()
+
+    expected = [Row(10, 2), Row(2, 10)]
+    df = session.call(sproc_name, a=10)
+    assert isinstance(df, DataFrame)
+    Utils.check_answer(df, expected)
+    full_name = f"{session.get_fully_qualified_current_schema()}.{sproc_name}"
+    Utils.check_answer(session.call(full_name, b=2, a=10), expected)
+    Utils.check_answer(session.call_nowait(sproc_name, a=10).result(), expected)
+    Utils.check_answer(session.call(sproc_name, a=10, block=False).to_df(), expected)
+    Utils.check_answer(session.call(sproc_name, a=10, return_dataframe=True), expected)
+
+    # an empty result, and a single cell whose column isn't the procedure name
+    for body, rows in [("select 1 x where false", []), ("select 1 x", [Row(1)])]:
+        name = f"test_named_table_shape_{Utils.random_alphanumeric_str(5)}"
+        session.sql(
+            f"create temp procedure {name}(a int) returns table(x int) language sql as "
+            f"'declare r resultset default ({body}); begin return table(r); end'"
+        ).collect()
+        Utils.check_answer(session.call(name, a=1), rows)
+
+    # A single column named after the procedure looks like a scalar result.
+    for name in [
+        f"test_named_same_{suffix}",
+        f'"Test Named Same {suffix}"',
+        f'"it\'s \\ {suffix}"',
+    ]:
+        body_name = name.replace("\\", "\\\\").replace("'", "''")
+        session.sql(
+            f"create temp procedure {name}(a int) returns table({name} int) language sql "
+            f"as 'declare r resultset default (select :a {body_name}); "
+            "begin return table(r); end'"
+        ).collect()
+        Utils.check_answer(session.call(name, a=7), [Row(7)])
+        qualified = f"{session.get_fully_qualified_current_schema()}.{name}"
+        Utils.check_answer(session.call(qualified, a=7), [Row(7)])
+        Utils.check_answer(session.call_nowait(name, a=7).result(), [Row(7)])
+    assert "Could not determine" not in caplog.text
+
+    # Overloads of different kinds: named arguments pick the procedure.
+    name = f"test_named_overload_{suffix}"
+    session.sql(
+        f"create temp procedure {name}(a int) returns table(x int) language sql as "
+        "'declare r resultset default (select :a x); begin return table(r); end'"
+    ).collect()
+    session.sql(
+        f"create temp procedure {name}(b varchar) returns varchar language sql as "
+        "'begin return b; end'"
+    ).collect()
+    Utils.check_answer(session.call(name, a=3), [Row(3)])
+    assert session.call(name, b="s") == "s"
+    assert session.call_nowait(name, b="s").result() == "s"
+
+
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="Named arguments are not supported in local testing mode",
+)
+@pytest.mark.parametrize("anonymous", [True, False])
+def test_table_stored_procedure_object_call_with_named_arguments(session, anonymous):
+    def table_sp_fn(session_: Session, a: int, b: int) -> DataFrame:
+        return session_.sql(f"select {a} as x, {b} as y union all select {b}, {a}")
+
+    table_sp = sproc(
+        table_sp_fn,
+        return_type=StructType(
+            [StructField("x", IntegerType()), StructField("y", IntegerType())]
+        ),
+        anonymous=anonymous,
+        preserve_parameter_names=True,
+    )
+    expected = [Row(1, 2), Row(2, 1)]
+    Utils.check_answer(table_sp(b=2, a=1), expected)
+    Utils.check_answer(table_sp(b=2, a=1, block=False).result(), expected)
+
+
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="Named arguments are not supported in local testing mode",
+)
+def test_table_stored_procedure_named_arguments_ast(session):
+    def table_sp_fn(session_: Session, a: int, b: int) -> DataFrame:
+        return session_.sql(f"select {a} as x, {b} as y")
+
+    original = session.ast_enabled
+    try:
+        session.ast_enabled = True
+        table_sp = sproc(
+            table_sp_fn,
+            return_type=StructType(
+                [StructField("x", IntegerType()), StructField("y", IntegerType())]
+            ),
+            preserve_parameter_names=True,
+        )
+        with session.ast_listener() as listener:
+            df = table_sp(b=2, a=1, statement_params={"QUERY_TAG": "tag"})
+            assert df.collect() == [Row(1, 2)]
+    finally:
+        session.ast_enabled = original
+
+    request = proto.Request()
+    request.ParseFromString(base64.b64decode(listener.base64_batches[-1]))
+    binds = {stmt.bind.uid: stmt.bind for stmt in request.body if stmt.HasField("bind")}
+    (collect,) = (
+        bind.expr.dataframe_collect
+        for bind in binds.values()
+        if bind.expr.HasField("dataframe_collect")
+    )
+    call = binds[collect.df.dataframe_ref.id]
+    assert call.symbol.value == "df"
+    apply_expr = call.expr.apply_expr
+    assert binds[apply_expr.fn.fn_ref.id].expr.HasField("stored_procedure")
+    # statement_params are not mixed with the arguments
+    assert {arg._1: arg._2.int64_val.v for arg in apply_expr.named_args} == {
+        "a": 1,
+        "b": 2,
+    }
+    # the call is evaluated, as a positional call is
+    assert call.uid in [
+        stmt.eval.bind_id for stmt in request.body if stmt.HasField("eval")
+    ]
+
+
+@pytest.mark.skipif(
+    "config.getoption('local_testing_mode', default=False)",
+    reason="Table stored procedures in SQL are not supported in local testing mode",
+)
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda session, name: session.call(name, 1),
+        lambda session, name: session.call(name, 1, return_dataframe=True),
+        lambda session, name: session.call_nowait(name, 1).result(),
+        lambda session, name: session.call(name, n=1, _emit_ast=False),
+        lambda session, name: session.call(
+            name, n=1, return_dataframe=True, _emit_ast=False
+        ),
+        lambda session, name: session.call_nowait(name, n=1, _emit_ast=False).result(),
+    ],
+)
+def test_call_table_procedure_refreshes_cached_schema(session, call):
+    table_name = Utils.random_name_for_temp_object(TempObjectType.TABLE)
+    sproc_name = Utils.random_name_for_temp_object(TempObjectType.PROCEDURE)
+    session.sql(f"create temp table {table_name}(a int)").collect()
+    session.sql(
+        f"create temp procedure {sproc_name}(n int) returns table(x int) language sql "
+        f"execute as caller as 'begin alter table {table_name} add column b int; "
+        "let r resultset := (select 1 x); return table(r); end'"
+    ).collect()
+
+    assert session.table(table_name).columns == ["A"]
+    call(session, sproc_name)
+    assert session.table(table_name).columns == ["A", "B"]

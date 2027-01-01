@@ -49,6 +49,7 @@
 - `to_file` now accepts an optional second argument `relative_path` for the `(stage_name, relative_path)` form, and a `dict` literal for the metadata-object form.
 - `build_stage_file_url` now accepts a `Column` for `relative_file_path`, for example the `RELATIVE_PATH` column of `Session.directory()`.
 - Added Python custom data sources (private preview), following PySpark's Python Data Source API. Implement `snowflake.snowpark.datasource.DataSource` and `DataSourceReader`, register the data source with `Session.datasource.register()`, and read it with `session.read.format(...).load()`. `read()` runs on the client by default, or inside Snowflake in a UDTF when the `snowpark.external_access_integration` option is set. Custom data sources are not supported in local testing.
+- `Session.call`, `Session.call_nowait` and `StoredProcedure.__call__` now accept keyword arguments, which are sent as named arguments (`CALL proc(a => 1, c => 3)`). This lets you skip optional arguments that have default values. A named call to a table stored procedure returns a `DataFrame`. Positional and named arguments cannot be mixed, and named arguments are not supported in local testing mode.
 
 #### Improvements
 
@@ -79,6 +80,7 @@
 - Fixed a bug where `DataFrameReader.dbapi` could hang in thread mode when a partition failed while uploads were failing.
 - Fixed a bug where `DataFrameReader.dbapi` did not close its connections to Databricks when reading with `udtf_configs`.
 - Fixed a bug where `DataFrameReader.dbapi` failed to create its temporary table when a column name was a reserved word.
+- Fixed a bug where a DataFrame kept using the cached schema of a table that was changed by a table stored procedure called with `Session.call(..., return_dataframe=True)` or through a `StoredProcedure` object.
 - Fixed a bug where `DataFrame.collect` and `DataFrame.to_local_iterator` called from several threads could return rows with the column names of another query, or raise `ValueError`.
 
 ### Snowpark Local Testing Updates
@@ -89,6 +91,7 @@
 
 #### Bug Fixes
 
+- Fixed a bug where calling a stored procedure object with the `block` parameter raised `TypeError`. `block=False` now raises `NotImplementedError`.
 - Fixed a bug where `datediff` counted whole elapsed units instead of date or time part boundaries.
 - Fixed a bug where expressions on `ByteType` and `ShortType` columns raised `OverflowError` for values outside -128 to 127.
 - Fixed a bug where `DecimalType` values lost precision because they were converted through `float`.

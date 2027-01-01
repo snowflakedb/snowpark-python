@@ -46,6 +46,8 @@ class _AsyncResultType(Enum):
     UPDATE = "update"
     DELETE = "delete"
     MERGE = "merge"
+    # A stored procedure call whose return type is determined from its result.
+    SPROC = "sproc"
 
 
 class AsyncJob:
@@ -217,6 +219,7 @@ class AsyncJob:
         self._inserted = False
         self._updated = False
         self._deleted = False
+        self._sproc_name: Optional[str] = None
 
     @property
     def query(self) -> Optional[str]:
@@ -551,6 +554,17 @@ class AsyncJob:
                 )
             elif async_result_type == _AsyncResultType.COUNT:
                 result = result_data[0][0]
+            elif async_result_type == _AsyncResultType.SPROC:
+                if self._session._is_scalar_sproc_result(
+                    self._sproc_name, self._result_meta, len(result_data)
+                ):
+                    result = result_data[0][0]
+                else:
+                    result = result_set_to_rows(
+                        result_data,
+                        self._result_meta,
+                        case_sensitive=self._case_sensitive,
+                    )
             elif async_result_type in [
                 _AsyncResultType.UPDATE,
                 _AsyncResultType.DELETE,
