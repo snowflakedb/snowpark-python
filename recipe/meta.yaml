@@ -70,6 +70,10 @@ requirements:
   run_constrained:
     # Snowpark pandas
     - modin >=0.36.0,<0.38.0
+    # Same bounds as the [pandas] extra in setup.py. The in-warehouse channel installs
+    # pandas with this package, and connector 5 no longer bounds it.
+    - pandas >=1.0.0,<4.0.0  # [py<313]
+    - pandas >=2.1.2,<4.0.0  # [py>=313]
 {% endif %}
 
 test:
