@@ -1531,12 +1531,14 @@ def create_python_udf_or_sp(
         and not return_type.structured
         and registration_type in {RegistrationType.UDTF, RegistrationType.SPROC}
     ):
-        return_sql = f'RETURNS TABLE ({",".join(f"{field.name} {convert_sp_to_sf_type(field.datatype)}" for field in return_type.fields)})'
+        return_sql = f'RETURNS TABLE ({",".join(f"{field.name} {convert_sp_to_sf_type(field.datatype, for_udf=True)}" for field in return_type.fields)})'
     elif installed_pandas and isinstance(return_type, PandasDataFrameType):
-        return_sql = f'RETURNS TABLE ({",".join(f"{name} {convert_sp_to_sf_type(datatype)}" for name, datatype in zip(return_type.col_names, return_type.col_types))})'
+        return_sql = f'RETURNS TABLE ({",".join(f"{name} {convert_sp_to_sf_type(datatype, for_udf=True)}" for name, datatype in zip(return_type.col_names, return_type.col_types))})'
     else:
-        return_sql = f"RETURNS {convert_sp_to_sf_type(return_type)}"
-    input_sql_types = [convert_sp_to_sf_type(arg.datatype) for arg in input_args]
+        return_sql = f"RETURNS {convert_sp_to_sf_type(return_type, for_udf=True)}"
+    input_sql_types = [
+        convert_sp_to_sf_type(arg.datatype, for_udf=True) for arg in input_args
+    ]
     sql_func_args = ",".join(
         [
             f"{a.name} {t}{f' DEFAULT {value}' if value else ''}"
@@ -1690,10 +1692,12 @@ def generate_anonymous_python_sp_sql(
 ) -> str:
     runtime_version = runtime_version or get_python_runtime_version()
     if isinstance(return_type, StructType):
-        return_sql = f'RETURNS TABLE ({",".join(f"{field.name} {convert_sp_to_sf_type(field.datatype)}" for field in return_type.fields)})'
+        return_sql = f'RETURNS TABLE ({",".join(f"{field.name} {convert_sp_to_sf_type(field.datatype, for_udf=True)}" for field in return_type.fields)})'
     else:
-        return_sql = f"RETURNS {convert_sp_to_sf_type(return_type)}"
-    input_sql_types = [convert_sp_to_sf_type(arg.datatype) for arg in input_args]
+        return_sql = f"RETURNS {convert_sp_to_sf_type(return_type, for_udf=True)}"
+    input_sql_types = [
+        convert_sp_to_sf_type(arg.datatype, for_udf=True) for arg in input_args
+    ]
     sql_func_args = ",".join(
         [f"{a.name} {t}" for a, t in zip(input_args, input_sql_types)]
     )
