@@ -29,6 +29,7 @@ Files
     ~SnowflakeFile.fileno
     ~SnowflakeFile.isatty
     ~SnowflakeFile.open
+    ~SnowflakeFile.open_new_inline
     ~SnowflakeFile.open_new_result
     ~SnowflakeFile.read
     ~SnowflakeFile.read1
