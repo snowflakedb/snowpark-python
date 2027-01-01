@@ -95,6 +95,12 @@
 - Fixed a bug where negating a NULL boolean value with `~` returned `True` instead of NULL.
 - Fixed a bug where `Session.file.put` ignored `overwrite=True` and kept the existing file in the stage.
 
+### Snowpark Local Testing Updates
+
+#### Bug Fixes
+
+- Fixed a bug where `min`, `max`, and `median` rounded numeric results to five decimal places.
+
 ## 1.60.0 (2026-12-09)
 
 ### Snowpark Python API Updates

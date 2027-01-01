@@ -245,10 +245,8 @@ def patch(function, *args, **kwargs):
 
 @patch("min")
 def mock_min(column: ColumnEmulator) -> ColumnEmulator:
-    if isinstance(
-        column.sf_type.datatype, _NumericType
-    ):  # TODO: figure out where 5 is coming from
-        res = ColumnEmulator(data=round(column.min(), 5), sf_type=column.sf_type)
+    if isinstance(column.sf_type.datatype, _NumericType):
+        res = ColumnEmulator(data=column.min(), sf_type=column.sf_type)
     else:
         res = ColumnEmulator(data=column.dropna().min(), sf_type=column.sf_type)
     try:
@@ -267,7 +265,7 @@ def mock_min(column: ColumnEmulator) -> ColumnEmulator:
 @patch("max")
 def mock_max(column: ColumnEmulator) -> ColumnEmulator:
     if isinstance(column.sf_type.datatype, _NumericType):
-        res = ColumnEmulator(data=round(column.max(), 5), sf_type=column.sf_type)
+        res = ColumnEmulator(data=column.max(), sf_type=column.sf_type)
     else:
         res = ColumnEmulator(data=column.dropna().max(), sf_type=column.sf_type)
     try:
@@ -474,7 +472,7 @@ def mock_median(column: ColumnEmulator) -> ColumnEmulator:
     else:
         return_type = column.sf_type.datatype
     return ColumnEmulator(
-        data=round(column.median(), 5) if column.size else [None],
+        data=column.median() if column.size else [None],
         sf_type=ColumnType(return_type, column.sf_type.nullable),
     )
 
