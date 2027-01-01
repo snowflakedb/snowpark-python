@@ -9,13 +9,16 @@ import modin.pandas as pd
 import pandas as native_pd
 import pytest
 
+import snowflake.snowpark.context as context
 import snowflake.snowpark.modin.plugin  # noqa: F401
 from snowflake.snowpark._internal.utils import TempObjectType
+from snowflake.snowpark.exceptions import SnowparkSQLException
 from snowflake.snowpark.modin.plugin._internal.utils import (
     extract_pandas_label_from_snowflake_quoted_identifier,
 )
 from snowflake.snowpark.row import Row
 from snowflake.snowpark.types import DoubleType, LongType, StringType
+from tests.integ.df_trace_utils import debug_output, src
 from tests.integ.utils.sql_counter import sql_count_checker
 from tests.utils import Utils
 
@@ -47,6 +50,92 @@ def native_pandas_df_basic():
     )
     native_df = native_df.set_index("ID")
     return native_df
+
+
+@pytest.mark.parametrize("cte", [False, True])
+@pytest.mark.parametrize("simplifier", [False, True])
+@pytest.mark.parametrize("pipeline", [False, True], ids=["direct", "select-filter"])
+@pytest.mark.parametrize(
+    "enable_at",
+    [
+        "before_creation",
+        "before_conversion",
+        "after_conversion",
+        "before_bad_select",
+        "disabled",
+    ],
+)
+@sql_count_checker(query_count=1)
+def test_to_snowpark_error_attribution(
+    session, monkeypatch, cte, simplifier, pipeline, enable_at
+) -> None:
+    # SNOW-4675388: check the raised server error, not only captured trace nodes.
+    for flag in (
+        "_debug_eager_schema_validation",
+        "_enable_dataframe_trace_on_error",
+        "_enable_trace_sql_errors_to_dataframe",
+    ):
+        monkeypatch.setattr(context, flag, False)
+    original_cte = session.cte_optimization_enabled
+    original_simplifier = session.sql_simplifier_enabled
+
+    def enable_tracing():
+        context.configure_development_features(
+            enable_dataframe_trace_on_error=True,
+            enable_trace_sql_errors_to_dataframe=True,
+        )
+
+    try:
+        session.cte_optimization_enabled = cte
+        session.sql_simplifier_enabled = simplifier
+        if enable_at == "before_creation":
+            enable_tracing()
+        pandas_frame = pd.DataFrame({"a": [1, 2], "b": ["x", "y"]})
+        if enable_at == "before_conversion":
+            enable_tracing()
+        dataframe = pandas_frame.to_snowpark(index=False)
+        if enable_at == "after_conversion":
+            enable_tracing()
+        if pipeline:
+            dataframe = dataframe.select('"a"', '"b"')
+            dataframe = dataframe.filter('"a" > 1')
+        if enable_at == "before_bad_select":
+            enable_tracing()
+        bad = dataframe.select("nonexistent_col")
+        with session.query_history(
+            include_describe=True, include_error=True
+        ) as history:
+            with pytest.raises(
+                SnowparkSQLException, match="invalid identifier.*NONEXISTENT_COL"
+            ) as exc_info:
+                bad.collect()
+        error = exc_info.value
+        submitted = [
+            record for record in history.queries if record.query_id == error.sfqid
+        ]
+        assert len(submitted) == 1
+        assert not submitted[0].is_describe
+        assert submitted[0].sql_text == error.query
+        output = debug_output(exc_info)
+        if enable_at == "disabled":
+            assert not error.debug_context
+        else:
+            assert output.mapped == [
+                src('dataframe.select("nonexistent_col")').location
+            ]
+            assert src("dataframe.filter('\"a\" > 1')").location not in output.mapped
+            # Every rendered lineage location must be user code, including conversion.
+            entries = output.lineage.split("\n\n", 1)[1].splitlines()
+            assert entries
+            assert all(entry.startswith(__file__ + "|") for entry in entries)
+            assert src('dataframe.select("nonexistent_col")').entry in entries
+            if enable_at in ("before_creation", "before_conversion"):
+                assert src("pandas_frame.to_snowpark(index=False)").entry in entries
+        expected = [Row(a=2, b="y")] if pipeline else [Row(a=1, b="x"), Row(a=2, b="y")]
+        Utils.check_answer(dataframe.collect(), expected)
+    finally:
+        session.cte_optimization_enabled = original_cte
+        session.sql_simplifier_enabled = original_simplifier
 
 
 @pytest.mark.parametrize("index", [True, False])
