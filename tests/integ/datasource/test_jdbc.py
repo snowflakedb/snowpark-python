@@ -51,7 +51,7 @@ from tests.resources.test_data_source_dir.test_postgres_data import (
 from tests.resources.test_data_source_dir.test_sql_server_data import (
     SQL_SERVER_TEST_EXTERNAL_ACCESS_INTEGRATION,
 )
-from tests.utils import RUNNING_ON_JENKINS
+from tests.utils import IS_GCP_TEST_ACCOUNT, RUNNING_ON_JENKINS
 
 SELECT_QUERY = "SELECT ID, NUMBER_COL, BINARY_FLOAT_COL, BINARY_DOUBLE_COL, VARCHAR2_COL, CHAR_COL, CLOB_COL, NCHAR_COL, NVARCHAR2_COL, NCLOB_COL, DATE_COL, TIMESTAMP_COL, TIMESTAMP_TZ_COL, TIMESTAMP_LTZ_COL, RAW_COL, GUID_COL FROM ALL_TYPE_TABLE_JDBC"
 EMPTY_QUERY = "SELECT * FROM ALL_TYPE_TABLE_JDBC WHERE 1=0"
@@ -60,8 +60,11 @@ MYSQL_SELECT_QUERY = "select * from ALL_TYPES_TABLE"
 SQL_SERVER_QUERY = "SELECT ID, BIGINT_COL, INT_COL, SMALLINT_COL, TINYINT_COL, BIT_COL, DECIMAL_COL, NUMERIC_COL, MONEY_COL, SMALLMONEY_COL, FLOAT_COL, REAL_COL, DATE_COL, TIME_COL, DATETIME_COL, DATETIME2_COL, SMALLDATETIME_COL, CHAR_COL, VARCHAR_COL, VARCHAR_MAX_COL, TEXT_COL, NCHAR_COL, NVARCHAR_COL, NVARCHAR_MAX_COL, NTEXT_COL, BINARY_COL, VARBINARY_COL, VARBINARY_MAX_COL, IMAGE_COL, UNIQUEIDENTIFIER_COL, TIMESTAMP_COL FROM test_db.dbo.ALL_TYPE_TABLE"
 TABLE_NAME = "ALL_TYPE_TABLE_JDBC"
 
-skip_oracle = pytest.mark.skip(
-    reason="CASEC-11000: Oracle test database temporarily unavailable"
+# CASEC-11000: the Oracle test database only allowlists stable Snowflake egress
+# IPs, and GCP has none, so UDTF ingestion from the GCP test account is blocked.
+skip_oracle = pytest.mark.skipif(
+    IS_GCP_TEST_ACCOUNT,
+    reason="CASEC-11000: GCP has no stable egress IPs to allowlist on the Oracle test DB",
 )
 
 
