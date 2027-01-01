@@ -17,6 +17,16 @@ from snowflake.snowpark._internal.select_projection_complexity_utils import (
     has_invalid_projection_merge_functions,
 )
 from snowflake.snowpark.functions import (
+    bitmap_absolute_position,
+    bitmap_and,
+    bitmap_and_agg,
+    bitmap_bit_position,
+    bitmap_bucket_number,
+    bitmap_construct_agg,
+    bitmap_count,
+    bitmap_or,
+    bitmap_or_agg,
+    bitmap_to_array,
     approx_percentile,
     approx_percentile_accumulate,
     approx_percentile_combine,
@@ -799,6 +809,103 @@ def test_ilike_sql():
     assert _analyze_sql(~col("a").ilike("x%")).replace(" ", "") == (
         """NOTilike("A",'x%')"""
     )
+
+
+@pytest.mark.parametrize(
+    "func, args",
+    [
+        (bitmap_count, ("a",)),
+        (bitmap_and, ("a", "b")),
+        (bitmap_or, ("a", "b")),
+        (bitmap_and_agg, ("a",)),
+        (bitmap_or_agg, ("a",)),
+        (bitmap_to_array, ("a",)),
+    ],
+)
+def test_bitmap_functions_expression(func, args):
+    expr = func(*args)._expression
+    assert expr.name == func.__name__
+    assert len(expr.children) == len(args)
+
+
+def test_bitmap_to_array_bucket_number_sql():
+    assert _analyze_sql(bitmap_to_array("a")) == """bitmap_to_array("A")"""
+    assert _analyze_sql(bitmap_to_array("a", 2)) == """bitmap_to_array("A", 2)"""
+    # 0 is a valid bucket, not a missing argument
+    assert _analyze_sql(bitmap_to_array("a", 0)) == """bitmap_to_array("A", 0)"""
+    assert _analyze_sql(bitmap_to_array("a", "b")) == """bitmap_to_array("A", "B")"""
+    assert (
+        _analyze_sql(bitmap_to_array("a", col("b"))) == """bitmap_to_array("A", "B")"""
+    )
+    with pytest.raises(TypeError, match="expected Column, int or str"):
+        bitmap_to_array("a", 1.5)
+
+
+def test_bitmap_absolute_position_sql():
+    assert (
+        _analyze_sql(bitmap_absolute_position("a", "b"))
+        == """bitmap_absolute_position("A", "B")"""
+    )
+    assert (
+        _analyze_sql(bitmap_absolute_position(col("a"), col("b")))
+        == """bitmap_absolute_position("A", "B")"""
+    )
+    assert (
+        _analyze_sql(bitmap_absolute_position(2, 0))
+        == """bitmap_absolute_position(2, 0)"""
+    )
+    for args in [(1.5, "b"), ("a", 1.5), (None, "b"), ("a", None)]:
+        with pytest.raises(TypeError, match="expected Column, int or str"):
+            bitmap_absolute_position(*args)
+
+
+def test_bitmap_functions_projection_merge():
+    # Scalar bitmap functions don't block merging nested projections; aggregates do
+    for column in [
+        bitmap_absolute_position("a", "b"),
+        bitmap_and("a", "b"),
+        bitmap_bit_position("a"),
+        bitmap_bucket_number("a"),
+        bitmap_count("a"),
+        bitmap_or("a", "b"),
+        bitmap_to_array("a", 2),
+    ]:
+        assert not has_invalid_projection_merge_functions([column._expression])
+    for func in (bitmap_construct_agg, bitmap_and_agg, bitmap_or_agg):
+        assert has_invalid_projection_merge_functions([func("a")._expression])
+
+
+def test_bitmap_functions_ast_records_arguments_as_passed():
+    def pos_args(column):
+        kinds, named = _ast_pos_and_named(column)
+        assert named == []
+        # string_val and int64_val hold the value in `v`; a Column is an apply_expr
+        return [
+            (kind, getattr(getattr(arg, kind), "v", None))
+            for kind, arg in zip(kinds, column._ast.apply_expr.pos_args)
+        ]
+
+    # Other unit tests disable AST globally, so force it here, including for col()
+    a_str = ("string_val", "a")
+    # (argument as passed, how it's recorded)
+    cases = [
+        (2, ("int64_val", 2)),
+        (0, ("int64_val", 0)),
+        ("b", ("string_val", "b")),
+        (col("b", _emit_ast=True), ("apply_expr", None)),
+    ]
+
+    assert pos_args(bitmap_to_array("a", _emit_ast=True)) == [a_str]
+    for arg, recorded in cases:
+        assert pos_args(bitmap_to_array("a", arg, _emit_ast=True)) == [a_str, recorded]
+        assert pos_args(bitmap_absolute_position("a", arg, _emit_ast=True)) == [
+            a_str,
+            recorded,
+        ]
+        assert pos_args(bitmap_absolute_position(arg, "a", _emit_ast=True)) == [
+            recorded,
+            a_str,
+        ]
 
 
 def test_like_any_all_sql():

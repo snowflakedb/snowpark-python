@@ -16,6 +16,16 @@ import pytest
 from snowflake.snowpark import Row
 from snowflake.snowpark.exceptions import SnowparkSQLException
 from snowflake.snowpark.functions import (
+    bitmap_absolute_position,
+    bitmap_and,
+    bitmap_and_agg,
+    bitmap_bit_position,
+    bitmap_bucket_number,
+    bitmap_construct_agg,
+    bitmap_count,
+    bitmap_or,
+    bitmap_or_agg,
+    bitmap_to_array,
     _concat_ws_ignore_nulls,
     abs,
     build_scoped_file_url,
@@ -3655,6 +3665,107 @@ def file_stage(session, resources_path):
         os.path.join(resources_path, "doc.pdf"), f"@{stage}", auto_compress=False
     )
     yield stage
+
+
+@_NO_LOCAL_TESTING_FILE
+def test_bitmap_distinct_count_rollup(session):
+    # values span two buckets (bucket size is 32768); 3 is duplicated
+    df = session.create_dataframe(
+        [[1, "x"], [2, "x"], [3, "x"], [3, "y"], [32769, "y"]], schema=["v", "g"]
+    )
+    bitmaps = df.group_by("g", bitmap_bucket_number("v").alias("bucket")).agg(
+        bitmap_construct_agg(bitmap_bit_position("v")).alias("bm")
+    )
+    counts = (
+        bitmaps.group_by("bucket")
+        .agg(
+            bitmap_count(bitmap_or_agg("bm")).alias("or_count"),
+            bitmap_count(bitmap_and_agg("bm")).alias("and_count"),
+        )
+        .order_by("bucket")
+        .collect()
+    )
+    # bucket 1: "x" has 1, 2, 3 and "y" has 3; bucket 2: only "y" has a bitmap (32769)
+    assert counts == [Row(1, 3, 1), Row(2, 1, 1)]
+    # the OR counts of all buckets add up to the number of distinct values
+    assert sum(r["OR_COUNT"] for r in counts) == 4
+
+
+@_NO_LOCAL_TESTING_FILE
+def test_bitmap_and_or_to_array(session):
+    df = session.create_dataframe([[1, 2], [2, 3]], schema=["a", "b"])
+    df = df.select(
+        bitmap_construct_agg(bitmap_bit_position("a")).alias("b1"),
+        bitmap_construct_agg(bitmap_bit_position("b")).alias("b2"),
+    )
+    row = df.select(
+        bitmap_to_array(bitmap_and("b1", "b2")).alias("and_arr"),
+        bitmap_to_array(bitmap_or(col("b1"), col("b2"))).alias("or_arr"),
+        bitmap_count("b1").alias("cnt"),
+    ).collect()[0]
+    assert json.loads(row["AND_ARR"]) == [2]
+    assert json.loads(row["OR_ARR"]) == [1, 2, 3]
+    assert row["CNT"] == 2
+
+
+@_NO_LOCAL_TESTING_FILE
+def test_bitmap_to_array_bucket_number(session):
+    values = [-32769, -1, 0, 1, 32768, 32769, 100000]
+    df = session.create_dataframe(values, schema=["v"])
+    bitmaps = df.group_by(bitmap_bucket_number("v").alias("bucket")).agg(
+        bitmap_construct_agg(bitmap_bit_position("v")).alias("bm")
+    )
+    # passing the bucket as a column name or Column restores the original values
+    for bucket in ("bucket", col("bucket")):
+        rows = bitmaps.select(bitmap_to_array("bm", bucket).alias("arr")).collect()
+        assert sorted(v for r in rows for v in json.loads(r["ARR"])) == values
+
+    # a constant bucket, and the default (bucket 1) when omitted
+    row = (
+        bitmaps.filter(col("bucket") == 2)
+        .select(
+            bitmap_to_array("bm").alias("default"),
+            bitmap_to_array("bm", 1).alias("one"),
+            bitmap_to_array("bm", 3).alias("three"),
+        )
+        .collect()[0]
+    )
+    assert json.loads(row["DEFAULT"]) == [1]
+    assert json.loads(row["ONE"]) == [1]
+    assert json.loads(row["THREE"]) == [65537]
+
+
+@_NO_LOCAL_TESTING_FILE
+def test_bitmap_absolute_position(session):
+    # both sides of every bucket edge around 0, +-32768 and 65536
+    values = [-32769, -32768, -32767, -1, 0, 1, 32767, 32768, 32769, 65536, 65537]
+    df = session.create_dataframe(values, schema=["v"]).select(
+        "v",
+        bitmap_bucket_number("v").alias("bucket"),
+        bitmap_bit_position("v").alias("pos"),
+    )
+    rows = df.select(
+        "v",
+        bitmap_absolute_position("bucket", "pos").alias("by_name"),
+        bitmap_absolute_position(col("bucket"), col("pos")).alias("by_col"),
+    ).collect()
+    assert sorted(r["V"] for r in rows) == values
+    for r in rows:
+        assert r["BY_NAME"] == r["BY_COL"] == r["V"]
+
+    # integer arguments, alone and mixed with a column (v = 1 has bucket 1, position 0)
+    row = (
+        df.filter(col("v") == 1)
+        .select(
+            bitmap_absolute_position(2, 1).alias("ints"),
+            bitmap_absolute_position(0, 5).alias("bucket_zero"),
+            bitmap_absolute_position(-1, 0).alias("bucket_negative"),
+            bitmap_absolute_position("bucket", 9).alias("name_int"),
+            bitmap_absolute_position(3, col("pos")).alias("int_col"),
+        )
+        .collect()[0]
+    )
+    assert row == Row(32770, -5, -32768, 10, 65537)
 
 
 @_NO_LOCAL_TESTING_FILE

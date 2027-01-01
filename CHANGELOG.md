@@ -17,6 +17,13 @@
   - `parse_ip`
   - `search_ip`
   - `fl_filter_pages`
+  - `bitmap_absolute_position`
+  - `bitmap_and`
+  - `bitmap_and_agg`
+  - `bitmap_count`
+  - `bitmap_or`
+  - `bitmap_or_agg`
+  - `bitmap_to_array`
   - `format_string_template`
   - `build_scoped_file_url`
   - `get_presigned_url`

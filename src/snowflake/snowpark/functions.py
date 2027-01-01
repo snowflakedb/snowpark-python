@@ -12541,7 +12541,8 @@ def bit_length(e: ColumnOrName, _emit_ast: bool = True) -> Column:
 @publicapi
 def bitmap_bit_position(numeric_expr: ColumnOrName, _emit_ast: bool = True) -> Column:
     """
-    Returns the position of the first set bit (i.e., the first '1' bit) in the binary representation of the input number.
+    Returns the zero-based position of the bit that represents the input value in its bitmap. Each
+    bitmap has 32768 bits; use :func:`bitmap_bucket_number` to find the bitmap that contains the value.
 
     Example::
 
@@ -12556,9 +12557,10 @@ def bitmap_bit_position(numeric_expr: ColumnOrName, _emit_ast: bool = True) -> C
 @publicapi
 def bitmap_bucket_number(e: ColumnOrName, _emit_ast: bool = True) -> Column:
     """
-    Returns the bucket number of the input value in a bitmap index.
+    Returns the identifier ("bucket number") of the bitmap that contains the bit representing the input value.
 
-    The bucket number is a value between 1 and the number of buckets in the bitmap index.
+    Each bitmap has 32768 bits. Bucket 1 represents the values 1 to 32768, bucket 2 the values 32769 to
+    65536, and so on. Zero and negative values are in bucket 0 and below.
 
     Example::
 
@@ -12585,6 +12587,178 @@ def bitmap_construct_agg(
     """
     c = _to_col_if_str(relative_position, "bitmap_construct_agg")
     return _call_function("bitmap_construct_agg", c, _emit_ast=_emit_ast)
+
+
+@publicapi
+def bitmap_absolute_position(
+    bucket_number: Union[ColumnOrName, int],
+    relative_position: Union[ColumnOrName, int],
+    _emit_ast: bool = True,
+) -> Column:
+    """
+    Returns the value represented by a relative bit position in the bitmap of the given bucket.
+    This is the inverse of :func:`bitmap_bucket_number` and :func:`bitmap_bit_position`.
+
+    Args:
+        bucket_number: The bucket number, as returned by :func:`bitmap_bucket_number`. It can be
+            an integer, a column, or a column name.
+        relative_position: The zero-based bit position within the bucket, as returned by
+            :func:`bitmap_bit_position`. It can be an integer, a column, or a column name.
+
+    Example::
+
+        >>> df = session.create_dataframe([1, 123, 123456], schema=["a"])
+        >>> df = df.select(bitmap_bucket_number("a").alias("bucket"), bitmap_bit_position("a").alias("position"))
+        >>> df.select(bitmap_absolute_position("bucket", "position").alias("value")).collect()
+        [Row(VALUE=1), Row(VALUE=123), Row(VALUE=123456)]
+        >>> df.select(bitmap_absolute_position(2, 0).alias("value")).distinct().collect()
+        [Row(VALUE=32769)]
+    """
+    # Build AST here to record both arguments as passed (int, str or Column).
+    ast = (
+        build_function_expr(
+            "bitmap_absolute_position", [bucket_number, relative_position]
+        )
+        if _emit_ast
+        else None
+    )
+    bucket = _to_col_if_str_or_int(bucket_number, "bitmap_absolute_position")
+    position = _to_col_if_str_or_int(relative_position, "bitmap_absolute_position")
+    return _call_function(
+        "bitmap_absolute_position", bucket, position, _ast=ast, _emit_ast=_emit_ast
+    )
+
+
+@publicapi
+def bitmap_count(bitmap: ColumnOrName, _emit_ast: bool = True) -> Column:
+    """
+    Returns the number of distinct values whose bits are set in the input bitmap.
+    The bitmap is typically produced by :func:`bitmap_construct_agg`, :func:`bitmap_or_agg`,
+    :func:`bitmap_and_agg`, :func:`bitmap_and` or :func:`bitmap_or`.
+
+    Example::
+
+        >>> df = session.create_dataframe([1, 2, 3, 3], schema=["a"])
+        >>> df.select(bitmap_construct_agg(bitmap_bit_position(col("a"))).alias("bitmap")).select(bitmap_count("bitmap").alias("cnt")).collect()
+        [Row(CNT=3)]
+    """
+    c = _to_col_if_str(bitmap, "bitmap_count")
+    return _call_function("bitmap_count", c, _emit_ast=_emit_ast)
+
+
+@publicapi
+def bitmap_and(
+    bitmap1: ColumnOrName, bitmap2: ColumnOrName, _emit_ast: bool = True
+) -> Column:
+    """
+    Returns the bitwise AND of two bitmaps, i.e. a bitmap containing the values set in both inputs.
+
+    Example::
+
+        >>> df = session.create_dataframe([[1, 2], [2, 3]], schema=["a", "b"])
+        >>> df = df.select(bitmap_construct_agg(bitmap_bit_position(col("a"))).alias("b1"), bitmap_construct_agg(bitmap_bit_position(col("b"))).alias("b2"))
+        >>> df.select(bitmap_count(bitmap_and("b1", "b2")).alias("cnt")).collect()
+        [Row(CNT=1)]
+    """
+    c1 = _to_col_if_str(bitmap1, "bitmap_and")
+    c2 = _to_col_if_str(bitmap2, "bitmap_and")
+    return _call_function("bitmap_and", c1, c2, _emit_ast=_emit_ast)
+
+
+@publicapi
+def bitmap_or(
+    bitmap1: ColumnOrName, bitmap2: ColumnOrName, _emit_ast: bool = True
+) -> Column:
+    """
+    Returns the bitwise OR of two bitmaps, i.e. a bitmap containing the values set in either input.
+
+    Example::
+
+        >>> df = session.create_dataframe([[1, 2], [2, 3]], schema=["a", "b"])
+        >>> df = df.select(bitmap_construct_agg(bitmap_bit_position(col("a"))).alias("b1"), bitmap_construct_agg(bitmap_bit_position(col("b"))).alias("b2"))
+        >>> df.select(bitmap_count(bitmap_or("b1", "b2")).alias("cnt")).collect()
+        [Row(CNT=3)]
+    """
+    c1 = _to_col_if_str(bitmap1, "bitmap_or")
+    c2 = _to_col_if_str(bitmap2, "bitmap_or")
+    return _call_function("bitmap_or", c1, c2, _emit_ast=_emit_ast)
+
+
+@publicapi
+def bitmap_and_agg(bitmap: ColumnOrName, _emit_ast: bool = True) -> Column:
+    """
+    Aggregate function that returns the bitwise AND of the input bitmaps.
+
+    Example::
+
+        >>> df = session.create_dataframe([["x", 1], ["x", 2], ["y", 2], ["y", 3]], schema=["g", "a"])
+        >>> df = df.group_by("g").agg(bitmap_construct_agg(bitmap_bit_position("a")).alias("bitmap"))
+        >>> df.select(bitmap_count(bitmap_and_agg("bitmap")).alias("cnt")).collect()
+        [Row(CNT=1)]
+    """
+    c = _to_col_if_str(bitmap, "bitmap_and_agg")
+    return _call_function("bitmap_and_agg", c, _emit_ast=_emit_ast)
+
+
+@publicapi
+def bitmap_or_agg(bitmap: ColumnOrName, _emit_ast: bool = True) -> Column:
+    """
+    Aggregate function that returns the bitwise OR of the input bitmaps.
+    It is typically used to combine bitmaps of the same bucket in a distinct-count rollup.
+
+    Example::
+
+        >>> df = session.create_dataframe([["x", 1], ["x", 2], ["y", 2], ["y", 3]], schema=["g", "a"])
+        >>> df = df.group_by("g").agg(bitmap_construct_agg(bitmap_bit_position("a")).alias("bitmap"))
+        >>> df.select(bitmap_count(bitmap_or_agg("bitmap")).alias("cnt")).collect()
+        [Row(CNT=3)]
+    """
+    c = _to_col_if_str(bitmap, "bitmap_or_agg")
+    return _call_function("bitmap_or_agg", c, _emit_ast=_emit_ast)
+
+
+@publicapi
+def bitmap_to_array(
+    bitmap: ColumnOrName,
+    bucket_number: Optional[Union[ColumnOrName, int]] = None,
+    _emit_ast: bool = True,
+) -> Column:
+    """
+    Returns an array of the values represented by the bits set in the input bitmap. The value
+    for bit position ``p`` in bucket ``b`` is ``(b - 1) * 32768 + p + 1`` if ``b`` is positive,
+    and ``b * 32768 - p`` otherwise, which reverses :func:`bitmap_bucket_number` and
+    :func:`bitmap_bit_position`.
+
+    Args:
+        bitmap: The bitmap, for example as produced by :func:`bitmap_construct_agg`.
+        bucket_number: The bucket that the bitmap belongs to, typically computed by
+            :func:`bitmap_bucket_number`. It can be an integer, a column, or a column name.
+            If omitted, Snowflake uses bucket 1.
+
+    Example::
+
+        >>> df = session.create_dataframe([32769, 32770], schema=["a"])
+        >>> df = df.group_by(bitmap_bucket_number(col("a")).alias("bucket")).agg(bitmap_construct_agg(bitmap_bit_position(col("a"))).alias("bitmap"))
+        >>> df.select(bitmap_to_array("bitmap").alias("arr")).collect()
+        [Row(ARR='[\\n  1,\\n  2\\n]')]
+        >>> df.select(bitmap_to_array("bitmap", "bucket").alias("arr")).collect()
+        [Row(ARR='[\\n  32769,\\n  32770\\n]')]
+        >>> df.select(bitmap_to_array("bitmap", 3).alias("arr")).collect()
+        [Row(ARR='[\\n  65537,\\n  65538\\n]')]
+    """
+    # Build AST here to record `bucket_number` as passed (int, str, Column or omitted).
+    ast = (
+        build_function_expr(
+            "bitmap_to_array",
+            [bitmap] if bucket_number is None else [bitmap, bucket_number],
+        )
+        if _emit_ast
+        else None
+    )
+    args = [_to_col_if_str(bitmap, "bitmap_to_array")]
+    if bucket_number is not None:
+        args.append(_to_col_if_str_or_int(bucket_number, "bitmap_to_array"))
+    return _call_function("bitmap_to_array", *args, _ast=ast, _emit_ast=_emit_ast)
 
 
 @publicapi
