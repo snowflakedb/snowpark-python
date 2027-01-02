@@ -14,6 +14,7 @@ import decimal
 import functools
 import re
 import sys
+import types
 import typing  # noqa: F401
 from array import array
 from typing import (  # noqa: F401
@@ -899,10 +900,9 @@ def python_type_to_snow_type(
     tp_origin = get_origin(tp)
     tp_args = get_args(tp)
 
-    # only typing.Optional[X], i.e., typing.Union[X, None] is accepted
+    # only typing.Optional[X], i.e., typing.Union[X, None] or X | None is accepted
     if (
-        tp_origin
-        and tp_origin == Union
+        tp_origin in (Union, types.UnionType)
         and tp_args
         and len(tp_args) == 2
         and tp_args[1] == NoneType
@@ -1174,6 +1174,8 @@ def retrieve_func_type_hints_from_source(
             return parse_arg_annotation(annotation.value)
         if isinstance(annotation, ast.Constant) and annotation.value is None:
             return "NoneType"
+        if isinstance(annotation, ast.BinOp) and isinstance(annotation.op, ast.BitOr):
+            return f"{parse_arg_annotation(annotation.left)} | {parse_arg_annotation(annotation.right)}"
         if isinstance(annotation, ast.Name):
             return annotation.id
         raise TypeError(f"invalid type annotation: {annotation}")

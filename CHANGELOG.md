@@ -63,6 +63,7 @@
 - Added `FileOperation.refresh_directory` (`session.file.refresh_directory`) to refresh a stage's directory table with `ALTER STAGE ... REFRESH [SUBPATH = ...]`.
 - Added the `statement_params` parameter to `FileOperation.put_stream`.
 - SQL error tracing, enabled with `context.configure_development_features(enable_trace_sql_errors_to_dataframe=True)` (Experimental), now displays the mapped DataFrame operation's Python source location and code, and no longer adds the `Additional Debug Information` separator.
+- Added support for the `X | None` type hint syntax (PEP 604) when registering UDFs, UDTFs, UDAFs, and stored procedures.
 
 #### Bug Fixes
 

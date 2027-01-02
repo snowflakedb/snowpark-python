@@ -469,6 +469,7 @@ def test_python_type_to_snow_type():
     check_type(Decimal, DecimalType(38, 18), False)
     check_type(typing.Optional[str], StringType(), True, "Optional[str]")
     check_type(typing.Union[str, None], StringType(), True, "Union[str, None]")
+    check_type(str | None, StringType(), True, "str | None")
     check_type(typing.List[int], ArrayType(LongType()), False, "List[int]")
     check_type(
         typing.List,
@@ -587,6 +588,8 @@ def test_python_type_to_snow_type():
         python_type_to_snow_type(defaultdict)
     with pytest.raises(TypeError):
         python_type_to_snow_type(typing.Union[str, int, None])
+    with pytest.raises(TypeError):
+        python_type_to_snow_type(str | int | None)
     with pytest.raises(TypeError):
         python_type_to_snow_type(typing.Union[None, str])
     with pytest.raises(TypeError):
@@ -858,6 +861,16 @@ def {func_name}(x: collections.defaultdict, y: Union[datetime.date, time]) -> Op
         "x": "collections.defaultdict",
         "y": "Union[datetime.date, time]",
         "return": "Optional[typing.Tuple[decimal.Decimal, Variant, List[float]]]",
+    }
+
+    source = f"""
+def {func_name}(x: List[str] | None, y: str | int | None) -> datetime.date | None:
+    return None
+"""
+    assert retrieve_func_type_hints_from_source("", func_name, _source=source) == {
+        "x": "List[str] | NoneType",
+        "y": "str | int | NoneType",
+        "return": "datetime.date | NoneType",
     }
 
     assert retrieve_func_type_hints_from_source(
