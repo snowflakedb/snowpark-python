@@ -755,6 +755,19 @@ def test_datetime_to_sql_timestamp(timezone, expected):
     assert to_sql(dt, TimestampType(timezone)) == expected
 
 
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        (datetime.time(10, 0, 0, 123456), "TIME('10:00:00.123456')"),
+        (datetime.time(23, 59, 59, 999999), "TIME('23:59:59.999999')"),
+        (datetime.time(10, 0, 0, 123000), "TIME('10:00:00.123000')"),
+        (datetime.time(10, 0), "TIME('10:00:00.000000')"),
+    ],
+)
+def test_time_to_sql_keeps_microseconds(value, expected):
+    assert to_sql(value, TimeType()) == expected
+
+
 def test_numeric_to_sql_without_cast():
     assert numeric_to_sql_without_cast(None, NullType()) == "NULL"
     assert numeric_to_sql_without_cast(None, IntegerType()) == "NULL"
