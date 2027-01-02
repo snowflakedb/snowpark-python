@@ -480,8 +480,7 @@ def to_sql(
 
     if isinstance(datatype, TimeType):
         if isinstance(value, time):
-            trimmed_ms = value.strftime("%H:%M:%S.%f")[:-3]
-            return f"TIME('{trimmed_ms}')"
+            return f"TIME('{value.strftime('%H:%M:%S.%f')}')"
 
     if isinstance(value, (list, bytes, bytearray)) and isinstance(datatype, BinaryType):
         return f"'{binascii.hexlify(bytes(value)).decode()}' :: BINARY"
